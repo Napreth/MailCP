@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+.dev.vars*
+/mailcp.config.json
+/pages/wrangler.jsonc
+/pages/public/assets/app.js
+/pages/public/assets/permission-editor.js
+.env*
+!.env.example
+coverage/
+*.tsbuildinfo

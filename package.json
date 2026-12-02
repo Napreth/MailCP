@@ -1,0 +1,55 @@
+{
+  "name": "mailcp",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "types": "wrangler types worker-runtime.d.ts --include-env false",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/unit/*.test.ts",
+    "test:runtime": "node --test tests/runtime/*.test.ts",
+    "test:sdk": "wrangler deploy --dry-run -c wrangler.sdk-test.jsonc --outdir .wrangler/build/sdk && node --test tests/sdk/*.test.ts",
+    "test:live": "node --test tests/integration/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "build": "wrangler deploy --dry-run --outdir .wrangler/build/mailcp",
+    "build:pages": "node scripts/build-pages.ts",
+    "dev": "node scripts/instance.ts dev",
+    "db:local": "wrangler d1 execute DB --local -c wrangler.jsonc --file schema.sql",
+    "db:remote": "node scripts/instance.ts db:remote",
+    "deploy": "node scripts/instance.ts deploy",
+    "deploy:pages": "node scripts/instance.ts deploy:pages"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.0",
+    "@googleapis/gmail": "22.1.0",
+    "@microsoft/microsoft-graph-client": "3.1.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "hono": "4.13.23",
+    "html-to-text": "10.0.1",
+    "imapflow": "2.12.2",
+    "ipaddr.js": "2.5.0",
+    "nodemailer": "10.6.1",
+    "openid-client": "6.9.1",
+    "postal-mime": "4.2.1",
+    "sanitize-html": "2.18.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/html-to-text": "9.0.4",
+    "@types/node": "26.6.11",
+    "@types/sanitize-html": "2.16.2",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261127.0-beta",
+    "typescript": "7.0.2",
+    "wrangler": "4.169.0"
+  },
+  "overrides": {
+    "@modelcontextprotocol/client": { "cross-spawn": "7.1.0" },
+    "miniflare": { "ws": "8.23.0" }
+  }
+}

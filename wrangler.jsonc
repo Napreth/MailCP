@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mailcp",
+  "main": "src/entrypoints/worker.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "vars": {
+    "PUBLIC_ORIGIN": "http://localhost:8787"
+  },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "00000000000000000000000000000001" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "mailcp", "database_id": "00000000-0000-0000-0000-000000000001" }],
+  "r2_buckets": [{ "binding": "TEMP", "bucket_name": "mailcp-temporary" }],
+  "workflows": [{ "binding": "JOBS", "name": "mailcp-jobs", "class_name": "MailcpWorkflow" }],
+  "triggers": { "crons": ["*/15 * * * *", "17 * * * *", "43 2 * * *"] }
+}

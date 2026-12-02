@@ -1,0 +1,6 @@
+{
+  "name": "mailcp-sdk-workerd-test",
+  "main": "./tests/fixtures/sdk-worker.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["global_fetch_strictly_public"]
+}
