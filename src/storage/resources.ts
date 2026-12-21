@@ -1,23 +1,27 @@
 import type { Binary } from "../domain/provider.ts";
 import type { AccountRecord } from "../domain/account.ts";
 import { MailcpError, unsupported } from "../domain/errors.ts";
+import { cut } from "../domain/text.ts";
 import { adminApiPath, adminOrigin } from "../env.ts";
 import type { Context } from "../services/context.ts";
 
 const ordinaryLifetime = 86_400_000;
+export const jobRetryLifetime = ordinaryLifetime;
+export const forwardMimeLifetime = 7 * ordinaryLifetime;
+export const forwardExecutionWindow = 5 * 60_000;
 const downloadPrefix = "mailcp-downloads/";
 const jobPrefix = "mailcp-job-downloads/";
+const orphanPagesPerPrefix = 6;
+// Expired rows, two conditional deletes, cursor read/write and one registration check per R2 page.
+export const downloadCleanupQueries = 5 + 2 * orphanPagesPerPrefix;
 const resourceId = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const keyFor = (id: string, job?: string | null) => (job ? jobPrefix : downloadPrefix) + id;
 
-interface StoredLocation { id: string; job_id: string | null; stored_at: number | null }
+interface StoredLocation { id: string; job_id: string | null }
 interface StoredDownload { id: string; job_id: string | null; retained_until: number; name: string; mime_type: string; size: number }
 export interface Download { resource_id: string; uri: string; name: string; mime_type: string; size: number; expires_at: string }
-
-function downloadKeys(file: StoredLocation) {
-  const key = keyFor(file.id, file.job_id);
-  return file.stored_at === null && !file.job_id && resourceId.test(file.id) ? [key, file.id] : [key];
-}
+export interface ForwardResource { id: string; size: number; storedAt: number }
+export interface DownloadInput { account: AccountRecord; source: string; file: Binary }
 
 function downloadLink(ctx: Context, file: StoredDownload): Download {
   const url = new URL(`${file.job_id ? adminApiPath : ""}/resource/${file.id}`, adminOrigin(ctx.env));
@@ -29,70 +33,121 @@ export function temporaryBucket(env: { TEMP?: R2Bucket }) {
   return env.TEMP ?? unsupported("Temporary binary resources require an R2 binding.");
 }
 
-export async function download(context: Context, account: AccountRecord, source: string, file: Binary, job?: string) {
+function forwardBinding(ctx: Context, job: string, ordinal: number, id: string) {
+  return ["forward-mime", ctx.access.userId, ctx.access.grantId, job, String(ordinal), id];
+}
+
+export async function storeForwardMime(ctx: Context, job: string, ordinal: number, mime: string): Promise<ForwardResource> {
+  const bucket = temporaryBucket(ctx.env);
+  const id = crypto.randomUUID();
+  const sealed = await ctx.accounts.vault.seal(mime, ...forwardBinding(ctx, job, ordinal, id));
+  const stored = await bucket.put(keyFor(id, job), sealed);
+  if (!stored) throw new MailcpError("UPSTREAM_UNAVAILABLE", "The forwarding snapshot could not be stored.");
+  return { id, size: stored.size, storedAt: stored.uploaded.getTime() };
+}
+
+export async function loadForwardMime(ctx: Context, job: string, ordinal: number, account: string, id: string) {
+  const row = await ctx.env.DB.prepare(`SELECT id FROM attachment_resources WHERE id=? AND job_id=? AND account_id=?
+    AND user_id=? AND grant_id=? AND purpose='upload' AND stored_at IS NOT NULL AND retained_until>?`)
+    .bind(id, job, account, ctx.access.userId, ctx.access.grantId, Date.now()).first();
+  const object = row && await temporaryBucket(ctx.env).get(keyFor(id, job));
+  if (!object) throw new MailcpError("CONFLICT", "The forwarding snapshot is unavailable. Submit a new request.");
+  return ctx.accounts.vault.open<string>(await object.text(), ...forwardBinding(ctx, job, ordinal, id));
+}
+
+export async function discardUnregisteredForwardMime(ctx: Context, job: string, files: ForwardResource[]) {
+  if (!files.length || await ctx.env.DB.prepare("SELECT 1 FROM jobs WHERE id=?").bind(job).first()) return;
+  await temporaryBucket(ctx.env).delete(files.map(file => keyFor(file.id, job)));
+}
+
+export function downloadMetadata(file: Binary) {
+  return { name: cut(file.name, 250).content, mime_type: cut(file.mimeType, 120).content, size: file.data.byteLength };
+}
+
+export async function downloadBatch(context: Context, files: readonly DownloadInput[], job?: string): Promise<PromiseSettledResult<Download>[]> {
+  if (!files.length) return [];
   const bucket = temporaryBucket(context.env);
   const db = context.env.DB;
-  const id = crypto.randomUUID();
-  const key = keyFor(id, job);
-  const { userId, grantId, permissionRevision } = context.access;
-  const name = file.name.slice(0, 250);
-  const mimeType = file.mimeType.slice(0, 120);
-  const size = file.data.byteLength;
-  const started = Date.now();
-  // Rows with stored_at derive their retention deadline from that timestamp.
+  const { userId, grantId } = context.access;
+  const metadata = files.map(({ account, source, file }) => ({ id: crypto.randomUUID(), account: account.id,
+    version: account.auth_version, source, ...downloadMetadata(file) }));
   const inserted = await db.prepare(`INSERT INTO attachment_resources
-    (id,user_id,account_id,grant_id,name,mime_type,size,purpose,expires_at,permission_revision,source_ref,account_version,job_id,stored_at)
-    SELECT ?,?,?,?,?,?,?,'download',0,?,?,?,?,? WHERE ? IS NULL OR EXISTS (
-      SELECT 1 FROM jobs WHERE id=? AND user_id=? AND grant_id=? AND grant_version=? AND state='running'
-    )`).bind(id, userId, account.id, grantId, name, mimeType, size, permissionRevision ?? 1, source,
-    account.auth_version, job ?? null, started, job ?? null, job ?? null, userId, grantId, context.access.version).run();
+    (id,user_id,account_id,grant_id,name,mime_type,size,purpose,source_ref,account_version,job_id,stored_at)
+    SELECT json_extract(value,'$.id'),?1,json_extract(value,'$.account'),?2,json_extract(value,'$.name'),
+      json_extract(value,'$.mime_type'),json_extract(value,'$.size'),'download',json_extract(value,'$.source'),
+      json_extract(value,'$.version'),?3,?4 FROM json_each(?5) WHERE ?3 IS NULL OR EXISTS (
+      SELECT 1 FROM jobs WHERE id=?3 AND user_id=?1 AND grant_id=?2 AND grant_version=?6 AND state='running'
+    )`).bind(userId, grantId, job ?? null, Date.now(), JSON.stringify(metadata), context.access.version).run();
   if (!inserted.meta.changes) throw new MailcpError("CONFLICT", "The job is no longer running.");
-  let saved: StoredDownload;
-  try {
-    const stored = await bucket.put(key, file.data);
+  const uploads = await Promise.allSettled(metadata.map(async ({ id }, index) => {
+    const stored = await bucket.put(keyFor(id, job), files[index].file.data);
     if (!stored) throw new MailcpError("UPSTREAM_UNAVAILABLE", "The attachment could not be stored.");
-    const row = await db.prepare(`UPDATE attachment_resources SET stored_at=? WHERE id=? AND retained_until>?
-      RETURNING id,job_id,retained_until,name,mime_type,size`).bind(stored.uploaded.getTime(), id, Date.now()).first<StoredDownload>();
-    if (!row) throw new MailcpError("UPSTREAM_UNAVAILABLE", "The attachment could not be registered for download.");
-    saved = row;
+    return { id, at: stored.uploaded.getTime() };
+  }));
+  const uploaded = uploads.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+  const links = new Map<string, StoredDownload>();
+  let registrationError: unknown = new MailcpError("UPSTREAM_UNAVAILABLE", "The attachment could not be registered for download.");
+  try {
+    if (uploaded.length) {
+      const { results } = await db.prepare(`UPDATE attachment_resources AS resource SET stored_at=json_extract(upload.value,'$.at')
+        FROM json_each(?) upload WHERE resource.id=json_extract(upload.value,'$.id') AND resource.retained_until>?
+        RETURNING id,job_id,retained_until,name,mime_type,size`).bind(JSON.stringify(uploaded), Date.now()).all<StoredDownload>();
+      for (const file of results) links.set(file.id, file);
+    }
   } catch (error) {
-    await bucket.delete(key).then(() => db.prepare("DELETE FROM attachment_resources WHERE id=?").bind(id).run()).catch(() => {});
-    throw error;
+    registrationError = error;
   }
-  return downloadLink(context, saved);
+  const incomplete = metadata.filter(({ id }) => !links.has(id)).map(({ id }) => id);
+  if (incomplete.length) {
+    await bucket.delete(incomplete.map(id => keyFor(id, job))).then(() => db.prepare(`DELETE FROM attachment_resources
+      WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(incomplete)).run()).catch(() => {});
+  }
+  return uploads.map((result, index) => {
+    if (result.status === "rejected") return result;
+    const link = links.get(metadata[index].id);
+    return link ? { status: "fulfilled", value: downloadLink(context, link) } : { status: "rejected", reason: registrationError };
+  });
 }
 
-export async function jobDownloadLinks(ctx: Context, job: string, ids: string[], includeUnlinked: boolean) {
-  const { userId, grantId, permissionRevision } = ctx.access;
-  const { results } = await ctx.env.DB.prepare(`SELECT id,job_id,retained_until,name,mime_type,size FROM attachment_resources
-    WHERE id IN (SELECT value FROM json_each(?)) AND (job_id=? OR (? AND job_id IS NULL))
-    AND user_id=? AND grant_id=? AND permission_revision=? AND purpose='download' AND retained_until>?`)
-    .bind(JSON.stringify(ids), job, includeUnlinked, userId, grantId, permissionRevision ?? 1, Date.now()).all<StoredDownload>();
-  return new Map(results.map(file => [file.id, downloadLink(ctx, file)]));
+export async function jobDownloadLinks(ctx: Context, job: string, ids: string[]) {
+  const { userId, grantId } = ctx.access;
+  const { results } = await ctx.env.DB.prepare(`SELECT r.id,r.job_id,r.retained_until,r.name,r.mime_type,r.size,r.source_ref
+    FROM attachment_resources r JOIN accounts a ON a.id=r.account_id AND a.user_id=r.user_id
+    WHERE r.id IN (SELECT value FROM json_each(?)) AND r.job_id=?
+    AND r.user_id=? AND r.grant_id=? AND r.purpose='download' AND r.retained_until>? AND a.auth_version=r.account_version
+    AND r.stored_at IS NOT NULL AND r.source_ref IS NOT NULL`)
+    .bind(JSON.stringify(ids), job, userId, grantId, Date.now())
+    .all<StoredDownload & { source_ref: string }>();
+  return new Map(results.map(file => [file.id, { link: downloadLink(ctx, file), source: file.source_ref }]));
 }
 
-export async function downloadObject(bucket: R2Bucket, file: StoredLocation) {
-  for (const key of downloadKeys(file)) {
-    const object = await bucket.get(key);
-    if (object) return object;
-  }
-  return null;
+export function downloadObject(bucket: R2Bucket, file: StoredLocation) {
+  return bucket.get(keyFor(file.id, file.job_id));
 }
 
 const expiredDownloads = `retained_until<=? OR (job_id IS NOT NULL AND stored_at<=? AND NOT EXISTS (
   SELECT 1 FROM jobs j WHERE j.id=attachment_resources.job_id AND (
     j.state IN ('queued','running','cancel_requested') OR (j.state='completed' AND j.approved_result IS NOT NULL)
+    OR (attachment_resources.purpose='upload' AND j.state IN ('failed','partial_failed') AND j.sealed IS NOT NULL AND j.updated_at>?)
   )
 ))`;
 
 export async function cleanDownloads(db: D1Database, bucket: R2Bucket, now: number, includeOrphans = true) {
   const cutoff = now - ordinaryLifetime;
-  const files = (await db.prepare(`SELECT id,job_id,stored_at FROM attachment_resources WHERE ${expiredDownloads}
-    ORDER BY retained_until LIMIT 500`).bind(now, cutoff).all<StoredLocation>()).results;
+  const retryCutoff = now - jobRetryLifetime;
+  const files = (await db.prepare(`SELECT id,job_id,purpose FROM attachment_resources WHERE ${expiredDownloads}
+    ORDER BY retained_until LIMIT 500`).bind(now, cutoff, retryCutoff).all<StoredLocation & { purpose: string }>()).results;
   if (files.length) {
-    await bucket.delete(files.flatMap(downloadKeys));
-    await db.prepare(`DELETE FROM attachment_resources WHERE id IN (SELECT value FROM json_each(?)) AND (${expiredDownloads})`)
-      .bind(JSON.stringify(files.map(file => file.id)), now, cutoff).run();
+    const remove = (locations: StoredLocation[]) => db.prepare(`DELETE FROM attachment_resources
+      WHERE id IN (SELECT value FROM json_each(?)) AND (${expiredDownloads}) RETURNING id,job_id`)
+      .bind(JSON.stringify(locations.map(file => file.id)), now, cutoff, retryCutoff);
+    const snapshots = files.filter(file => file.purpose === "upload");
+    const downloads = files.filter(file => file.purpose === "download");
+    // Drop the snapshot's registration before touching R2. A concurrent retry can only claim registered snapshots.
+    const claimed = snapshots.length ? (await remove(snapshots).all<StoredLocation>()).results : [];
+    const keys = [...claimed, ...downloads].map(file => keyFor(file.id, file.job_id));
+    if (keys.length) await bucket.delete(keys);
+    if (downloads.length) await remove(downloads).run();
   }
   if (!includeOrphans) return;
 
@@ -110,7 +165,7 @@ export async function cleanDownloads(db: D1Database, bucket: R2Bucket, now: numb
 
 async function orphanPage(db: D1Database, bucket: R2Bucket, cutoff: number, prefix: string, after?: string) {
   if (!after?.startsWith(prefix)) after = undefined;
-  for (let page = 0; page < 6; page++) {
+  for (let page = 0; page < orphanPagesPerPrefix; page++) {
     const listed = await bucket.list({ prefix, limit: 1000, startAfter: after });
     const candidates = listed.objects.filter(object => object.uploaded.getTime() <= cutoff && resourceId.test(object.key.slice(prefix.length)));
     if (candidates.length) {

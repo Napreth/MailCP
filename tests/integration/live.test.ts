@@ -175,7 +175,7 @@ for (const provider of ["gmail", "outlook", "imap"] as const) {
     assert.ok(message, "Seed an inbox message or configure message_id.");
     const before = rows(await invoke(client, "message_get", { message_ids: [message], format: "metadata" }))[0];
     assert.equal(before.error, undefined);
-    const body = rows(await invoke(client, "message_get", { message_ids: [message], format: "text", max_total_chars: 3000 }))[0];
+    const body = rows(await invoke(client, "message_get", { message_ids: [message], format: "text", budget: { max_total_chars: 3000 } }))[0];
     assert.equal(body.error, undefined);
     const after = rows(await invoke(client, "message_get", { message_ids: [message], format: "metadata" }))[0];
     assert.equal(after.is_read, before.is_read, "Reading the body must preserve unread state.");

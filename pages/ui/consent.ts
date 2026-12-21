@@ -26,7 +26,7 @@ export function consentPage(view: BrowserView, client: string, redirectHost: str
           <summary>${t.account.selectPermissions}</summary>
           <div class="consent-scopes" role="group" aria-label="${copy.globalPermissions}">
             ${permissionSettings(view, "global:", requested, new Set(requested), defaultFolderRules, defaultActions,
-              undefined, undefined, { requested, currentGlobal: global })}
+              undefined, { requested, currentGlobal: global })}
           </div>
           ${global.size ? "" : html`<p class="muted consent-empty consent-no-current">${t.client.noPermissions}</p>`}
         </details>
@@ -38,7 +38,7 @@ export function consentPage(view: BrowserView, client: string, redirectHost: str
               ${account.available.length ? "" : "disabled"}>${copy.useGlobal}</label>
             ${account.available.length ? html`<div class="consent-scopes consent-overrides" role="group" aria-label="${account.address}">
               ${permissionSettings(view, `${account.id}:`, account.available, new Set(account.available), defaultFolderRules,
-                defaultActions, account, undefined, { requested })}
+                defaultActions, account, { requested })}
             </div>` : html`<p class="muted consent-empty">${t.client.noPermissions}</p>`}
           </div>
         </details>`)}

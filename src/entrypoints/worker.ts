@@ -1,6 +1,6 @@
 import { OAuthResourceServer, insufficientScope } from "@cloudflare/workers-oauth-provider";
 import { admin } from "../admin/app.ts";
-import { authorizationServer, connectClientGrant, reconcileClientGrants } from "../auth/server.ts";
+import { authorizationServer, connectClientGrant } from "../auth/server.ts";
 import { connectScope, type GrantIdentity } from "../domain/scopes.ts";
 import { MailcpError, publicError } from "../domain/errors.ts";
 import { adminApiPath, adminOrigin, allReadOnlyMcpPath, mcpPath, mcpResource, type McpPath, type ResourceEnv } from "../env.ts";
@@ -30,11 +30,10 @@ function resourceServer(env: ResourceEnv, path: McpPath) {
           await accounts.limit(`grant:${result.userId}:${result.grantId}`, 180);
           await accounts.limit(`user:${result.userId}`, 300);
           const context = new Context(bindings, result, traceId);
-          if (result.oauthConnectionPending || result.oauthReconciliationDue) {
+          if (result.oauthConnectionPending) {
             if (!clientId) throw new MailcpError("UNAUTHENTICATED", "The authorization is invalid.");
             const connect = () => connectClientGrant(bindings, props, clientId, execution.auth.audience, execution);
-            if (result.oauthConnectionPending) return await mcp(context, request, execution, allReadOnlyHints, connect);
-            execution.waitUntil(connect().catch(() => {}));
+            return await mcp(context, request, execution, allReadOnlyHints, connect);
           }
           return mcp(context, request, execution, allReadOnlyHints);
         } catch (error) {
@@ -89,8 +88,8 @@ export default {
     for (const [name, value] of Object.entries(cors)) headers.set(name, value);
     return new Response(response.body, { status: response.status, headers });
   },
-  async scheduled(event, env, execution) {
-    if (event.cron === "17 * * * *") await Promise.all([maintain(env), reconcileClientGrants(env, execution)]);
+  async scheduled(event, env) {
+    if (event.cron === "17 * * * *") await maintain(env);
     if (event.cron === "*/15 * * * *" && env.TEMP) await cleanDownloads(env.DB, env.TEMP, Date.now(), false);
     if (event.cron === "43 2 * * *") await authorizationServer(env).purgeExpiredData(env);
   },

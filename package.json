@@ -18,7 +18,7 @@
     "build": "wrangler deploy --dry-run --outdir .wrangler/build/mailcp",
     "build:pages": "node scripts/build-pages.ts",
     "dev": "node scripts/instance.ts dev",
-    "db:local": "wrangler d1 execute DB --local -c wrangler.jsonc --file schema.sql",
+    "db:local": "node scripts/instance.ts db:local",
     "db:remote": "node scripts/instance.ts db:remote",
     "deploy": "node scripts/instance.ts deploy",
     "deploy:pages": "node scripts/instance.ts deploy:pages"
@@ -49,7 +49,7 @@
     "wrangler": "4.169.0"
   },
   "overrides": {
-    "@modelcontextprotocol/client": { "cross-spawn": "7.1.0" },
+    "@modelcontextprotocol/client": { "cross-spawn": "7.1.1" },
     "miniflare": { "ws": "8.23.0" }
   }
 }

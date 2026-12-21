@@ -1,32 +1,34 @@
 import { z } from "zod";
-import { credentialFromToken, googleScopes, outlookUsesDeviceCode, startOAuth, upstreamConfig, type OAuthFlow } from "../auth/upstream.ts";
+import { credentialFromToken, gmailAliasScopes, gmailInsertGrantTooBroad, oauthScopes, outlookUsesDeviceCode, startOAuth, upstreamConfig,
+  type OAuthFlow, type OAuthProvider } from "../auth/upstream.ts";
 import { saveFlow, takeFlow, type AuthContext, type Session } from "../auth/browser.ts";
 import { Credentials } from "../credentials/credentials.ts";
 import { accountAllows, accountSettings, defaultMailPort, type AccountConfig, type AccountRecord, type AccountSettings, type Credential, type Server } from "../domain/account.ts";
 import { invalid, MailcpError, upstreamError } from "../domain/errors.ts";
 import type { ProviderKind } from "../domain/model.ts";
+import { senderAddresses } from "../domain/recipient-policy.ts";
 import type { References } from "../domain/references.ts";
-import { defaultFolderRules, type AccountPolicy } from "../domain/scopes.ts";
+import type { AccountPolicy } from "../domain/scopes.ts";
 import { adminOrigin, type AuthEnv } from "../env.ts";
-import { editableAccountScopes, nativeCapability, nativePermissions } from "../providers/capabilities.ts";
+import { editableAccountScopes, nativeCapability } from "../providers/capabilities.ts";
 import { gmailClient } from "../providers/google.ts";
 import { Graph } from "../providers/graph.ts";
 import { probeImap } from "../providers/imap.ts";
+import { probeSmtp } from "../providers/smtp.ts";
 import { mailServer } from "../security/hosts.ts";
 import { Accounts } from "../storage/accounts.ts";
 import { initiateDeviceAuthorization, pollDeviceAuthorizationGrant, randomNonce, randomState, type DeviceAuthorizationResponse } from "openid-client";
 import { pageData } from "./page-data.ts";
 import { submittedActions } from "./action-permissions.ts";
-import { submittedGroups, submittedRules } from "./client-permissions.ts";
+import { permissionFields, requirePermissionFields, submittedGroups, submittedRules } from "./client-permissions.ts";
 import { browserView, localizedError } from "./i18n.ts";
 
-type OAuthProvider = "gmail" | "outlook";
 type AccountForm = Record<string, unknown>;
 type ImapCredential = Extract<Credential, { kind: "imap" }>;
 type OAuthTokens = Parameters<typeof credentialFromToken>[0] & { claims(): { sub?: string; email?: unknown; email_verified?: unknown; name?: unknown } | undefined; scope?: string };
 interface FormSettings { displayName: string | null; settings: AccountSettings }
 type MailboxFlow = Pick<OAuthFlow, "provider" | "scopes" | "settings" | "displayName" | "account" | "address"> & { expectedAddress?: string };
-type MailboxRetry = FormSettings & { userId: string; address: string; message: string; version?: number };
+type MailboxRetry = FormSettings & { userId: string; address: string; message: string; version?: number; settingsUpdatedAt?: number };
 type OutlookDeviceFlow = MailboxFlow & { userId: string; expiresAt: number; device: DeviceAuthorizationResponse };
 const devicePurpose = "outlook-device";
 
@@ -37,7 +39,7 @@ export async function recoverMailbox(c: AuthContext, current: Session, flow: Mai
   const retry = randomState();
   await saveFlow(c, retry, `mailbox-retry:${path}`, {
     userId: current.user_id, address: flow.address, settings: flow.settings, displayName: flow.displayName ?? null,
-    message: localizedError(browserView(c), problem), version: flow.account?.version,
+    message: localizedError(browserView(c), problem), version: flow.account?.version, settingsUpdatedAt: flow.account?.settingsUpdatedAt,
   } satisfies MailboxRetry);
   return c.redirect(`${path}?retry=${retry}`, 303);
 }
@@ -55,7 +57,6 @@ export async function mailboxRetry(c: AuthContext, current: Session) {
 const displayField = z.string().trim().max(250).regex(/^[^\u0000-\u001f\u007f]*$/u);
 const email = z.email().max(254);
 const mailboxAddress = z.string().trim().pipe(email);
-const gmailAliasScopes = [googleScopes.settings, googleScopes.fullMail, googleScopes.mailWrite, googleScopes.mailRead];
 
 export function parseMailboxAddress(value: unknown) {
   const parsed = mailboxAddress.safeParse(value);
@@ -63,12 +64,7 @@ export function parseMailboxAddress(value: unknown) {
   return parsed.data;
 }
 
-export function parseAccountPermissions(form: AccountForm, provider: AccountRecord["provider"]): AccountSettings["permissions"] {
-  return { read: form.read === "on", write: form.write === "on", send: form.send === "on",
-    delete: provider === "gmail" && form.delete === "on" };
-}
-
-export function parseAccountSettings(form: AccountForm, provider: AccountRecord["provider"]): FormSettings {
+export function parseAccountSettings(form: AccountForm): FormSettings {
   const displayName = displayField.safeParse(form.display_name ?? "");
   const sender = displayField.safeParse(form.sender_name ?? "");
   const aliasField = form.aliases ?? "";
@@ -81,73 +77,34 @@ export function parseAccountSettings(form: AccountForm, provider: AccountRecord[
     settings: accountSettings({
       senderName: sender.data || null,
       aliases: [...new Set(aliases.map(value => value.toLowerCase()))],
-      permissions: parseAccountPermissions(form, provider),
     }),
   };
 }
 
-export function mailboxPolicy(provider: ProviderKind, settings: AccountSettings, config?: AccountConfig): AccountPolicy {
-  if (settings.policy) return settings.policy;
-  const selected = editableAccountScopes(provider, config).filter(scope => accountAllows(settings, scope, provider));
-  return { scopes: selected, folders: selected.includes("mail.draft.edit") ? defaultFolderRules : {}, actions: { confirm: [] } };
-}
-
 export function submittedMailboxPolicy(form: AccountForm, provider: ProviderKind, refs: References,
-  settings: AccountSettings, account?: Pick<AccountRecord, "id" | "config" | "address">): AccountPolicy {
+  settings: AccountSettings, account?: Pick<AccountRecord, "id" | "config" | "address" | "settings">): AccountPolicy {
+  if (form.permissions_mode !== "account" || form.action_policy !== "on") invalid("Select account permissions.");
   const prefix = "mailbox:";
+  const identity = account && { address: account.address, settings };
+  const senders = account && identity && [...new Set([...senderAddresses(account), ...senderAddresses(identity)])];
+  const profileFields = account ? ["revision", "updated_at", "display_name", "sender_name", "aliases"] : ["provider", "address"];
+  const servers = provider === "imap" ? ["imap", "smtp"].flatMap(kind =>
+    ["host", "port", "tls", "user", "auth_type", "password"].map(field => `${kind}_${field}`)) : [];
+  requirePermissionFields(form, [...profileFields, ...servers, ...permissionFields(prefix, senders)]);
   const available = editableAccountScopes(provider, account?.config);
   const selected = [...submittedGroups(form, prefix, available)];
-  const folders = submittedRules(form, prefix, available, refs, account?.id);
-  const actions = submittedActions(form, prefix, selected, account && { address: account.address, settings });
+  const folders = submittedRules(form, prefix, available, refs, account && { id: account.id, provider });
+  const actions = submittedActions(form, prefix, selected, identity);
   const policy = { scopes: selected, folders, actions };
   if (new TextEncoder().encode(JSON.stringify(policy)).byteLength > 90_000) invalid("Choose fewer folders or recipients.");
   return policy;
 }
 
 function supportsPermissions(account: Pick<AccountRecord, "provider" | "config">, settings: AccountSettings) {
-  if (settings.policy) {
-    if (account.config.kind !== "oauth") return false;
-    const granted = new Set(account.config.scopes.map(scope => scope.toLowerCase().replace(/^https:\/\/graph\.microsoft\.com\//, "")));
-    return settings.policy.scopes.every(scope => nativeCapability(account, scope) !== "unsupported")
-      && (account.provider !== "outlook" || granted.has("mailboxsettings.read") || granted.has("mailboxsettings.readwrite"));
-  }
-  const granted = nativePermissions(account);
-  const { read, write, send, delete: remove } = settings.permissions;
-  return (!read || granted.read) && (!write || granted.write) && (!send || granted.send)
-    && (!remove || account.provider === "gmail" && nativeCapability(account, "trash.purge") === "native");
-}
-
-function oauthScopes(provider: OAuthProvider, settings: AccountSettings) {
-  if (settings.policy) {
-    const selected = new Set(settings.policy.scopes);
-    const read = selected.has("mail.read");
-    const send = selected.has("mail.send");
-    const write = (["mail.create", "mail.insert", "mail.copy", "mail.modify", "mail.draft.edit", "mail.move", "trash.restore", "trash.purge", "folder.manage"] as const)
-      .some(scope => selected.has(scope));
-    const manageTags = selected.has("tag.manage");
-    if (provider === "outlook") return ["offline_access", "User.Read",
-      write ? "Mail.ReadWrite" : read ? "Mail.Read" : "Mail.ReadBasic",
-      manageTags ? "MailboxSettings.ReadWrite" : "MailboxSettings.Read", ...(send ? ["Mail.Send"] : [])];
-    const full = selected.has("trash.purge");
-    if (full || write) return ["openid", "email", "profile", full ? googleScopes.fullMail : googleScopes.mailWrite];
-    return ["openid", "email", "profile", ...(read ? [googleScopes.mailRead] : []),
-      ...(!read || manageTags ? [googleScopes.mailTags] : []), ...(send ? [googleScopes.mailSend] : []),
-      ...(!read && settings.aliases.length ? [googleScopes.settings] : [])];
-  }
-  const { read, write, send, delete: remove } = settings.permissions;
-  if (provider === "gmail") {
-    const requested = ["openid", "email", "profile"];
-    if (remove) requested.push(googleScopes.fullMail);
-    else if (write) requested.push(googleScopes.mailWrite);
-    else if (read) requested.push(googleScopes.mailRead);
-    if (send && !write && !remove) requested.push(googleScopes.mailSend);
-    if (settings.aliases.length && !gmailAliasScopes.some(scope => requested.includes(scope))) requested.push(googleScopes.settings);
-    return requested;
-  }
-  return ["offline_access", "User.Read",
-    ...(write ? ["Mail.ReadWrite", "MailboxSettings.ReadWrite"] : read ? ["Mail.Read"] : []),
-    ...(send ? ["Mail.Send"] : []),
-  ];
+  if (!settings.policy || account.config.kind !== "oauth") return false;
+  const granted = new Set(account.config.scopes.map(scope => scope.toLowerCase().replace(/^https:\/\/graph\.microsoft\.com\//, "")));
+  return settings.policy.scopes.every(scope => nativeCapability(account, scope) !== "unsupported")
+    && (account.provider !== "outlook" || granted.has("mailboxsettings.read") || granted.has("mailboxsettings.readwrite"));
 }
 
 export async function connectOAuth(c: AuthContext, current: Session, provider: OAuthProvider, fields: FormSettings,
@@ -156,7 +113,7 @@ export async function connectOAuth(c: AuthContext, current: Session, provider: O
   const state = randomState();
   const flow = {
     provider, userId: current.user_id, scopes: requested, address, ...fields,
-    account: account ? { id: account.id, version: account.auth_version } : undefined,
+    account: account ? { id: account.id, version: account.auth_version, settingsUpdatedAt: account.settings_updated_at } : undefined,
   };
   if (provider === "outlook" && outlookUsesDeviceCode(c.env)) {
     const scopes = [...requested, "openid", "profile"];
@@ -176,7 +133,7 @@ export async function connectOAuth(c: AuthContext, current: Session, provider: O
   }
   const nonce = provider === "gmail" ? randomNonce() : undefined;
   const parameters: Record<string, string> = { login_hint: address };
-  if (provider === "gmail") Object.assign(parameters, { access_type: "offline", prompt: "consent" });
+  if (provider === "gmail") Object.assign(parameters, { access_type: "offline", prompt: "consent", include_granted_scopes: "false" });
   const { url, verifier } = await startOAuth(await upstreamConfig(c.env, provider), requested,
     new URL("/auth/provider/callback", adminOrigin(c.env)).href, state, nonce, parameters);
   await saveFlow(c, state, "upstream", {
@@ -254,7 +211,9 @@ export async function saveOAuth(c: AuthContext, current: Session, account: Accou
   const provider = account.provider;
   const added = fields.settings.aliases.filter(alias => !account.settings.aliases.includes(alias) && alias !== account.address.toLowerCase());
   const hasAliasScope = account.config.scopes.some(scope => gmailAliasScopes.includes(scope));
-  if (account.status !== "active" || !supportsPermissions(account, fields.settings) || (provider === "gmail" && added.length && !hasAliasScope)) {
+  const excessGmailScopes = gmailInsertGrantTooBroad({ provider, config: account.config, settings: fields.settings });
+  if (account.status !== "active" || !supportsPermissions(account, fields.settings) || excessGmailScopes
+    || (provider === "gmail" && added.length && !hasAliasScope)) {
     return connectOAuth(c, current, provider, fields, account.address, account);
   }
   const storage = new Accounts(c.env);
@@ -272,11 +231,15 @@ export async function finishOAuth(env: AuthEnv, userId: string, flow: MailboxFlo
   const { provider, settings } = flow;
   const storage = new Accounts(env);
   const current = flow.account ? await storage.account(userId, flow.account.id) : undefined;
-  if (current && (current.provider !== provider || current.auth_version !== flow.account!.version)) {
+  if (current && (current.provider !== provider || current.auth_version !== flow.account!.version
+    || current.settings_updated_at !== flow.account!.settingsUpdatedAt)) {
     throw new MailcpError("CONFLICT", "The account changed. Reload the page.");
   }
   const credential = credentialFromToken(tokens);
   const config: AccountConfig = { kind: "oauth", services: ["mail"], scopes: tokens.scope?.split(/\s+/).filter(Boolean) ?? flow.scopes };
+  if (gmailInsertGrantTooBroad({ provider, config, settings })) {
+    throw new MailcpError("REAUTH_REQUIRED", "Google granted extra Gmail permissions. Authorize the mailbox again.");
+  }
   if (!supportsPermissions({ provider, config }, settings)) {
     invalid("The provider did not grant the selected permissions.");
   }
@@ -304,7 +267,7 @@ export async function finishOAuth(env: AuthEnv, userId: string, flow: MailboxFlo
   await verifyAliases(provider, credential.access_token, profile.address, settings.aliases);
   if (current) {
     await storage.update(current, flow.displayName ?? null, settings, {
-      config, credential, address: profile.address, revoke: profile.address.toLowerCase() !== current.address.toLowerCase(),
+      config, credential, address: profile.address, revoke: profile.address.toLowerCase() !== current.address.toLowerCase() ? "all" : undefined,
     });
   } else {
     await storage.bind(userId, provider, profile.subject, profile.address, config, credential, settings, flow.displayName ?? profile.name);
@@ -342,15 +305,17 @@ export async function saveImap(env: AuthEnv, userId: string, form: AccountForm, 
   const existing = account?.config.kind === "imap" ? account.config : undefined;
   const imap = serverFields(form, "imap", address, existing?.imap);
   const smtp = value(form, "smtp_host", 256, true).trim() ? serverFields(form, "smtp", address, existing?.smtp) : undefined;
-  if (accountAllows(fields.settings, "mail.send", "imap") && !smtp) invalid("Configure SMTP to enable sending.");
+  const canSend = accountAllows(fields.settings, "mail.send");
+  const enablingSend = canSend && account !== undefined && !accountAllows(account.settings, "mail.send");
+  if (canSend && !smtp) invalid("Configure SMTP to enable sending.");
   const sameImap = sameServer(imap, existing?.imap);
   const sameSmtp = sameServer(smtp, existing?.smtp);
   const imapSecret = value(form, "imap_password", 8192, true);
   const smtpSecret = value(form, "smtp_password", 8192, true);
-  const imapMode = form.imap_auth_type ?? form.auth_type;
-  const smtpMode = form.smtp_auth_type ?? form.auth_type;
-  if (account?.status === "active" && sameImap && sameSmtp && !imapSecret && !smtpSecret
-    && imapMode === "keep" && (!smtp || smtpMode === "keep")) {
+  const imapMode = form.imap_auth_type;
+  const smtpMode = form.smtp_auth_type;
+  if (account?.status === "active" && sameImap && sameSmtp && !enablingSend && !imapSecret && !smtpSecret
+    && imapMode === "keep" && (!smtp || (smtpMode === "keep" && existing?.smtpVersion !== undefined))) {
     await storage.update(account, fields.displayName, fields.settings);
     return;
   }
@@ -361,24 +326,37 @@ export async function saveImap(env: AuthEnv, userId: string, form: AccountForm, 
     }) : undefined;
   const savedImap = saved?.kind === "imap" ? saved : undefined;
   function mode(input: unknown, previous: ImapCredential["auth_type"] | undefined) {
-    if (input === "keep") return previous ?? "password";
+    if (input === "keep" && previous) return previous;
     if (input === "password" || input === "oauth2") return input;
     invalid("Select an authentication method.");
   }
   const authType = mode(imapMode, savedImap?.auth_type);
-  const savedSmtpMode = savedImap?.smtp_auth_type ?? savedImap?.auth_type;
+  const savedSmtpMode = savedImap?.smtp_auth_type;
   const smtpAuthType = smtp ? mode(smtpMode, savedSmtpMode) : undefined;
   const imapPassword = imapSecret || (authType === savedImap?.auth_type && sameImap ? savedImap?.imap : undefined);
   const smtpPassword = smtpSecret || (smtpAuthType === savedSmtpMode && sameSmtp ? savedImap?.smtp : undefined);
   if (!imapPassword || (smtp && !smtpPassword)) invalid("Enter credentials for the configured servers.");
+  const imapChanged = !sameImap || authType !== savedImap?.auth_type || imapPassword !== savedImap?.imap;
+  const smtpConnectionChanged = !sameSmtp || Boolean(smtp && smtpAuthType !== savedSmtpMode);
+  const smtpChanged = smtpConnectionChanged || Boolean(smtp && (smtpPassword !== savedImap?.smtp || existing?.smtpVersion === undefined));
+  const authorizationChanged = account?.status !== "active" || imapChanged;
+  const smtpVersion = existing?.smtpVersion === undefined ? 1 : existing.smtpVersion + Number(smtpChanged);
   const credential: ImapCredential = { kind: "imap", auth_type: authType, imap: imapPassword,
-    smtp: smtp ? smtpPassword : undefined, smtp_auth_type: smtpAuthType };
-  const capabilities = await probeImap(imap, smtp, credential).catch(error => { throw upstreamError(error); });
-  const config: AccountConfig = { kind: "imap", services: ["mail"], imap, smtp, ...capabilities };
+    smtp: smtp ? smtpPassword : undefined, smtp_auth_type: smtpAuthType, smtpVersion };
+  const capabilities = authorizationChanged ? await probeImap(imap, credential).catch(error => { throw upstreamError(error); })
+    : { extensions: existing?.extensions, keywords: existing?.keywords };
+  if (smtp && (smtpChanged || enablingSend)) await probeSmtp(smtp, credential).catch(error => { throw upstreamError(error); });
+  const config: AccountConfig = { kind: "imap", services: ["mail"], imap, smtp, smtpVersion, ...capabilities };
   if (fields.settings.policy?.scopes.includes("trash.purge") && nativeCapability({ provider: "imap", config }, "trash.purge") === "unsupported") {
     invalid("This IMAP server does not support permanent deletion.");
   }
+  if (account && !authorizationChanged && !smtpChanged) {
+    await storage.update(account, fields.displayName, fields.settings);
+    return;
+  }
   const externalKey = JSON.stringify([imap.host, imap.port, imap.user]);
-  if (account) await storage.update(account, fields.displayName, fields.settings, { config, credential, externalKey, revoke: !sameImap || !sameSmtp });
+  if (account) await storage.update(account, fields.displayName, fields.settings, {
+    config, credential, externalKey, authorizationChanged, revoke: !sameImap ? "all" : smtpConnectionChanged ? "send" : undefined,
+  });
   else await storage.bind(userId, "imap", externalKey, address, config, credential, fields.settings, fields.displayName);
 }

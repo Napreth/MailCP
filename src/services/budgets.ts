@@ -1,18 +1,60 @@
+import type { Tool } from "../domain/input.ts";
 import type { Attachment, Message } from "../domain/model.ts";
 import { MailcpError } from "../domain/errors.ts";
+import { cut, shorten } from "../domain/text.ts";
 
 export const responseBytes = 128 * 1024;
+// An approved read is nested in the job_get response.
+export const approvedReadBytes = responseBytes - 2048;
 export function byteLength(value: unknown) { return new TextEncoder().encode(JSON.stringify(value)).byteLength; }
 
-export function cut(value: string, length: number, offset = 0) {
-  let end = Math.min(value.length, offset + length);
-  if (end < value.length) {
-    const next = value.charCodeAt(end);
-    if (next >= 0xdc00 && next <= 0xdfff) end += end === offset + 1 ? 1 : -1;
-  }
-  return { content: value.slice(offset, end), offset: end, truncated: end < value.length };
+const externalRead = new Set<Tool>([
+  "job_get", "message_list", "message_search", "message_get", "folder_list", "folder_get", "tag_list", "attachment_list",
+  "attachment_get",
+]);
+
+export function responseMetadata(tool: Tool, trace: string) {
+  return { trace_id: trace, untrusted_external_content: externalRead.has(tool) || undefined };
 }
-export function shorten(value?: string, limit = 200) { return value === undefined ? undefined : cut(value, limit).content; }
+
+export function sizedPage<T>(
+  fields: object, items: T[], more: boolean, cursor: (last: T, count: number) => string, max = responseBytes,
+) {
+  // Count the visible items once, including the commas between them. The last page needs no cursor.
+  const header = byteLength({ ...fields, items: [], has_more: false });
+  const prefix = [0];
+  for (const item of items) {
+    const size = prefix[prefix.length - 1] + (prefix.length > 1 ? 1 : 0) + byteLength(item);
+    if (header + size > max) break;
+    prefix.push(size);
+  }
+  if (!more && prefix.length === items.length + 1 && header <= max) {
+    return { items, has_more: false, next_cursor: undefined };
+  }
+  for (let count = prefix.length - 1; count > 0; count--) {
+    const next_cursor = cursor(items[count - 1], count);
+    if (byteLength({ ...fields, items: [], has_more: true, next_cursor }) + prefix[count] <= max) {
+      return { items: items.slice(0, count), has_more: true, next_cursor };
+    }
+  }
+  throw new MailcpError("PAYLOAD_TOO_LARGE", "The next item and page metadata exceed the response budget.");
+}
+
+// The caller has already counted the empty JSON string and all metadata.
+export function bodySegment(value: string, length: number, offset: number, available: number) {
+  const segment = cut(value, length, offset);
+  if (!segment.content || byteLength(segment.content) - 2 <= available) return segment;
+  let low = 0;
+  let high = segment.content.length;
+  while (low + 1 < high) {
+    const middle = Math.floor((low + high) / 2);
+    const part = cut(value, middle, offset);
+    if (byteLength(part.content) - 2 <= available) low = middle;
+    else high = middle;
+  }
+  if (!low) throw new MailcpError("PAYLOAD_TOO_LARGE", "Request less metadata to leave room for the message body.");
+  return cut(value, low, offset);
+}
 
 function people<T extends { name?: string; address: string }>(items?: T[], maximum = 25) {
   return items?.slice(0, maximum).map(value => ({ ...value, name: shorten(value.name, 120), address: cut(value.address, 254).content }));

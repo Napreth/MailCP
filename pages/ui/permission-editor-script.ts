@@ -230,9 +230,8 @@ export const permissionEditorScript = `(() => {
       const roles = restricted(mode) ? Array.from(sourceRule.querySelectorAll("[data-folder-role]:checked"), input => input.value) : [];
       const names = restricted(mode) ? JSON.parse(sourceRule.querySelector("[data-folder-names]").value) : [];
       const accountPicker = destinationRule.querySelector("[data-folder-account]");
-      const legacy = restricted(mode) && !roles.length && !names.length && sourceRule.querySelector("[data-folder-legacy]")?.value === "on";
       directoryEditors.get(destinationRule.querySelector("[data-portable-folders]"))({ roles, names });
-      directoryEditors.get(accountPicker)(legacy ? JSON.parse(accountPicker.dataset.legacyFolders) : []);
+      directoryEditors.get(accountPicker)([]);
     }
   }
 
@@ -314,7 +313,7 @@ export const permissionEditorScript = `(() => {
     const picker = setting.querySelector("[data-folder-rule]");
     if (!picker) return;
     picker.hidden = disabled || !restricted(control.value);
-    for (const input of picker.querySelectorAll("[data-folder-value], [data-folder-role], [data-folder-legacy], [data-folder-names]")) {
+    for (const input of picker.querySelectorAll("[data-folder-value], [data-folder-role], [data-folder-names]")) {
       input.disabled = picker.hidden;
     }
   }
@@ -325,13 +324,7 @@ export const permissionEditorScript = `(() => {
     const add = picker.querySelector("[data-folder-name-add]");
     const chips = picker.querySelector("[data-folder-name-chips]");
     const status = picker.querySelector("[data-folder-name-status]");
-    const note = picker.querySelector("[data-folder-legacy-note]");
-    const legacy = note?.querySelector("[data-folder-legacy]");
     let names = JSON.parse(input.value);
-
-    function syncLegacy() {
-      if (note) note.hidden = legacy.value !== "on" || names.length > 0 || Boolean(picker.querySelector("[data-folder-role]:checked"));
-    }
 
     function renderNames() {
       input.value = JSON.stringify(names);
@@ -341,7 +334,6 @@ export const permissionEditorScript = `(() => {
         syncNames();
         entry.focus();
       })));
-      syncLegacy();
     }
 
     function syncNames() {
@@ -374,13 +366,6 @@ export const permissionEditorScript = `(() => {
     });
     form.addEventListener("submit", event => {
       if (event.submitter?.value !== "deny" && !input.disabled && !addName()) event.preventDefault();
-    });
-    picker.addEventListener("change", syncLegacy);
-    note?.querySelector("[data-clear-legacy]").addEventListener("click", () => {
-      legacy.value = "off";
-      syncLegacy();
-      picker.querySelector("[data-folder-role]").focus();
-      updateSaveStatus();
     });
     renderNames();
     directoryEditors.set(picker, value => {
@@ -473,8 +458,14 @@ export const permissionEditorScript = `(() => {
       more.hidden = !failed && !page?.cursor;
       more.disabled = loading;
       more.textContent = failed ? copy.retry : copy.more;
-      status.textContent = loading ? copy.loading : failed ? copy.failed : count ? "" :
-        search.value.trim() ? copy.noMatches : copy.noFolders;
+      const feedback = [];
+      if (page?.incomplete) feedback.push(copy.incomplete);
+      if (page?.incompleteRoles) feedback.push(copy.incompleteRoles);
+      if (loading) feedback.push(copy.loading);
+      else if (failed) feedback.push(copy.failed);
+      else if (!count && search.value.trim()) feedback.push(copy.noMatches);
+      else if (!count && !page?.cursor && !feedback.length) feedback.push(copy.noFolders);
+      status.textContent = feedback.join(" ");
     }
 
     async function loadFolders(next = false) {
@@ -493,8 +484,14 @@ export const permissionEditorScript = `(() => {
         const data = await response.json();
         const latest = folderPages.get(accountId);
         if (!latest || latest.cursor === page.cursor) {
-          const folders = new Map([...(latest ?? page).folders, ...data.folders].map(folder => [folder.id, folder]));
-          folderPages.set(accountId, { loaded: true, folders: [...folders.values()], cursor: data.cursor });
+          const previous = latest ?? page;
+          const folders = new Map([...previous.folders, ...data.folders].map(folder => [folder.id, folder]));
+          const warnings = data.warnings ?? [];
+          folderPages.set(accountId, {
+            loaded: true, folders: [...folders.values()], cursor: data.cursor,
+            incomplete: previous.incomplete || warnings.some(w => w.code !== "FOLDER_ROLES_INCOMPLETE"),
+            incompleteRoles: previous.incompleteRoles || warnings.some(w => w.code === "FOLDER_ROLES_INCOMPLETE"),
+          });
         }
       } catch {
         failed = true;

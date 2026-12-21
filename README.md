@@ -12,9 +12,10 @@ MailCP 是一个可自托管的远程 MCP 邮件服务。连接 Gmail、Outlook 
 
 ## 邮件与权限
 
-- `message_list` 按时间列出邮件，可按目录、发件人和时间筛选。`message_search` 搜索主题和正文，默认覆盖所有获准读取的账号和目录。例如，`{"query":"发票","filter":{"folder_roles":["inbox"]}}` 会搜索各账号的收件箱。
+- `message_list` 可按目录、发件人和时间筛选邮件。多个账号或目录按来源依次返回，IMAP 在每个目录内按 UID 降序排列。`message_search` 搜索主题和正文，默认覆盖所有获准读取的账号和目录。例如，`{"query":"发票","filter":{"folder_roles":["inbox"]}}` 会搜索各账号的收件箱。
 - 账号权限限制所有客户端。客户端选择 **使用全局设置** 时，实际权限取账号权限和客户端全局权限的交集。读、写、修改、移动等操作可按目录限定。发件白名单支持精确邮箱和域名，也可按发件别名配置。
-- 默认允许账号支持的操作，修改邮件内容仅限草稿箱，发件和永久删除需要确认。批准后任务自动执行。待审批任务保留 7 天，客户端通过 `job_get` 查看进度和结果。
+- 添加账号时默认只开启基础访问和邮件读取。发件、永久删除等操作是否需要确认，以账号和客户端保存的权限设置为准。批准后任务自动执行。待审批任务最多等待 7 天。Outlook 转发并直接发送时，审批还须在 MIME 快照到期前至少 5 分钟完成。
+- 批量操作可能分段生成预览。收到 `accepted` 后，用 `job_get` 查看进度、审批链接和最终结果。`dry_run` 只做预演，不修改邮箱。
 - 普通附件和原始邮件导出自写入起保留 24 小时，任务文件最长保留 7 天。下载链接在文件留存期内有效，需要所有者登录并通过当前读取权限检查。
 
 ## 本地运行
@@ -37,9 +38,11 @@ npm run dev
 
 ## 部署
 
-Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、OAuth API 和邮件操作，使用 D1、KV 和 Workflows，临时下载使用私有 R2。部署命令从 `mailcp.config.json` 生成实例配置，OAuth Client Secret 和加密密钥经 Wrangler 上传为 Worker Secrets。批量及长时间任务应使用 Workers Paid。 [实例配置示例](mailcp.config.example.json) · [真实环境验收](docs/IMPLEMENTATION.md#真实环境验收)
+Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、OAuth API 和邮件操作，使用 D1、KV 和 Workflows，临时下载使用私有 R2。部署命令从 `mailcp.config.json` 生成实例配置，OAuth Client Secret 和加密密钥经 Wrangler 上传为 Worker Secrets。批量任务通过多个短 Workflow 实例续跑，使用同一个任务 ID。免费版的单步 CPU 和每日配额仍适用。 [实例配置示例](mailcp.config.example.json) · [真实环境验收](docs/IMPLEMENTATION.md#真实环境验收) · [Workflows 限制](https://developers.cloudflare.com/workflows/reference/limits/)
 
-1. 为新实例创建 D1 和 KV。需要附件下载或原始邮件导出时，创建私有 R2 存储桶。
+免费部署可以省略 `WORKFLOW_SUBREQUEST_BUDGET` 或设为 `50`。Workers Paid 可以在 `mailcp.config.json` 中设置更高的整数，例如 `500`，让单个 Workflow 实例在预算内处理更多查询页或写入步骤。超过 `10000` 时，部署脚本会同时设置 Wrangler 的子请求上限。该设置控制 MailCP 的分段预算，每日额度和邮件服务商的限流仍按各自规则执行。 [Cloudflare Workflows 子请求限制](https://developers.cloudflare.com/workflows/reference/limits/#increasing-workflow-subrequest-limits)
+
+1. 为新实例创建 D1 和 KV。需要附件下载、原始邮件导出或审批后直接发送 Outlook 转发邮件时，创建私有 R2 存储桶。
 
    ```sh
    npx wrangler d1 create mailcp
@@ -47,7 +50,7 @@ Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、
    npx wrangler r2 bucket create mailcp-temporary
    ```
 
-2. 在 `mailcp.config.json` 填写 Cloudflare 账户 ID、D1 ID 和 OAuth KV ID。设置 `PUBLIC_ORIGIN` 为 Worker 的 HTTPS origin，`ADMIN_ORIGIN` 为 Pages 的 HTTPS origin。使用 R2 时填写 MailCP 的私有临时桶，分别给 `mailcp-downloads/` 和 `mailcp-job-downloads/` 设置 1 天和 7 天的过期规则。留空会停用相关下载和导出。
+2. 在 `mailcp.config.json` 填写 Cloudflare 账户 ID、D1 ID 和 OAuth KV ID。设置 `PUBLIC_ORIGIN` 为 Worker 的 HTTPS origin，`ADMIN_ORIGIN` 为 Pages 的 HTTPS origin。使用 R2 时填写 MailCP 的私有临时桶，分别给 `mailcp-downloads/` 和 `mailcp-job-downloads/` 设置 1 天和 7 天的过期规则。
 3. 首次部署为签名和加密分别生成一个随机的 32 字节无填充 Base64URL 密钥。将签名密钥填入 `SIGNING_KEY`，加密密钥填入 `DATA_KEYS["1"]`，并使用 `DATA_KEY_VERSION` 为 `"1"`。已有实例应沿用原密钥及版本，文件中留空的密钥由 Wrangler 从现有 Worker 继承。
    - Gmail 启用 Gmail API，注册 **Web** OAuth 客户端，回调填写 `ADMIN_ORIGIN/auth/provider/callback`。将 Client ID 和 Client Secret 填入实例配置。[Google Web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
    - Outlook 在 Microsoft Entra 注册应用。选择支持个人 Microsoft 账号的账户类型，打开 **Allow public client flows**，在 **移动和桌面应用程序** 下登记 `https://login.microsoftonline.com/common/oauth2/nativeclient`。填写 `MICROSOFT_CLIENT_ID`，保留 `MICROSOFT_AUTH_MODE` 为 `"device"`，将 `MICROSOFT_CLIENT_SECRET` 留空。`MICROSOFT_TENANT` 设为 `"consumers"` 时只接受个人 Microsoft 账号，设为 `"common"` 时也接受工作或学校账号。已有的 Outlook Web 客户端可使用 `"web"` 模式、Client Secret 和上面的 Web 回调。[微软设备码设置](https://learn.microsoft.com/en-us/entra/msal/dotnet/acquiring-tokens/desktop-mobile/device-code-flow)
@@ -62,6 +65,32 @@ Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、
    ```
 
 部署完成后，打开 `ADMIN_ORIGIN/`，用配置的 Cloudflare 所有者账户登录。IMAP/SMTP 使用公网域名，加密方式和端口可独立配置。
+
+### 升级已有实例
+
+如果 `mailcp.config.json` 中还有 `SEND_CONFIRMATION` 或 `GOOGLE_ALLOW_PURGE`，请在升级前移除。新版按账号和客户端保存的权限控制发送确认和永久删除。升级时请在管理页核对这两项权限。
+
+发布前，用旧版完成待审批、排队或运行中的旧格式任务。也可以取消这些任务，再核对已执行的结果。切换时保留原幂等键，同一个请求重试会返回已有任务。同一键的旧记录若保存了不同请求，冲突检查会持续到两条记录的有效期都结束。
+
+先执行 `npm run db:remote`，再发布同一版本的 Worker 和 Pages。已有 `mail_page_history` 表的实例也要执行此步骤，补齐长查询使用的 `mail_page_paths`、`mail_page_members` 和清理触发器。准备阶段允许两版 Worker 同时登记附件，并为新版登记的附件填写旧版下载所需的授权修订号。
+
+```sh
+npm run db:remote
+npm run deploy
+npm run deploy:pages
+```
+
+准备脚本会根据已完成的读取审批记录补正可核实的附件修订号。切换期间完成的读取审批也会自动补正。回退前，早期准备脚本期间生成、且被错误登记为修订号 `1` 的普通下载链接需用新版 Worker 重新生成，才能在旧版下载。
+
+切换后，检查以下三项。
+
+- **SMTP 发件**。缺少 `smtpVersion` 的账号需要重新验证 SMTP。打开账号的「服务器设置」，核对发信服务器和认证方式，按需重新输入凭据并保存。验证通过前，发件能力不可用，IMAP 收信不受影响。
+- **选择集**。用 `selection_create` 重新创建旧格式选择集。按查询重新选取时，先用 `selection_get` 核对邮件范围，再把新的 `selection_id` 用于批量操作。
+- **分段读取**。升级后请重新开始尚未读完的邮件列表和搜索（包括多目录查询和 Gmail 会话），以及标签列表、Gmail 和 IMAP 目录列表。邮件列表和搜索的续页游标必须包含页码。正文续读和同一封邮件内的附件列表也可能遇到旧游标失效。遇到 `CURSOR_EXPIRED` 时，去掉 `cursor` 重新请求。正文续读返回 `CONFLICT` 时，从头读取该封邮件，避免拼接两个版本的正文。
+
+确认新版已接管流量且旧版请求和 Workflow 已结束后，执行 `npm run db:remote -- --finalize`。这一步移除旧审批表、附件表和客户端授权表的旧列，保留有存储时间的转发快照，以及同时有存储时间和源邮件引用的下载记录。 [Workers 版本与部署](https://developers.cloudflare.com/workers/versions-and-deployments/)
+
+收尾命令会按升级时收集的 D1 登记删除 R2 中以裸 UUID 为键的旧对象。删除失败的记录会保留，重跑 `npm run db:remote -- --finalize` 即可继续清理。已丢失登记的对象需要凭原有清单核对。
 
 ## 测试
 

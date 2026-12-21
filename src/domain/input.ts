@@ -1,12 +1,11 @@
 import { z } from "zod";
-import { folderRoles, jobStates } from "./model.ts";
+import { folderRoles, jobStates, maxCursorLength } from "./model.ts";
 
 const ref = z.string().min(1).max(8192);
 const accountId = z.uuid();
-const cursor = z.string().min(1).max(24000);
+const cursor = z.string().min(1).max(maxCursorLength);
 const datetime = z.iso.datetime({ offset: true });
 const name = z.string().trim().min(1).max(250).regex(/^[^\u0000-\u001f\u007f]+$/u);
-const label = z.string().min(1).max(250);
 const query = z.string().trim().min(1).max(500);
 const key = z.string().min(1).max(160);
 const ids = z.array(ref).min(1).max(100);
@@ -62,7 +61,7 @@ export type MessageFilter = z.infer<typeof messageFilter>;
 const messageSort = z.strictObject({
   field: z.enum(["received_at", "sent_at"]), order: z.enum(["asc", "desc"]),
 });
-const messageSearchScope = messageListFilter.pick({ account_ids: true, folder_ids: true, folder_roles: true });
+const messageSearchScope = messageListFilter.pick({ account_ids: true, folder_ids: true, folder_roles: true, thread_id: true });
 const classifications = z.strictObject({
   add: ids.optional(), remove: ids.optional(), replace: z.array(ref).max(100).optional(),
 }).refine(value => value.replace === undefined || (!value.add && !value.remove), "replace is exclusive");
@@ -81,6 +80,9 @@ const batchOptions = options.optional();
 const trashEmptyOptions = options.extend({ execution: z.enum(["auto", "async"]).optional() }).optional();
 export const confirmableReads = ["message_list", "message_search", "message_get", "attachment_list", "attachment_get", "selection_create", "selection_get"] as const;
 export type ConfirmableRead = typeof confirmableReads[number];
+export const defaultReadFormats = { message_get: "text", attachment_get: "resource" } as const;
+export const defaultSelectionTtl = 86_400;
+export const defaultReadLimits = { page: 20, totalChars: 20_000, charsPerMessage: 8_000, attachmentChars: 10_000 } as const;
 const folderTransfer = z.strictObject({ folder_id: ref, parent_id: ref.nullable() });
 export const inputs = {
   account_list: z.strictObject(paging),
@@ -93,7 +95,7 @@ export const inputs = {
   message_get: z.strictObject({
     message_ids: z.array(ref).min(1).max(20), format: z.enum(["metadata", "text", "html", "raw"]).optional(),
     include_headers: z.boolean().optional(), include_quoted_text: z.boolean().optional(),
-    include_attachment_metadata: z.boolean().optional(), budget: budget.optional(), ...budget.shape,
+    include_attachment_metadata: z.boolean().optional(), budget: budget.optional(),
     cursor: cursor.optional(),
   }),
   message_create: z.strictObject({ items: batch(compose), options: batchOptions }),
@@ -109,13 +111,16 @@ export const inputs = {
   message_copy: z.strictObject({ selector: mailSelector, destination, options: batchOptions }),
   message_delete: z.strictObject({ selector: mailSelector, options: batchOptions }),
   folder_list: z.strictObject({ account_ids: accountIds.optional(), parent_id: ref.optional(), recursive: z.boolean().optional(), ...paging }),
-  folder_get: z.strictObject({ folder_ids: ids }),
+  folder_get: z.strictObject({ folder_ids: ids, cursor: cursor.optional() }),
   folder_create: z.strictObject({ items: batch(z.strictObject({ account_id: accountId, parent_id: ref.optional(), name })), options: batchOptions }),
   folder_update: z.strictObject({ items: batch(z.strictObject({ folder_id: ref, name })), options: batchOptions }),
   folder_move: z.strictObject({ items: batch(folderTransfer), options: batchOptions }),
   folder_copy: z.strictObject({ items: batch(folderTransfer), options: batchOptions }),
   folder_delete: z.strictObject({ folder_ids: ids, recursive: z.boolean().optional(), options: batchOptions }),
-  tag_list: z.strictObject({ account_ids: accountIds.optional(), type: tagType.optional(), ...paging }),
+  tag_list: z.strictObject({
+    account_ids: accountIds.optional(), type: tagType.optional(), ...paging,
+    prefer_cached: z.boolean().optional().describe("Allow an IMAP snapshot up to 30 seconds old. Omit to discover current labels."),
+  }),
   tag_create: z.strictObject({ items: batch(z.strictObject({ account_id: accountId, type: tagType, name, color: color.optional() })), options: batchOptions }),
   tag_update: z.strictObject({ items: batch(z.strictObject({ tag_id: ref, name: name.optional(), color: color.optional() })), options: batchOptions }),
   tag_delete: z.strictObject({ tag_ids: ids, options: batchOptions }),
@@ -126,13 +131,14 @@ export const inputs = {
   attachment_get: z.strictObject({
     items: batch(z.strictObject({ message_id: ref, attachment_id: ref })),
     format: z.enum(["metadata", "resource", "text"]).optional(),
+    cursor: cursor.optional(),
     budget: z.strictObject({ max_bytes: z.int().min(1).max(10_485_760).optional(), max_chars: z.int().min(1).max(20_000).optional() }).optional(),
   }),
   selection_create: z.strictObject({ selector: mailSelector, ttl: z.int().min(60).max(86_400).optional() }),
   selection_get: z.strictObject({ selection_id: z.uuid(), ...paging }),
   selection_delete: z.strictObject({ selection_ids: z.array(z.uuid()).min(1).max(100) }),
   job_list: z.strictObject({ status: z.enum(jobStates).optional(), ...paging }),
-  job_get: z.strictObject({ job_id: z.uuid(), ...paging }),
+  job_get: z.strictObject({ job_id: z.uuid(), status_only: z.boolean().optional(), ...paging }),
   job_cancel: z.strictObject({ job_ids: z.array(z.uuid()).min(1).max(100) }),
   job_retry: z.strictObject({ job_id: z.uuid(), failed_only: z.literal(true).optional(), options: batchOptions }),
 } as const;
@@ -140,5 +146,3 @@ export const inputs = {
 export type Tool = keyof typeof inputs;
 export type Input<N extends Tool> = z.infer<typeof inputs[N]>;
 export type ReadRequest = { [K in ConfirmableRead]: { tool: K; input: Input<K> } }[ConfirmableRead];
-export type Compose = z.infer<typeof compose>;
-export type ChangeClassifications = z.infer<typeof classifications>;

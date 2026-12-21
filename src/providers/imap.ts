@@ -1,29 +1,100 @@
 import { connect } from "cloudflare:sockets";
-import { ImapFlow, createSocketsTransport } from "imapflow";
+import { ImapFlow, createSocketsTransport, type ImapFlowError } from "imapflow";
 import type {
-  FetchMessageObject, ListResponse, MailboxObject, MessageAddressObject, MessageStructureObject, SearchObject, StoreOptions,
+  FetchMessageObject, ListResponse, MailboxObject, MessageAddressObject, MessageStructureObject, SearchObject,
 } from "imapflow/lib/types";
 import { senderAddress, type Credential, type Server } from "../domain/account.ts";
 import type { Address, Attachment, Folder, FolderRole, Message, Tag } from "../domain/model.ts";
 import type { Ref } from "../domain/references.ts";
 import type { SharedFolderRole } from "../domain/scopes.ts";
 import {
-  type Destination, type Draft, type FolderQuery, type MailFlags, type MailImport, type MailMutation, type MailProvider, type MailQuery, type MailRead, type ProviderContext,
-  type MutationResult,
-  type TagQuery, native,
+  type AppendPreview, type BeforeAppendMessage, type BeforeRemoveMessage, type BeforeSend, type CheckAttachmentSources, type Destination, type Draft, type DraftAttachmentSource,
+  type CheckDraftFolder, type DirectoryChange, type FolderDirectory, type FolderQuery, type FolderRelocation,
+  type MailFlags, type MailImport, type MailMutation, type MailProvider, type MailQuery, type MailRead, type ProviderContext,
+  type ImapTagCatalog, type ImapTagFolder, type ImapTagPage, type ImapTagSources, type MutationResult,
+  type TagQuery, PartialMutation, UnselectableFolderError, catalogPage, native, readConversationSource, relatedSource,
 } from "../domain/provider.ts";
-import { MailcpError, invalid, missing, unsupported, unsupportedFilter, upstreamError } from "../domain/errors.ts";
+import { MailcpError, invalid, missing, searchPageLimit, unsupported, unsupportedFilter, upstreamError } from "../domain/errors.ts";
 import { mailServer, publicDestination } from "../security/hosts.ts";
-import { aiFrom, checkSize, maxMime, mime, parseMime, presentBody, quoteMessage, relatedDraft } from "./mime.ts";
-import { sendSmtp, smtp } from "./smtp.ts";
+import { aiFrom, checkSize, editedDraft, maxMime, mime, parseMime, presentBody, quoteMessage, relatedDraft, replyAddresses, requireReplyHeader } from "./mime.ts";
+import { sendSmtp } from "./smtp.ts";
+import { requireMessageChanges, requireMessageQuery } from "./capabilities.ts";
 import { requireRecipients } from "../domain/recipient-policy.ts";
-import { imapFolderRoles, selectable } from "./imap-folders.ts";
+import {
+  exists, forbidsChildren, imapFolderRoles, imapHierarchy, type ImapPathChange, imapPathDependencies, imapPermissionRoles,
+  imapRenamePreservesPermissions, listImapFolders, materializeImapFolder, relocatedImapFolders, requireFreeMailbox, selectable,
+} from "./imap-folders.ts";
 
 const uid = { uid: true };
 const summary = { uid: true, envelope: true, internalDate: true, flags: true, size: true, threadId: true };
 const validKeyword = /^[A-Za-z0-9_$.-]{1,64}$/;
 type ImapCredential = Credential & { kind: "imap" };
-type ImapFolder = ListResponse & { role: FolderRole };
+type ImapFolder = ListResponse & { role: FolderRole; roles: readonly FolderRole[]; unlistedChildren?: boolean };
+
+function requireRestoreFolder(folder: ImapFolder | undefined) {
+  if (folder && !exists(folder)) missing();
+  if (folder?.roles.includes("trash")) unsupported("Select a normal mailbox as destination.");
+}
+
+function hierarchyDelimiter(delimiter: string | null | undefined) {
+  if (!delimiter) unsupported("The server did not report a mailbox hierarchy delimiter.");
+  return delimiter;
+}
+
+function destinationDelimiter(client: ImapFlow, boxes: readonly ImapFolder[], parent?: string) {
+  if (parent) {
+    const folder = boxes.find(box => box.path === parent);
+    if (folder) {
+      // LIST distinguishes a container that cannot be opened from one that
+      // cannot hold child mailboxes. Creating a child never SELECTs its parent.
+      if (!exists(folder)) missing();
+      if (forbidsChildren(folder)) unsupported("This mailbox cannot have children.");
+      return hierarchyDelimiter(folder.delimiter);
+    }
+    if (parent !== "INBOX") missing();
+  }
+  // Only top-level operations can use the personal namespace's delimiter.
+  if (client.namespace?.delimiter !== undefined) return hierarchyDelimiter(client.namespace.delimiter);
+  const inbox = boxes.find(box => box.path.toUpperCase() === "INBOX");
+  if (inbox) return hierarchyDelimiter(inbox.delimiter);
+  const delimiters = new Set(boxes.map(box => box.delimiter));
+  return hierarchyDelimiter(delimiters.size === 1 ? boxes[0].delimiter : undefined);
+}
+
+function requireExactPath(client: ImapFlow, path: string) {
+  // ImapFlow prepends the personal namespace prefix to other unqualified paths.
+  // A saved reference can outlive the prefix. Only INBOX is always absolute.
+  const prefix = client.namespace?.prefix;
+  if (prefix && !path.startsWith(prefix) && path.toUpperCase() !== "INBOX") {
+    unsupported("The mailbox is outside the addressable namespace.");
+  }
+}
+
+function folderName(name: string) {
+  if (/^[*%]/.test(name)) invalid("Invalid folder name.");
+  return name;
+}
+
+function targetPath(client: ImapFlow, parent: string | undefined, delimiter: string, name: string) {
+  if (name.includes(delimiter)) invalid("The mailbox name contains the target hierarchy delimiter.");
+  const path = parent ? parent + delimiter + name : name;
+  if (path.toUpperCase() === "INBOX") invalid("The root INBOX name is reserved.");
+  if (parent) requireExactPath(client, path);
+  else if (client.namespace?.prefix && !path.startsWith(client.namespace.prefix)) return client.namespace.prefix + path;
+  return path;
+}
+
+function relocationNeedsRoles(op: FolderRelocation) {
+  return op.folderRules?.some(group => group.some(rule => rule.roles?.some(role => role !== "inbox")));
+}
+
+function managedFolder(boxes: readonly ImapFolder[], path: string) {
+  const folder = boxes.find(item => item.path === path);
+  if (!folder) missing();
+  // IMAP RENAME INBOX transfers its contents and leaves INBOX in place.
+  if (path.toUpperCase() === "INBOX" || !selectable(folder)) unsupported("This mailbox cannot be changed.");
+  return folder;
+}
 
 function dates(value?: Date | string) {
   if (!value) return undefined;
@@ -33,13 +104,80 @@ function dates(value?: Date | string) {
 function addresses(value?: MessageAddressObject[]): Address[] {
   return (value ?? []).flatMap(item => item.address ? [{ name: item.name, address: item.address }] : []);
 }
-function canExpunge(client: ImapFlow) {
-  return client.capabilities.has("UIDPLUS") || client.enabled.has("IMAP4REV2")
+function protocolFlag(flags: ReadonlySet<string> | undefined, name: string) {
+  if (!flags) return undefined;
+  if (flags.has(name)) return name;
+  const expected = name.toLowerCase();
+  for (const flag of flags) if (flag.toLowerCase() === expected) return flag;
+}
+
+function tagNames(box: MailboxObject) {
+  const names = new Map<string, string>();
+  for (const value of [...box.flags, ...(box.permanentFlags ?? [])]) {
+    if (!validKeyword.test(value)) continue;
+    const key = value.toLowerCase();
+    const name = names.get(key);
+    if (name === undefined || value < name) names.set(key, value);
+  }
+  return [...names.values()].sort();
+}
+
+function flagUpdates(flags?: MailFlags) {
+  const changes = new Map<string, boolean>();
+  if (flags?.is_read !== undefined) changes.set("\\Seen", flags.is_read);
+  const flagged = flags?.is_flagged ?? flags?.is_starred;
+  if (flagged !== undefined) changes.set("\\Flagged", flagged);
+  return changes;
+}
+
+function missingFlagTarget() {
+  return new MailcpError("NOT_FOUND", "The message is no longer present in its folder.");
+}
+
+function flagUpdateFailure(item: FetchMessageObject | undefined, changes: ReadonlyMap<string, boolean>, replacement?: ReadonlySet<string>) {
+  if (!item) return missingFlagTarget();
+  if (!item.flags) return new MailcpError("UNKNOWN_OUTCOME", "IMAP did not return the updated flags.");
+  const actual = new Set([...item.flags].map(flag => flag.toLowerCase()));
+  if ([...changes].some(([flag, enabled]) => actual.has(flag.toLowerCase()) !== enabled)
+    || (replacement && [...actual].some(flag => validKeyword.test(flag) && !flag.startsWith("$") && !replacement.has(flag)))) {
+    return new MailcpError("PARTIAL_FAILURE", "IMAP did not apply all requested flags or labels.");
+  }
+}
+
+function imapResponseCode(response: ImapFlowError["response"]) {
+  if (!response || typeof response !== "object") return;
+  const attr = response.attributes?.[0] as { section?: { value?: unknown }[] } | undefined;
+  const value = attr?.section?.[0]?.value;
+  return typeof value === "string" ? value.toUpperCase() : undefined;
+}
+
+class PermanentFlags extends Set<string> {
+  override has(name: string) {
+    if (super.has(name)) return true;
+    const expected = name.toLowerCase();
+    for (const flag of this) if (flag.toLowerCase() === expected) return true;
+    return false;
+  }
+}
+
+// Only attach this to reads before the first mutation. Once a command has
+// been issued, a lost reply must still go through the write error handler.
+function preparationFailure(error: unknown): never {
+  throw searchPageLimit(error) ?? upstreamError(error);
+}
+
+function rev2Active(client: ImapFlow) {
+  return client.enabled?.has("IMAP4REV2")
     || (client.capabilities.has("IMAP4rev2") && !client.capabilities.has("IMAP4rev1"));
 }
 
-async function connectImap(server: Server, auth: ImapCredential) {
+function canExpunge(client: ImapFlow) {
+  return client.capabilities.has("UIDPLUS") || rev2Active(client);
+}
+
+async function connectImap(server: Server, auth: ImapCredential, spendExternal?: (calls: number) => void) {
   const endpoint = mailServer(server);
+  spendExternal?.(3); // Reserve for the A and AAAA lookups and the mailbox connection.
   await publicDestination(endpoint.host);
   const client = new ImapFlow({
     host: endpoint.host, port: endpoint.port, secure: endpoint.security === "tls", doSTARTTLS: endpoint.security === "starttls",
@@ -59,15 +197,10 @@ async function connectImap(server: Server, auth: ImapCredential) {
   }
 }
 
-export async function probeImap(server: Server, smtpServer: Server | undefined, auth: ImapCredential) {
+export async function probeImap(server: Server, auth: ImapCredential) {
   const client = await connectImap(server, auth);
   try {
     const box = await client.mailboxOpen("INBOX", { readOnly: true });
-    if (smtpServer) {
-      const transport = await smtp(smtpServer, auth);
-      try { await transport.verify(); }
-      finally { transport.close(); }
-    }
     return { extensions: [...client.capabilities.keys()], keywords: box.permanentFlags?.has("\\*") === true };
   } finally { client.close(); }
 }
@@ -82,11 +215,13 @@ function whenAttachments(structure?: MessageStructureObject): MessageStructureOb
 export class Imap implements MailProvider {
   private readonly ctx: ProviderContext;
   private readonly auth: ImapCredential;
+  private readonly spendExternal?: (calls: number) => void;
   private permissionBoxes?: ImapFolder[];
 
-  constructor(ctx: ProviderContext, auth: ImapCredential) {
+  constructor(ctx: ProviderContext, auth: ImapCredential, spendExternal?: (calls: number) => void) {
     this.ctx = ctx;
     this.auth = auth;
+    this.spendExternal = spendExternal;
   }
 
   private config() {
@@ -94,29 +229,51 @@ export class Imap implements MailProvider {
     if (config.kind !== "imap") throw new Error("Invalid IMAP account configuration.");
     return config;
   }
+
+  private smtpServer() {
+    const config = this.config();
+    if (!config.smtp) unsupported("SMTP is not configured.");
+    if (config.smtpVersion == null || config.smtpVersion !== this.auth.smtpVersion) {
+      throw new MailcpError("PERMISSION_DENIED", "The SMTP authorization changed. Submit the operation again.");
+    }
+    return config.smtp;
+  }
   private id(kind: "message" | "folder" | "tag" | "attachment" | "thread", ...parts: string[]) {
     return this.ctx.refs.id(this.ctx.account.id, kind, ...parts);
   }
   private async use<T>(handler: (client: ImapFlow) => Promise<T>) {
-    const client = await connectImap(this.config().imap, this.auth);
+    const client = await connectImap(this.config().imap, this.auth, this.spendExternal);
     try { return await handler(client); }
     finally { client.close(); }
   }
-  private async boxes(client: ImapFlow) {
-    const boxes = await client.list({ listOnly: true });
+  private async boxes(client: ImapFlow, { forAppend = false, allowPlainFallback = false } = {}) {
+    const boxes = await listImapFolders(client, { allowPlainFallback });
     if (boxes.length > 5000) throw new MailcpError("SEARCH_INCOMPLETE", "The mailbox folder list exceeds its scan limit.");
-    const roles = imapFolderRoles(boxes);
-    return boxes.map(box => ({ ...box, role: roles.get(box.path) ?? "custom" }));
+    const roles = imapFolderRoles(boxes, { forAppend });
+    return boxes.map(box => {
+      const assigned = roles.get(box.path) ?? [];
+      return { ...box, role: assigned[0] ?? "custom", roles: assigned };
+    });
   }
-  private async resolve(client: ImapFlow, destination: Destination, boxes?: ImapFolder[]) {
+  private async resolve(client: ImapFlow, destination: Destination,
+    { boxes, allowPlainFallback = false, forAppend = false }: { boxes?: ImapFolder[]; allowPlainFallback?: boolean; forAppend?: boolean } = {}) {
     if (destination === "inbox") return "INBOX";
     if (typeof destination !== "string" && native(destination) === "INBOX") return "INBOX";
-    const found = (boxes ?? await this.boxes(client)).find(box => typeof destination === "string" ? box.role === destination && destination !== "custom" : box.path === native(destination));
+    const available = boxes ?? await this.boxes(client, { allowPlainFallback, forAppend });
+    const byRole = (boxes: ImapFolder[], role: FolderRole) =>
+      boxes.find(box => box.role === role) ?? boxes.find(box => box.roles.includes(role));
+    // Prefer the same role target as a read, even if LIST returned a drop box first.
+    let found: ImapFolder | undefined;
+    if (typeof destination !== "string") found = available.find(box => box.path === native(destination));
+    else if (destination !== "custom") {
+      found = byRole(available, destination);
+      if (forAppend && found && !selectable(found)) found = byRole(available.filter(selectable), destination) ?? found;
+    }
     if (!found) {
       if (typeof destination === "string") unsupported("This special-use folder is not configured.");
       missing();
     }
-    if (!selectable(found)) unsupported("The mailbox is not selectable.");
+    if (!forAppend && !selectable(found)) throw new UnselectableFolderError();
     return found.path;
   }
   private mapFolder(item: ImapFolder, boxes: ImapFolder[]): Folder {
@@ -124,12 +281,12 @@ export class Imap implements MailProvider {
       id: this.id("folder", item.path), account_id: this.ctx.account.id, name: item.name, path: item.path,
       parent_id: item.parentPath && boxes.some(value => value.path === item.parentPath) ? this.id("folder", item.parentPath) : null,
       role: item.role, type: "physical", total_count: item.status?.messages, unread_count: item.status?.unseen,
-      capabilities: { write: item.role === "custom" && selectable(item) ? "native" : "unsupported" },
+      capabilities: { write: item.path.toUpperCase() !== "INBOX" && selectable(item) ? "native" : "unsupported" },
     };
   }
   async listFolders(query: FolderQuery) {
     return this.use(async client => {
-      const all = await this.boxes(client);
+      const all = await this.boxes(client, { allowPlainFallback: !query.requireRoles });
       const parent = query.parent ? all.find(box => box.path === native(query.parent!)) : undefined;
       if (query.parent && !parent) missing();
       const candidates = query.selectableOnly ? all.filter(selectable) : all;
@@ -137,63 +294,297 @@ export class Imap implements MailProvider {
       const filtered = mapped.filter(item => query.recursive
         ? !parent || item.path?.startsWith(parent.path + parent.delimiter)
         : item.parent_id === (query.parent ? this.id("folder", native(query.parent)) : null));
-      return this.page(filtered, query);
+    return catalogPage(this.ctx.refs, filtered, query);
     });
   }
-  async folder(ref: Destination) {
+  async folder(ref: Destination, options?: { forAppend?: boolean; allowPlainFallback?: boolean; includeCounts?: boolean }) {
     return this.use(async client => {
-      const all = await this.boxes(client);
-      const path = await this.resolve(client, ref, all);
+      const forAppend = options?.forAppend;
+      const allowPlainFallback = (ref === "inbox" || typeof ref !== "string") && options?.allowPlainFallback;
+      const all = await this.boxes(client, { forAppend, allowPlainFallback });
+      // A listed hierarchy node can have children without being a selectable mailbox.
+      const path = typeof ref !== "string" ? native(ref) : await this.resolve(client, ref, { boxes: all, forAppend });
       const found = all.find(item => item.path === path);
-      if (!found) missing();
-      return this.mapFolder({ ...found, status: await client.status(path, { messages: true, unseen: true }) || undefined }, all);
+      if (!found || !exists(found)) missing();
+      if (forAppend) {
+        requireExactPath(client, path);
+        if (!allowPlainFallback) this.permissionBoxes = all;
+        return this.mapFolder(found, all);
+      }
+      if (!selectable(found) || options?.includeCounts === false) return this.mapFolder(found, all);
+      requireExactPath(client, path);
+      try {
+        return this.mapFolder({ ...found, status: await client.status(path, { messages: true, unseen: true }) || undefined }, all);
+      } catch (error) {
+        const reply = error as ImapFlowError | null;
+        // LIST already supplied the folder. A refusal of optional STATUS
+        // does not invalidate it, but connection and mailbox failures still do.
+        const code = reply?.serverResponseCode?.toUpperCase();
+        if (reply && !reply.authenticationFailed && !reply.code && !reply.mailboxMissing
+          && (code === "NOPERM" || reply.responseStatus === "NO" && (!code || code === "CANNOT")
+            || reply.responseStatus === "BAD" && !code)) {
+          return this.mapFolder(found, all);
+        }
+        throw error;
+      }
     });
   }
 
-  async folderIdsForRoles(roles: readonly SharedFolderRole[]) {
-    const selected: ReadonlySet<FolderRole> = new Set(roles);
-    return (await this.boxesForPermissions()).filter(box => selected.has(box.role)).map(box => this.id("folder", box.path));
+  async checkRestoreDestination(folder: Destination) {
+    // Match transfer() even for append-only mailboxes and secondary roles.
+    return this.use(async client => {
+      const boxes = await this.boxes(client, { forAppend: true });
+      const path = await this.resolve(client, folder, { boxes, forAppend: true });
+      requireRestoreFolder(boxes.find(box => box.path === path));
+      requireExactPath(client, path);
+      this.permissionBoxes = boxes;
+      return this.id("folder", path);
+    });
   }
 
-  async folderNames(refs: readonly Ref<"folder">[]) {
+  async folderIdsForRoles(roles: readonly SharedFolderRole[], refresh = false) {
+    if (refresh) this.permissionBoxes = undefined;
+    const boxes = (await this.boxesForPermissions()).filter(selectable);
+    const { confirmed } = imapPermissionRoles(boxes, roles);
+    const primary: ReadonlySet<FolderRole> = new Set(roles);
+    return boxes.filter(box => confirmed.has(box.path))
+      .sort((first, second) => Number(primary.has(second.role)) - Number(primary.has(first.role)))
+      .map(box => this.id("folder", box.path));
+  }
+
+  async resolveRoleFolders(roles: readonly SharedFolderRole[], refresh = false) {
+    if (refresh) this.permissionBoxes = undefined;
+    return this.permissionRoles(roles, await this.boxesForPermissions());
+  }
+
+  private permissionRoles(roles: readonly SharedFolderRole[], boxes: readonly ImapFolder[]) {
+    const { confirmed, complete, known } = imapPermissionRoles(boxes, roles);
+    return { confirmed: new Set([...confirmed].map(path => this.id("folder", path))), complete, isKnown: (id: string) => {
+      try {
+        const ref = this.ctx.refs.parse(id, "folder");
+        return ref.account === this.ctx.account.id && ref.parts.length === 1 && known.has(native(ref));
+      } catch { return false; }
+    } };
+  }
+
+  private matchFolderRoles(roles: readonly SharedFolderRole[], boxes: readonly ImapFolder[]) {
+    const selected: ReadonlySet<FolderRole> = new Set(roles);
+    return boxes.filter(box => box.roles.some(role => selected.has(role))).map(box => this.id("folder", box.path));
+  }
+
+  async folderPaths(refs: readonly Ref<"folder">[]) {
+    return new Map(refs.map(ref => [this.id("folder", native(ref)), native(ref)]));
+  }
+
+  async folderNames(refs: readonly Ref<"folder">[], refresh = false) {
+    if (refresh) this.permissionBoxes = undefined;
+    // Plain LIST supplies folder names. These results must never populate the role cache.
+    const boxes = this.permissionBoxes ?? await this.use(async client =>
+      (await this.boxes(client, { allowPlainFallback: true })).filter(selectable));
+    return this.matchFolderNames(refs, boxes);
+  }
+
+  private matchFolderNames(refs: readonly Ref<"folder">[], boxes: readonly ImapFolder[]) {
     const paths = new Set(refs.map(native));
-    return new Map((await this.boxesForPermissions()).filter(box => paths.has(box.path))
-      .map(box => [this.id("folder", box.path), box.name]));
+    return new Map(boxes.filter(box => paths.has(box.path)).map(box => [this.id("folder", box.path), box.name]));
   }
 
   private async boxesForPermissions() {
-    this.permissionBoxes ??= await this.use(async client => (await this.boxes(client)).filter(selectable));
+    this.permissionBoxes ??= await this.use(client => this.boxes(client));
     return this.permissionBoxes;
   }
-  private page<T>(items: T[], query: { cursor?: string; limit: number }) {
-    const offset = Number(query.cursor ?? 0);
-    return { items: items.slice(offset, offset + query.limit), cursor: offset + query.limit < items.length ? String(offset + query.limit) : undefined };
+
+  // One fresh directory per authorization check, shared by all rules on the open connection.
+  private directory(client: ImapFlow, appendBoxes?: ImapFolder[]): FolderDirectory {
+    let current = appendBoxes && Promise.resolve(appendBoxes);
+    const folders = () => current ??= this.boxes(client);
+    return {
+      folderIdsForRoles: async roles => this.matchFolderRoles(roles, await folders()),
+      resolveRoleFolders: async roles => this.permissionRoles(roles, await folders()),
+      folderNames: async refs => {
+        // APPEND targets need not be selectable. Keep the full destination listing for name rules too.
+        if (appendBoxes) return this.matchFolderNames(refs, appendBoxes);
+        // Match a fresh folderNames lookup if the source became unselectable after FETCH.
+        // Keep the complete LIST for the server's role declarations above.
+        const boxes = await (current ?? this.boxes(client, { allowPlainFallback: true }));
+        return this.matchFolderNames(refs, boxes.filter(selectable));
+      },
+    };
   }
+
+  private async tagFolders(client: ImapFlow, filter: TagQuery["folderFilter"]) {
+    const directory = await this.boxes(client, { allowPlainFallback: !filter?.requireRoles });
+    const folders = directory.filter(selectable);
+    if (!filter) return folders;
+    const candidates = folders.map(folder => [this.id("folder", folder.path), folder] as const);
+    const allowed = await filter.allowed(candidates.map(([id]) => id), {
+      folderIdsForRoles: async roles => this.matchFolderRoles(roles, folders),
+      resolveRoleFolders: async roles => this.permissionRoles(roles, directory),
+      folderNames: async refs => this.matchFolderNames(refs, folders),
+    });
+    return candidates.filter(([id]) => allowed.has(id)).map(([, folder]) => folder);
+  }
+
+  private async openTagFolder(client: ImapFlow, path: string) {
+    requireExactPath(client, path);
+    try {
+      const box = await client.mailboxOpen(path, { readOnly: true });
+      if (!box) throw new MailcpError("UPSTREAM_UNAVAILABLE", "The IMAP folder could not be opened.");
+      return box;
+    } catch (error) {
+      const reply = error as ImapFlowError | null;
+      if (reply && !reply.code && !reply.authenticationFailed) {
+        const { mailboxMissing, responseStatus, serverResponseCode } = reply;
+        // EXAMINE can reject an inaccessible mailbox with an unqualified NO.
+        if (serverResponseCode === "NOPERM" || serverResponseCode === "NONEXISTENT"
+          || (!serverResponseCode && (mailboxMissing || responseStatus === "NO"))) return;
+      }
+      throw error;
+    }
+  }
+
+  private tag(name: string): Tag {
+    const key = name.toLowerCase();
+    const system = key.startsWith("$");
+    return { id: this.id("tag", key), account_id: this.ctx.account.id, name, system, type: "label",
+      capabilities: { definition: "unsupported", assign: system ? "unsupported" : "native" } };
+  }
+
+  private tagFolderKey(path: string) {
+    return /^[\x20-\x21\x23-\x5b\x5d-\x7e]{1,64}$/.test(path) ? `p:${path}` : `h:${this.ctx.refs.hash("imap-tag-folder", path)}`;
+  }
+
+  private tagFolderValidity(box: MailboxObject) {
+    const validity = String(box.uidValidity);
+    return /^\d{1,10}$/.test(validity) ? validity : this.ctx.refs.hash("imap-tag-uid-validity", validity);
+  }
+
+  private async verifiedTags(page: ImapTagPage, listed: ReadonlyMap<string, string>,
+    open: (path: string) => Promise<MailboxObject | undefined>, checkCurrentNames = false) {
+    const checked = new Map<number, boolean>();
+    const items: Tag[] = [];
+    for (const sources of page.items) {
+      for (const [name, groups] of sources) {
+        let readable = false;
+        for (const group of groups) {
+          let allowed = checked.get(group);
+          if (allowed === undefined) {
+            const [fingerprint, folders] = page.groups[group];
+            allowed = false;
+            for (const [key, validity] of folders) {
+              const path = listed.get(key);
+              if (path === undefined) continue;
+              const box = await open(path);
+              if (!box || this.tagFolderValidity(box) !== validity) continue;
+              if (checkCurrentNames && this.ctx.refs.hash("imap-tag-flags", tagNames(box)) !== fingerprint) return;
+              allowed = true;
+              break;
+            }
+            if (checkCurrentNames && !allowed) return;
+            checked.set(group, allowed);
+          }
+          if (allowed) { readable = true; break; }
+        }
+        if (!readable) continue;
+        items.push(this.tag(name));
+        break;
+      }
+    }
+    return { items, cursor: page.cursor };
+  }
+
+  private async scanTags(listed: ReadonlyMap<string, string>, open: (path: string) => Promise<MailboxObject | undefined>): Promise<ImapTagCatalog> {
+    const groups = new Map<string, { names: string[]; folders: ImapTagFolder[] }>();
+    for (const [pathKey, path] of listed) {
+      const box = await open(path);
+      if (!box) continue;
+      const names = tagNames(box);
+      if (!names.length) continue;
+      const key = JSON.stringify(names);
+      const proof: ImapTagFolder = [pathKey, this.tagFolderValidity(box)];
+      const group = groups.get(key);
+      if (group) group.folders.push(proof);
+      else groups.set(key, { names, folders: [proof] });
+    }
+    const proofs: ImapTagCatalog["groups"] = [];
+    const keywords = new Map<string, Map<string, number[]>>();
+    // Folders with the same tag spellings share a source group.
+    for (const key of [...groups.keys()].sort()) {
+      const group = groups.get(key)!;
+      const index = proofs.length;
+      proofs.push([this.ctx.refs.hash("imap-tag-flags", group.names), group.folders.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]);
+      for (const name of group.names) {
+        const keyword = name.toLowerCase();
+        let variants = keywords.get(keyword);
+        if (!variants) {
+          variants = new Map();
+          keywords.set(keyword, variants);
+        }
+        const sources = variants.get(name);
+        if (sources) sources.push(index);
+        else variants.set(name, [index]);
+      }
+    }
+    const items = [...keywords.keys()].sort().map((key): ImapTagSources => {
+      const variants = keywords.get(key)!;
+      return [...variants.keys()].sort().map(name => [name, variants.get(name)!]);
+    });
+    return { groups: proofs, items };
+  }
+
   async listTags(query: TagQuery) {
     if (query.type === "category") return { items: [] };
-    return this.use(async client => {
-      const box = await client.mailboxOpen("INBOX", { readOnly: true });
-      const values = [...new Set([...box.flags, ...(box.permanentFlags ?? [])])].filter(value => validKeyword.test(value)).sort();
-      return this.page(values.map((value): Tag => ({
-        id: this.id("tag", value), account_id: this.ctx.account.id, name: value, system: value.startsWith("$"), type: "label",
-        capabilities: { definition: "unsupported", assign: value.startsWith("$") ? "unsupported" : "native" },
-      })), query);
+    const snapshot = query.imapSnapshot;
+    const continuation = snapshot && query.cursor ? await snapshot.read(query.cursor) : undefined;
+    const result = await this.use(async client => {
+      // LIST checks lookup rights. EXAMINE checks current read access before serving cached tags.
+      const listed = new Map((await this.tagFolders(client, query.folderFilter)).map(({ path }) => [this.tagFolderKey(path), path]));
+      const open = (path: string) => this.openTagFolder(client, path);
+      if (continuation) return { page: (await this.verifiedTags(continuation, listed, open))! };
+      const recent = query.preferCached ? await snapshot?.recent(listed.keys()) : undefined;
+      const examined = new Map<string, MailboxObject | undefined>();
+      if (recent) {
+        const page = await this.verifiedTags(recent, listed, async path => {
+          const box = await open(path);
+          examined.set(path, box);
+          return box;
+        }, true);
+        if (page) return { page };
+      }
+
+      const catalog = await this.scanTags(listed, async path => {
+        if (!examined.has(path)) return open(path);
+        const box = examined.get(path);
+        examined.delete(path);
+        return box;
+      });
+      const tag = ([[name]]: ImapTagSources) => this.tag(name);
+      if (!snapshot) return { page: catalogPage(this.ctx.refs, catalog.items.map(tag), query) };
+      const items = catalog.items.slice(0, query.limit).map(tag);
+      return { page: { items }, catalog, folderKeys: [...listed.keys()] };
     });
+    if (snapshot && result.catalog && (result.catalog.items.length > query.limit || query.preferCached)) {
+      const cursor = await snapshot.save(result.catalog, result.folderKeys, query.limit);
+      return { ...result.page, cursor };
+    }
+    return result.page;
   }
 
   private mapMessage(box: MailboxObject, item: FetchMessageObject): Message {
     const flags = item.flags;
     const envelope = item.envelope;
-    const keywords = flags && [...flags].filter(value => validKeyword.test(value) && !value.startsWith("$"));
+    const keywords = flags && new Set([...flags].filter(value => validKeyword.test(value) && !value.startsWith("$"))
+      .map(value => value.toLowerCase()));
+    const starred = flags && Boolean(protocolFlag(flags, "\\Flagged"));
     return {
       id: this.id("message", box.path, String(box.uidValidity), String(item.uid)), account_id: this.ctx.account.id,
-      folder_ids: [this.id("folder", box.path)], label_ids: keywords?.map(value => this.id("tag", value)),
+      folder_ids: [this.id("folder", box.path)], label_ids: keywords && [...keywords].map(value => this.id("tag", value)),
       subject: envelope?.subject ?? "", from: addresses(envelope?.from)[0], to: addresses(envelope?.to), cc: addresses(envelope?.cc),
       bcc: addresses(envelope?.bcc), reply_to: addresses(envelope?.replyTo),
       sent_at: dates(envelope?.date), received_at: dates(item.internalDate),
-      is_read: flags?.has("\\Seen"), is_flagged: flags?.has("\\Flagged"), is_starred: flags?.has("\\Flagged"),
-      is_answered: flags?.has("\\Answered"), is_draft: flags?.has("\\Draft") === true,
-      is_forwarded: box.permanentFlags?.has("$Forwarded") ? flags?.has("$Forwarded") : undefined,
+      is_read: flags && Boolean(protocolFlag(flags, "\\Seen")), is_flagged: starred, is_starred: starred,
+      is_answered: flags && Boolean(protocolFlag(flags, "\\Answered")), is_draft: Boolean(protocolFlag(flags, "\\Draft")),
+      is_forwarded: protocolFlag(box.permanentFlags, "$Forwarded") && flags ? Boolean(protocolFlag(flags, "$Forwarded")) : undefined,
       thread_id: item.threadId ? this.id("thread", item.threadId) : undefined,
       internet_message_id: envelope?.messageId, in_reply_to: envelope?.inReplyTo,
       has_attachments: item.bodyStructure ? whenAttachments(item.bodyStructure).length > 0 : undefined,
@@ -201,13 +592,8 @@ export class Imap implements MailProvider {
   }
 
   async listMessages(query: MailQuery) {
+    requireMessageQuery("imap", query);
     const filter = query.filter;
-    if (query.sort) unsupportedFilter("explicit IMAP sorting");
-    if (query.categories?.length) unsupportedFilter("categories");
-    if (filter.is_starred !== undefined && filter.is_flagged !== undefined && filter.is_starred !== filter.is_flagged) {
-      invalid("IMAP stars and flags refer to the same mailbox flag.");
-    }
-    if (query.related && filter.relation !== "thread" && filter.relation !== "reply") unsupportedFilter("forward relationships");
     return this.use(async client => {
       const search: SearchObject = {
         from: filter.from?.length === 1 ? filter.from[0] : undefined,
@@ -229,10 +615,12 @@ export class Imap implements MailProvider {
       }
       let thread = query.thread ? native(query.thread) : undefined;
       let replyId: string | undefined;
-      if (query.related) {
-        await this.open(client, query.related, true);
-        const base = await client.fetchOne(query.related.parts[2], summary, uid);
-        if (!base) missing();
+      const related = query.related;
+      if (related) {
+        const base = await readConversationSource(async () => {
+          await this.open(client, related, true);
+          return await client.fetchOne(related.parts[2], summary, uid) || missing();
+        });
         if (filter.relation === "reply") {
           replyId = base.envelope?.messageId;
           if (!replyId) unsupportedFilter("source Message-ID");
@@ -246,11 +634,24 @@ export class Imap implements MailProvider {
         if (!client.capabilities.has("OBJECTID") && !client.capabilities.has("X-GM-EXT-1")) unsupportedFilter("thread_id");
         search.threadId = thread;
       }
-      const path = query.folder ? await this.resolve(client, query.folder) : "INBOX";
-      const box = await client.mailboxOpen(path, { readOnly: true });
+      const path = query.trashOnly ? await this.requireDeclaredTrash(client, query.folder && native(query.folder))
+        : query.folder ? await this.resolve(client, query.folder, { allowPlainFallback: query.allowPlainFolderFallback }) : "INBOX";
+      requireExactPath(client, path);
+      let box: MailboxObject;
+      try {
+        box = await client.mailboxOpen(path, { readOnly: true });
+      } catch (error) {
+        const reply = error as ImapFlowError | null;
+        if (query.content === undefined || reply?.responseStatus !== "NO" || reply.serverResponseCode || reply.code || reply.authenticationFailed) {
+          throw error;
+        }
+        return { items: [], warnings: [{ code: reply.mailboxMissing ? "NOT_FOUND" : "SEARCH_INCOMPLETE",
+          message: "The IMAP folder could not be opened." }] };
+      }
       if (filter.is_forwarded !== undefined) {
-        if (!box.permanentFlags?.has("$Forwarded")) unsupportedFilter("is_forwarded");
-        and.push(filter.is_forwarded ? { keyword: "$Forwarded" } : { unKeyword: "$Forwarded" });
+        const forwarded = protocolFlag(box.permanentFlags, "$Forwarded");
+        if (!forwarded) unsupportedFilter("is_forwarded");
+        and.push(filter.is_forwarded ? { keyword: forwarded } : { unKeyword: forwarded });
       }
       if (and.length === 1) Object.assign(search, and[0]);
       else if (and.length) search.not = { or: and.map(condition => ({ not: condition })) };
@@ -277,16 +678,24 @@ export class Imap implements MailProvider {
   private async open(client: ImapFlow, ref: Ref<"message">, readOnly = false) {
     const [path, version, uid] = ref.parts;
     if (!/^\d+$/.test(version) || !/^[1-9]\d*$/.test(uid)) invalid("Invalid IMAP message identity.");
+    requireExactPath(client, path);
     const box = await client.mailboxOpen(path, { readOnly });
     if (String(box.uidValidity) !== version) throw new MailcpError("STALE_REFERENCE", "The mailbox UIDVALIDITY changed.");
     if (!readOnly && box.readOnly) throw new MailcpError("PERMISSION_DENIED", "The IMAP folder is read-only.");
+    // ImapFlow uses exact PERMANENTFLAGS membership after formatting the flags for STORE.
+    if (!readOnly && box.permanentFlags) box.permanentFlags = new PermanentFlags(box.permanentFlags);
     return box;
   }
   private async openMessage(client: ImapFlow, ref: Ref<"message">, readOnly: boolean) {
     const box = await this.open(client, ref, readOnly);
+    const item = await this.fetchMessage(client, ref);
+    return { box, item, model: this.mapMessage(box, item) };
+  }
+
+  private async fetchMessage(client: ImapFlow, ref: Ref<"message">) {
     const item = await client.fetchOne(ref.parts[2], summary, uid);
     if (!item) missing();
-    return { box, item, model: this.mapMessage(box, item) };
+    return item;
   }
 
   private async source(client: ImapFlow, ref: Ref<"message">, max: number, length?: number) {
@@ -297,27 +706,90 @@ export class Imap implements MailProvider {
     return value.source;
   }
 
-  async message(ref: Ref<"message">, request: MailRead) {
+  async messageMemberships(refs: readonly Ref<"message">[], omitDenied = false) {
     return this.use(async client => {
-      const { item, model } = await this.openMessage(client, ref, true);
-      if (request.format !== "metadata" || request.headers) {
-        if (request.format !== "metadata") {
-          const parsed = await parseMime(await this.source(client, ref, maxMime, item.size));
-          model.body = presentBody(parsed.text, parsed.html, request.format);
-          if (request.headers) model.headers = Object.fromEntries(parsed.headers.map(item => [item.key, item.value]));
-          model.references = parsed.references?.split(/\s+/);
-        } else {
-          const meta = await client.fetchOne(ref.parts[2], { headers: ["Subject", "From", "To", "Cc", "Date", "Message-ID", "References", "In-Reply-To"] }, uid);
-          if (meta && meta.headers) {
-            const parsed = await parseMime(meta.headers);
-            model.headers = Object.fromEntries(parsed.headers.map(item => [item.key, item.value]));
-            model.references = parsed.references?.split(/\s+/);
+      const found = new Map<Ref<"message">, Pick<Message, "folder_ids">>();
+      for (const group of Map.groupBy(refs, ref => JSON.stringify(ref.parts.slice(0, 2))).values()) {
+        try {
+          await this.open(client, group[0], true);
+          const requested = new Map(group.map(ref => [Number(ref.parts[2]), ref]));
+          const rows = await client.fetchAll([...requested.keys()], { uid: true }, uid);
+          for (const row of rows) {
+            const ref = requested.get(row.uid);
+            if (ref) found.set(ref, { folder_ids: [this.id("folder", native(ref))] });
           }
+        } catch (error) {
+          if (!omitDenied || !["NOT_FOUND", "STALE_REFERENCE", "PERMISSION_DENIED"].includes(upstreamError(error).code)) throw error;
         }
       }
-      if (request.attachments) model.attachments = await this.attachmentList(client, ref);
-      return model;
+      return refs.map(ref => found.get(ref));
     });
+  }
+
+  private async fetchEnvelopes(client: ImapFlow, refs: readonly Ref<"message">[], attachments = false) {
+    const groups = Map.groupBy(refs, ref => JSON.stringify(ref.parts.slice(0, 2)));
+    const found = new Map<Ref<"message">, FetchMessageObject>();
+    for (const group of groups.values()) {
+      try {
+        await this.open(client, group[0], true);
+        const requested = Map.groupBy(group, ref => Number(ref.parts[2]));
+        const query = { uid: true, envelope: true, ...(attachments && { bodyStructure: true }) };
+        const rows = await client.fetchAll([...requested.keys()], query, uid);
+        for (const row of rows) {
+          for (const ref of requested.get(row.uid) ?? []) found.set(ref, row);
+        }
+      } catch (error) {
+        // A failed EXAMINE or FETCH must not discard other folders' results.
+        if (client.usable === false || upstreamError(error).code === "REAUTH_REQUIRED") break;
+      }
+    }
+    return refs.map(ref => found.get(ref));
+  }
+
+  async draftSenderNames(refs: readonly Ref<"message">[]) {
+    return this.use(async client => (await this.fetchEnvelopes(client, refs)).map(row =>
+      row?.envelope ? addresses(row.envelope.from)[0]?.name ?? null : undefined));
+  }
+
+  async reviewMessages(refs: readonly Ref<"message">[], attachments: boolean,
+    allowed: (ids: string[], directory: FolderDirectory) => Promise<ReadonlySet<string>>) {
+    return this.use(async client => {
+      const rows = await this.fetchEnvelopes(client, refs, attachments);
+      const folders = refs.map(ref => this.id("folder", native(ref)));
+      // Verify the current directory after fetching, before exposing subjects or filenames.
+      const visible = await allowed([...new Set(folders)], this.directory(client));
+      return rows.map((row, index) => {
+        if (!row || !visible.has(folders[index])) return;
+        return { subject: row.envelope?.subject ?? "",
+          attachments: attachments ? this.mapAttachments(refs[index], row.bodyStructure) : undefined };
+      });
+    });
+  }
+
+  async message(ref: Ref<"message">, request: MailRead) {
+    return this.use(client => this.readMessage(client, ref, request));
+  }
+
+  private async readMessage(client: ImapFlow, ref: Ref<"message">, request: MailRead) {
+    const { item, model } = await this.openMessage(client, ref, true);
+    if (request.format !== "metadata" || request.headers) {
+      if (request.format !== "metadata") {
+        const parsed = await parseMime(await this.source(client, ref, maxMime, item.size));
+        model.body = presentBody(parsed.text, parsed.html, request.format);
+        if (model.is_draft) model.reply_to = replyAddresses(parsed);
+        if (request.headers) model.headers = Object.fromEntries(parsed.headers.map(item => [item.key, item.value]));
+        model.references = parsed.references?.split(/\s+/);
+      } else {
+        const meta = await client.fetchOne(ref.parts[2], { headers: ["Subject", "From", "To", "Cc", "Date", "Message-ID", "References", "In-Reply-To"] }, uid);
+        if (meta && meta.headers) {
+          const parsed = await parseMime(meta.headers);
+          model.headers = Object.fromEntries(parsed.headers.map(item => [item.key, item.value]));
+          model.references = parsed.references?.split(/\s+/);
+        }
+      }
+    }
+    if (request.attachments) model.attachments = await this.attachmentList(client, ref);
+    return model;
   }
 
   async raw(ref: Ref<"message">, max: number) {
@@ -332,42 +804,147 @@ export class Imap implements MailProvider {
     if (!await client.messageDelete(ref.parts[2], uid)) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm UID expunge.");
   }
 
-  async removeMovedMessage(ref: Ref<"message">) {
+  private async requireDeclaredTrash(client: ImapFlow, path: string | undefined) {
+    const folder = (await this.boxes(client)).find(box => box.path === path);
+    if (!folder || !selectable(folder) || !imapPermissionRoles([folder], ["trash"]).complete) {
+      invalid("The IMAP server has not declared this folder as trash.");
+    }
+    return folder.path;
+  }
+
+  async verifyMoveCopy(ref: Ref<"message">, folder: Ref<"folder">, beforeRead?: () => Promise<void>) {
+    const [path, , messageUid] = ref.parts;
+    if (path !== native(folder)) return false;
+    return this.use(async client => {
+      let box: MailboxObject;
+      try {
+        box = await this.open(client, ref, true);
+      } catch (error) {
+        const reply = error as ImapFlowError | null;
+        if (reply?.serverResponseCode === "NOPERM"
+          || (reply?.responseStatus === "NO" && !reply.serverResponseCode && !reply.mailboxMissing && !reply.code && !reply.authenticationFailed)) {
+          return "unreadable" as const;
+        }
+        if (reply?.mailboxMissing || reply?.serverResponseCode === "NONEXISTENT") return false;
+        throw error;
+      }
+      if (box.path !== path) return false;
+      await beforeRead?.();
+      const item = await client.fetchOne(messageUid, { uid: true, flags: true }, uid).catch((error: ImapFlowError) => {
+        if (error.serverResponseCode === "NOPERM") return "unreadable" as const;
+        throw error;
+      });
+      if (item === "unreadable") return item;
+      if (!item || String(item.uid) !== messageUid || !item.flags) return false;
+      return !protocolFlag(item.flags, "\\Deleted");
+    });
+  }
+
+  async removeMovedMessage(ref: Ref<"message">, beforeRemove?: BeforeRemoveMessage) {
     await this.use(async client => {
-      await this.open(client, ref);
+      const box = await this.open(client, ref).catch(preparationFailure);
+      if (beforeRemove) {
+        await beforeRemove({
+          readMessage: async () => this.mapMessage(box, await this.fetchMessage(client, ref)),
+          ...this.directory(client),
+        }).catch(preparationFailure);
+      }
       await this.expungeMessage(client, ref);
     });
   }
 
-  async appendMessage(folder: Ref<"folder">, message: MailImport) {
+  async appendMessage(folder: Ref<"folder">, message: MailImport, beforeAppend?: BeforeAppendMessage, lookup?: "names" | "roles") {
     return this.use(async client => {
-      const boxes = await this.boxes(client);
-      const path = await this.resolve(client, folder, boxes);
-      const box = boxes.find(item => item.path === path);
-      if (!box || ["trash", "drafts", "all", "starred", "unread"].includes(box.role)) {
-        unsupported("This IMAP folder cannot receive a moved message.");
-      }
+      const path = native(folder);
+      requireExactPath(client, path);
       const flags = [
         ...(message.is_read ? ["\\Seen"] : []), ...(message.is_starred || message.is_flagged ? ["\\Flagged"] : []),
         ...(message.is_answered ? ["\\Answered"] : []),
       ];
       const date = message.received_at ? new Date(message.received_at) : undefined;
-      const result = await client.append(path, Buffer.from(message.data), flags, date);
+      const raw = Buffer.from(message.data);
+      if (lookup) {
+        const boxes = await this.boxes(client, { forAppend: true, allowPlainFallback: lookup === "names" }).catch(preparationFailure);
+        const box = boxes.find(item => item.path === path);
+        if (!box) missing();
+        this.permissionBoxes = boxes;
+        await beforeAppend?.(this.mapFolder(box, boxes));
+      } else {
+        await beforeAppend?.();
+      }
+      const result = await client.append(path, raw, flags, date);
       if (!result) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm APPEND.");
       const id = result.uid && result.uidValidity ? this.id("message", path, String(result.uidValidity), String(result.uid)) : undefined;
-      return { id, resulting_ref: id ? "resolved" as const : "unresolved" as const };
+      return { id, accepted: true, resulting_ref: id ? "resolved" as const : "unresolved" as const };
     });
   }
 
-  private async attachmentList(client: ImapFlow, ref: Ref<"message">): Promise<Attachment[]> {
-    const record = await client.fetchOne(ref.parts[2], { bodyStructure: true }, uid);
-    if (!record) missing();
-    return whenAttachments(record.bodyStructure).map(item => ({
+  private mapAttachments(ref: Ref<"message">, structure?: MessageStructureObject): Attachment[] {
+    return whenAttachments(structure).map(item => ({
       id: this.id("attachment", ...ref.parts, item.part!), message_id: this.id("message", ...ref.parts),
       name: item.dispositionParameters?.filename || item.parameters?.name || "attachment",
       mime_type: item.type, inline: item.disposition === "inline" || Boolean(item.id), content_id: item.id,
     }));
   }
+
+  private async attachmentList(client: ImapFlow, ref: Ref<"message">): Promise<Attachment[]> {
+    const record = await client.fetchOne(ref.parts[2], { bodyStructure: true }, uid);
+    if (!record) missing();
+    return this.mapAttachments(ref, record.bodyStructure);
+  }
+
+  async previewDraftInputs(sources: readonly DraftAttachmentSource[], checkFolders?: CheckAttachmentSources, append?: AppendPreview) {
+    return this.readDraftParts(sources, checkFolders, (_, __, file) => file.name, append);
+  }
+
+  async draftAttachments(sources: readonly DraftAttachmentSource[], maximum: number, checkFolders?: CheckAttachmentSources) {
+    let remaining = maximum;
+    return this.readDraftParts(sources, checkFolders, async (client, source, file) => {
+      const binary = await this.downloadPart(client, source.message, source.ref, file, remaining);
+      remaining -= binary.data.byteLength;
+      return binary;
+    });
+  }
+
+  private async readDraftParts<T>(sources: readonly DraftAttachmentSource[], checkFolders: CheckAttachmentSources | undefined,
+    read: (client: ImapFlow, source: DraftAttachmentSource, file: Attachment) => T | Promise<T>, append?: AppendPreview) {
+    const groups = Map.groupBy([...sources.entries()], ([, { message }]) => JSON.stringify(message.parts.slice(0, 2)));
+    const folders = [...groups.values()].map(group => ({ folder_ids: [this.id("folder", native(group[0][1].message))] }));
+    for (const { message, ref } of sources) {
+      if (message.parts.length !== 3 || !/^[1-9]\d*$/.test(message.parts[2]) || ref.parts.length !== 4
+        || message.parts.some((part, i) => part !== ref.parts[i])) missing();
+    }
+    return this.use(async client => {
+      if (append) {
+        const boxes = await this.boxes(client, { forAppend: true });
+        for (const role of append.roles) await this.appendRole(client, role, boxes, append.check);
+      }
+      if (!sources.length) return [];
+      await checkFolders?.(folders, this.directory(client));
+      const results = new Array<T>(sources.length);
+      for (const group of groups.values()) {
+        await this.open(client, group[0][1].message, true);
+        const catalog = new Map<string, Attachment>();
+        const messages = new Map(group.map(([, { message }]) => [Number(message.parts[2]), message]));
+        const ids = [...messages.keys()];
+        for (let offset = 0; offset < ids.length; offset += 100) {
+          const records = await client.fetchAll(ids.slice(offset, offset + 100), { uid: true, bodyStructure: true }, uid);
+          for (const record of records) {
+            const message = messages.get(record.uid);
+            if (!message) continue;
+            for (const file of this.mapAttachments(message, record.bodyStructure)) catalog.set(file.id, file);
+          }
+        }
+        for (const [index, source] of group) {
+          const file = catalog.get(this.id("attachment", ...source.ref.parts)) ?? missing("The attachment is unavailable.");
+          results[index] = await read(client, source, file);
+        }
+      }
+      await checkFolders?.(folders, this.directory(client));
+      return results;
+    });
+  }
+
   async attachments(ref: Ref<"message">) {
     return this.use(async client => {
       await this.open(client, ref, true);
@@ -381,33 +958,51 @@ export class Imap implements MailProvider {
       const id = this.id("attachment", ...attach.parts);
       const metadata = (await this.attachmentList(client, ref)).find(item => item.id === id);
       if (!metadata) missing();
-      const data = await client.download(ref.parts[2], attach.parts[3], { uid: true, maxBytes: max + 1, decodeText: false });
-      if (!data.content) missing();
-      const parts: Buffer[] = [];
-      let size = 0;
-      for await (const part of data.content) {
-        const item = Buffer.from(part);
-        size += item.length;
-        checkSize(size, max);
-        parts.push(item);
-      }
-      return { name: metadata.name, mimeType: metadata.mime_type, data: Buffer.concat(parts, size) };
+      return this.downloadPart(client, ref, attach, metadata, max);
     });
   }
 
-  private async compose(client: ImapFlow, op: { mode: "draft" | "send" | "insert"; draft: Draft; destination?: Destination; isRead?: boolean }, source?: Message) {
-    const config = this.config();
+  private async downloadPart(client: ImapFlow, ref: Ref<"message">, attach: Ref<"attachment">, metadata: Attachment, max: number) {
+    const data = await client.download(ref.parts[2], attach.parts[3], { uid: true, maxBytes: max + 1, decodeText: false });
+    if (!data.content) missing();
+    const parts: Buffer[] = [];
+    let size = 0;
+    for await (const part of data.content) {
+      const item = Buffer.from(part);
+      size += item.length;
+      checkSize(size, max);
+      parts.push(item);
+    }
+    return { name: metadata.name, mimeType: metadata.mime_type, data: Buffer.concat(parts, size) };
+  }
+
+  private async appendRole(client: ImapFlow, role: FolderRole, boxes?: ImapFolder[], check?: CheckDraftFolder) {
+    boxes ??= await this.boxes(client, { forAppend: true });
+    const path = await this.resolve(client, role, { boxes, forAppend: true });
+    requireExactPath(client, path);
+    await check?.(this.directory(client, boxes), this.id("folder", path));
+    return path;
+  }
+
+  private async compose(client: ImapFlow, op: { mode: "draft" | "send" | "insert"; draft: Draft; destination?: Destination;
+    isRead?: boolean; checkDraftFolder?: CheckDraftFolder },
+    beforeSend?: BeforeSend, source?: Message) {
     const extra = { inReplyTo: source?.internet_message_id, references: source?.internet_message_id ? [...source.references ?? [], source.internet_message_id] : undefined };
     if (op.mode === "send") {
-      if (!config.smtp) unsupported("SMTP is not configured.");
+      const server = this.smtpServer();
       requireRecipients(this.ctx.account, this.ctx.sendAllowlist, op.draft);
-      const warnings = await sendSmtp(config.smtp, this.auth, op.draft, extra);
+      const warnings = await sendSmtp(server, this.auth, op.draft, { ...extra, beforeSend });
       return { accepted: true, resulting_ref: "unresolved" as const, warnings };
     }
-    const target = await this.resolve(client, op.destination ?? (op.mode === "draft" ? "drafts" : "inbox"));
-    const boxes = await this.boxes(client);
-    const role = boxes.find(box => box.path === target);
-    if (op.mode === "insert" && (!role || ["trash", "drafts", "sent", "all", "starred"].includes(role.role))) unsupported("This mailbox cannot receive a direct insert.");
+    let target: string;
+    if (op.mode === "draft") {
+      target = await this.appendRole(client, "drafts", undefined, op.checkDraftFolder).catch(preparationFailure);
+    } else {
+      const destination = op.destination ?? "inbox";
+      target = typeof destination !== "string" ? native(destination)
+        : await this.resolve(client, destination, { forAppend: true }).catch(preparationFailure);
+      requireExactPath(client, target);
+    }
     const draft = op.mode === "insert" ? { ...op.draft, from: aiFrom, to: [{ address: this.ctx.account.address }], cc: undefined, bcc: undefined } : op.draft;
     const bytes = await mime(draft, { ...extra, inserted: op.mode === "insert" });
     const result = await client.append(target, bytes, op.mode === "draft" ? ["\\Draft"] : op.isRead ? ["\\Seen"] : []);
@@ -418,98 +1013,187 @@ export class Imap implements MailProvider {
 
   private async update(client: ImapFlow, op: Extract<MailMutation, { action: "message_update" }>) {
     const ref = op.message;
-    const { box, item, model } = await this.openMessage(client, ref, false);
+    const { box, item, model } = await this.openMessage(client, ref, false).catch(preparationFailure);
     const old = this.id("message", ...ref.parts);
     if (op.draft) {
       if (!model.is_draft || !canExpunge(client)) unsupported("Draft replacement requires a draft and UID-specific expunge.");
-      const value = await parseMime(await this.source(client, ref, maxMime, item.size));
-      const draft: Draft = {
-        subject: model.subject, from: model.from, to: model.to, cc: model.cc, bcc: model.bcc,
-        body: value.html ? { type: "html", content: value.html } : { type: "text", content: value.text ?? "" },
-        attachments: value.attachments.map(file => ({ name: file.filename ?? "attachment", mimeType: file.mimeType, data: new Uint8Array(file.content as ArrayBuffer) })),
-        ...op.draft,
-      };
-      const appended = await client.append(box.path, await mime(draft, { inReplyTo: model.in_reply_to, references: value.references?.split(/\s+/) }), ["\\Draft"]);
-      if (!appended || !appended.uid || !appended.uidValidity || !await client.messageDelete(ref.parts[2], uid)) {
-        throw new MailcpError("PARTIAL_FAILURE", "Draft replacement could not be confirmed. Inspect the draft folder.");
+      const value = await parseMime(await this.source(client, ref, maxMime, item.size).catch(preparationFailure));
+      const draft = editedDraft(model, value, op.draft);
+      const flags = [...item.flags!].filter(flag => !/^\\(?:Recent|Deleted)$/i.test(flag));
+      if (box.permanentFlags && !box.permanentFlags.has("\\*") && flags.some(flag => !box.permanentFlags!.has(flag))) {
+        unsupported("This mailbox cannot preserve all flags on the replacement draft.");
       }
-      return { id: this.id("message", box.path, String(appended.uidValidity), String(appended.uid)), previous_id: old, resulting_ref: "resolved" as const };
+      const appended = await client.append(box.path, await mime(draft, { inReplyTo: model.in_reply_to, references: value.references?.split(/\s+/) }), flags);
+      if (!appended) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm APPEND.");
+      const sameMailboxVersion = String(appended.uidValidity) === ref.parts[1];
+      if (!appended.uid || !appended.uidValidity || (sameMailboxVersion && String(appended.uid) === ref.parts[2])) {
+        throw new PartialMutation("The new draft has no confirmed ID. The original was not removed.",
+          { previous_id: old, resulting_ref: "unresolved" });
+      }
+      const id = this.id("message", box.path, String(appended.uidValidity), String(appended.uid));
+      const result = { id, previous_id: old, resulting_ref: "resolved" as const };
+      if (!sameMailboxVersion) {
+        throw new PartialMutation("The new draft was saved, but the original UID is no longer valid.", result);
+      }
+      try {
+        await this.expungeMessage(client, ref);
+      } catch {
+        throw new PartialMutation("The new draft was saved, but removal of the original could not be confirmed.", result);
+      }
+      return result;
     }
-    if (op.categories || op.flags?.importance !== undefined) unsupported("IMAP has no native categories or importance mutation.");
+    requireMessageChanges("imap", op.flags, op);
     const flags = new Set(item.flags ?? []);
-    const updates = new Map([["\\Seen", op.flags?.is_read], ["\\Flagged", op.flags?.is_flagged ?? op.flags?.is_starred]]);
-    if (op.flags?.is_starred !== undefined && op.flags?.is_flagged !== undefined && op.flags.is_starred !== op.flags.is_flagged) {
-      invalid("IMAP stars and flags refer to the same mailbox flag.");
-    }
+    const updates = flagUpdates(op.flags);
     for (const [flag, desired] of updates) {
-      if (desired !== undefined) (desired ? flags.add(flag) : flags.delete(flag));
+      if (desired) {
+        if (!protocolFlag(flags, flag)) flags.add(flag);
+      } else if (desired === false) {
+        const name = flag.toLowerCase();
+        for (const current of flags) if (current.toLowerCase() === name) flags.delete(current);
+      }
     }
+    let replacement: ReadonlySet<string> | undefined;
     if (op.labels) {
       const permitted = (value: string) => validKeyword.test(value) && !value.startsWith("$") &&
-        (box.permanentFlags?.has(value) || box.permanentFlags?.has("\\*") || flags.has(value));
+        (box.permanentFlags?.has(value) || box.permanentFlags?.has("\\*") || protocolFlag(flags, value) !== undefined);
       const add = (op.labels.replace ?? op.labels.add ?? []).map(native);
       const remove = (op.labels.remove ?? []).map(native);
       if ([...add, ...remove].some(value => !permitted(value))) unsupported("The mailbox does not permit this keyword.");
-      if (add.some(value => remove.includes(value))) invalid("A keyword cannot be added and removed together.");
-      if (op.labels.replace) for (const flag of flags) if (permitted(flag)) flags.delete(flag);
-      for (const flag of remove) flags.delete(flag);
-      for (const flag of add) flags.add(flag);
+      const additions = new Set(add.map(value => value.toLowerCase()));
+      const removals = new Set(remove.map(value => value.toLowerCase()));
+      if ([...additions].some(value => removals.has(value))) invalid("A keyword cannot be added and removed together.");
+      if (op.labels.replace) replacement = additions;
+      for (const name of additions) updates.set(name, true);
+      for (const name of removals) updates.set(name, false);
+      for (const flag of flags) {
+        const key = flag.toLowerCase();
+        if (removals.has(key) || (op.labels.replace && !additions.has(key) && permitted(flag))) flags.delete(flag);
+      }
+      for (const flag of add) if (!protocolFlag(flags, flag)) flags.add(flag);
     }
-    const options: StoreOptions = { uid: true, unchangedSince: item.modseq };
-    if (item.modseq !== undefined) {
-      if (!await client.messageFlagsSet(ref.parts[2], [...flags].filter(value => value !== "\\Recent"), options)) {
-        throw new MailcpError("CONFLICT", "The IMAP flags changed. Read the message again.");
+    const result = { id: old, previous_id: old, resulting_ref: "resolved" as const };
+    if (item.modseq && !box.noModseq && client.enabled.has("CONDSTORE")) {
+      if (!await this.conditionalStore(client, ref.parts[2], [...flags].filter(value => value.toLowerCase() !== "\\recent"), item.modseq)) {
+        throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the flag update.");
       }
     } else {
       const add = [...flags].filter(value => !item.flags?.has(value));
       const remove = [...item.flags ?? []].filter(value => !flags.has(value));
-      if ((add.length && !await client.messageFlagsAdd(ref.parts[2], add, uid)) ||
-          (remove.length && !await client.messageFlagsRemove(ref.parts[2], remove, uid))) {
+      if (!add.length && !remove.length) return result;
+      await this.changeFlags(client, ref.parts[2], add, remove);
+    }
+    const messageUid = Number(ref.parts[2]);
+    const confirmed = await this.confirmFlagUpdates(client, [messageUid]);
+    const failure = flagUpdateFailure(confirmed.find(value => value.uid === messageUid), updates, replacement);
+    if (failure) throw failure;
+    return result;
+  }
+
+  private async changeFlags(client: ImapFlow, targets: string | number[], add: string[], remove: string[]) {
+    if (add.length && !await client.messageFlagsAdd(targets, add, uid)) {
+      throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the flag update.");
+    }
+    if (!remove.length) return;
+    // A rejected second STORE cannot undo the first one.
+    try {
+      if (!await client.messageFlagsRemove(targets, remove, uid)) {
         throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the flag update.");
       }
+    } catch (error) {
+      if (!add.length) throw error;
+      throw new MailcpError("PARTIAL_FAILURE", "IMAP accepted the first flag change but did not confirm the second.");
     }
-    return { id: old, previous_id: old, resulting_ref: "resolved" as const };
+  }
+
+  private async confirmFlagUpdates(client: ImapFlow, targets: number[]) {
+    // STORE can acknowledge a missing UID or a change to only some requested flags.
+    try {
+      return await client.fetchAll(targets, { uid: true, flags: true }, uid);
+    } catch {
+      throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the flag update.");
+    }
+  }
+
+  private async conditionalStore(client: ImapFlow, id: string, flags: string[], unchangedSince: bigint) {
+    type StoreReply = { response?: ImapFlowError["response"] };
+    const wire = client as unknown as { exec(command: string, args: unknown[], options?: unknown): Promise<StoreReply> };
+    const exec = wire.exec;
+    let modified = false;
+    // ImapFlow reduces both tagged OK and NO to booleans and drops the response code.
+    wire.exec = async (command, args, options) => {
+      if (command !== "UID STORE") return exec.call(wire, command, args, options);
+      try {
+        const reply = await exec.call(wire, command, args, options);
+        modified = imapResponseCode(reply.response) === "MODIFIED";
+        return reply;
+      } catch (error) {
+        const reply = error as ImapFlowError | null;
+        modified = reply?.serverResponseCode?.toUpperCase() === "MODIFIED" || imapResponseCode(reply?.response) === "MODIFIED";
+        throw error;
+      }
+    };
+    try {
+      const stored = await client.messageFlagsSet(id, flags, { uid: true, unchangedSince });
+      if (modified) throw new MailcpError("CONFLICT", "The IMAP flags changed. Read the message again.");
+      return stored;
+    } finally {
+      wire.exec = exec;
+    }
   }
 
   private async transfer(client: ImapFlow, op: Extract<MailMutation, { action: "message_move" | "message_copy" | "message_delete" | "trash_restore" | "trash_purge" }>) {
     const ref = op.message;
-    const { box, model } = await this.openMessage(client, ref, false);
+    const ordinary = op.action === "message_move" || op.action === "message_copy";
+    const { box } = await this.openMessage(client, ref, op.action === "message_copy").catch(preparationFailure);
     const before = this.id("message", ...ref.parts);
-    const boxes = await this.boxes(client);
-    const source = boxes.find(item => item.path === box.path);
-    const inTrash = source?.role === "trash";
-    if ((op.action === "trash_restore" || op.action === "trash_purge") && !inTrash) invalid("The message is not in the configured trash folder.");
     if (op.action === "trash_purge") {
+      await this.requireDeclaredTrash(client, box.path).catch(preparationFailure);
       await this.expungeMessage(client, ref);
       return { previous_id: before, resulting_ref: "removed" as const };
     }
+    const boxes = ordinary ? undefined : await this.boxes(client, { forAppend: true }).catch(preparationFailure);
+    const inTrash = boxes?.find(item => item.path === box.path)?.roles.includes("trash");
+    if (op.action === "trash_restore" && !inTrash) invalid("The message is not in the configured trash folder.");
     if (op.action === "message_delete" && inTrash) return { id: before, previous_id: before, resulting_ref: "resolved" as const };
-    if ((op.action === "message_move" || op.action === "message_copy") && (inTrash || model.is_draft)) unsupported("Use the dedicated trash or draft operation.");
-    const dest = op.action === "message_delete" ? "trash" : op.destination ?? "inbox";
-    const path = await this.resolve(client, dest, boxes);
-    const target = boxes.find(item => item.path === path);
-    if (op.action !== "message_delete" && target && ["trash", "drafts", "all", "starred"].includes(target.role)) unsupported("Select a normal mailbox as destination.");
+    const dest = op.action === "message_delete" ? "trash" : op.destination;
+    if (!dest) invalid("Specify a restore destination.");
+    const path = ordinary && typeof dest === "object" ? native(dest)
+      : await this.resolve(client, dest, { boxes, forAppend: true }).catch(preparationFailure);
+    requireExactPath(client, path);
+    if (op.action === "message_delete" && op.destination && path !== native(op.destination)) {
+      throw new MailcpError("STALE_REFERENCE", "The trash destination changed before the move.");
+    }
+    if (op.action === "trash_restore") requireRestoreFolder(boxes?.find(item => item.path === path));
     if (op.action !== "message_copy" && path === box.path) return { id: before, previous_id: before, resulting_ref: "resolved" as const };
-    if (op.action !== "message_copy" && !client.capabilities.has("MOVE") && !client.capabilities.has("IMAP4REV2") && !canExpunge(client)) {
+    const move = op.action !== "message_copy";
+    const nativeMove = move && (client.capabilities.has("MOVE") || rev2Active(client));
+    if (move && !nativeMove && !canExpunge(client)) {
       unsupported("IMAP MOVE or safe UIDPLUS fallback is required.");
     }
-    const result = op.action === "message_copy"
-      ? await client.messageCopy(ref.parts[2], path, uid)
-      : await client.messageMove(ref.parts[2], path, uid);
+    // ImapFlow's emulated MOVE drops the COPYUID receipt if source cleanup fails.
+    const result = nativeMove
+      ? await client.messageMove(ref.parts[2], path, uid)
+      : await client.messageCopy(ref.parts[2], path, uid);
     if (!result) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the transfer.");
     const moved = result.uidMap?.get(Number(ref.parts[2]));
     const id = moved && result.uidValidity ? this.id("message", path, String(result.uidValidity), String(moved)) : undefined;
-    return { id, previous_id: before, resulting_ref: id ? "resolved" as const : "unresolved" as const };
+    const receipt = { id, previous_id: before, resulting_ref: id ? "resolved" as const : "unresolved" as const };
+    if (move && !nativeMove) {
+      try {
+        await this.expungeMessage(client, ref);
+      } catch {
+        throw new PartialMutation("IMAP confirmed the copy, but removal of the original could not be confirmed.", receipt);
+      }
+    }
+    return receipt;
   }
 
   async setFlags(refs: Ref<"message">[], flags: MailFlags) {
-    if (flags.importance !== undefined) unsupported("IMAP has no importance flag.");
-    if (flags.is_starred !== undefined && flags.is_flagged !== undefined && flags.is_starred !== flags.is_flagged) {
-      invalid("IMAP stars and flags refer to the same mailbox flag.");
-    }
-    const desired = [["\\Seen", flags.is_read], ["\\Flagged", flags.is_starred ?? flags.is_flagged]] as const;
-    const add = desired.filter(([, value]) => value === true).map(([flag]) => flag);
-    const remove = desired.filter(([, value]) => value === false).map(([flag]) => flag);
+    requireMessageChanges("imap", flags);
+    const desired = flagUpdates(flags);
+    const add = [...desired].filter(([, value]) => value).map(([flag]) => flag);
+    const remove = [...desired].filter(([, value]) => !value).map(([flag]) => flag);
     const groups = new Map<string, number[]>();
     for (let index = 0; index < refs.length; index++) {
       const key = JSON.stringify(refs[index].parts.slice(0, 2));
@@ -520,71 +1204,180 @@ export class Imap implements MailProvider {
     return this.use(async client => {
       const results: (MutationResult | MailcpError)[] = [];
       for (const group of groups.values()) {
+        let dispatched = false;
         try {
           await this.open(client, refs[group[0]], false);
           const wanted = group.map(index => Number(refs[index].parts[2]));
           const records = await client.fetchAll(wanted, { uid: true }, uid);
           const existing = new Set(records.map(item => item.uid));
-          const targets = wanted.filter(value => existing.has(value));
-          if (targets.length && ((add.length && !await client.messageFlagsAdd(targets, add, uid)) ||
-            (remove.length && !await client.messageFlagsRemove(targets, remove, uid)))) {
-            throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the flag update.");
+          const targets: number[] = [];
+          for (const [index, value] of wanted.entries()) {
+            if (existing.has(value)) targets.push(value);
+            else results[group[index]] = missingFlagTarget();
+          }
+          let confirmed: Map<number, FetchMessageObject> | undefined;
+          if (targets.length && desired.size) {
+            dispatched = true;
+            await this.changeFlags(client, targets, add, remove);
+            confirmed = new Map((await this.confirmFlagUpdates(client, targets)).map(item => [item.uid, item]));
           }
           for (const index of group) {
+            if (results[index]) continue;
             const ref = refs[index];
             const id = this.id("message", ...ref.parts);
-            results[index] = existing.has(Number(ref.parts[2])) ? { id, previous_id: id, resulting_ref: "resolved" }
-              : new MailcpError("NOT_FOUND", "The message is no longer present in its folder.");
+            const messageUid = Number(ref.parts[2]);
+            const failure = confirmed && flagUpdateFailure(confirmed.get(messageUid), desired);
+            results[index] = failure ?? { id, previous_id: id, resulting_ref: "resolved" };
           }
         } catch (error) {
-          for (const index of group) results[index] = upstreamError(error, true);
+          for (const index of group) results[index] ??= upstreamError(error, dispatched);
         }
       }
       return results;
     });
   }
 
-  async write(op: MailMutation) {
+  private async prepareFolderRelocation(client: ImapFlow, op: FolderRelocation, preview?: ImapFolder[]) {
+    const rules = op.folderRules ?? [];
+    const boxes: ImapFolder[] = preview ?? await this.boxes(client, { allowPlainFallback: !relocationNeedsRoles(op) });
+    const path = native(op.folder);
+    const folder = managedFolder(boxes, path);
+    requireExactPath(client, path);
+    const sourceDelimiter = hierarchyDelimiter(folder.delimiter);
+    const parent = op.action === "folder_update" ? folder.parentPath : op.parent ? native(op.parent) : "";
+    if (parent === path || parent.startsWith(path + sourceDelimiter)) invalid("The mailbox cannot move below itself.");
+    const delimiter = op.action === "folder_update" ? sourceDelimiter : destinationDelimiter(client, boxes, parent);
+    if (delimiter !== sourceDelimiter && (folder.unlistedChildren ?? protocolFlag(folder.flags, "\\HasChildren"))) {
+      unsupported("Cannot determine descendant paths across different mailbox delimiters.");
+    }
+    const name = op.action === "folder_update" ? folderName(op.name) : folder.name;
+    const target = targetPath(client, parent, delimiter, name);
+    if (target === path) return { path, target, sourceDelimiter, delimiter, after: boxes };
+    const relocation = relocatedImapFolders(boxes, folder, target, delimiter);
+    if (rules.length && !imapRenamePreservesPermissions(boxes, relocation, rules, id => {
+      try {
+        const ref = this.ctx.refs.parse(id, "folder");
+        if (ref.account === this.ctx.account.id && ref.parts.length === 1 && this.id("folder", native(ref)) === id) return native(ref);
+      } catch { /* A nonmatching reference cannot affect this mailbox. */ }
+    })) {
+      throw new MailcpError("PERMISSION_DENIED", "The folder change would alter the permitted mail scope.");
+    }
+    return { path, target, sourceDelimiter, delimiter: relocation.targetDelimiter, after: relocation.after };
+  }
+
+  private prepareFolderCreation(client: ImapFlow, op: Extract<DirectoryChange, { action: "folder_create" }>, boxes: ImapFolder[],
+    occupied = new Set(boxes.filter(selectable).map(box => box.path))) {
+    const parent = op.parent ? native(op.parent) : undefined;
+    const delimiter = destinationDelimiter(client, boxes, parent);
+    const path = targetPath(client, parent, delimiter, folderName(op.name));
+    requireFreeMailbox(occupied, path);
+    const prior = boxes.find(box => box.path === path);
+    const mailbox = materializeImapFolder<ImapFolder>({ ...imapHierarchy(path, delimiter), pathAsListed: path,
+      flags: new Set(), listed: true, subscribed: false, role: "custom", roles: [] }, prior);
+    // Materializing an existing container does not grant new child rights.
+    return { mailbox, parent, suppliesParent: !prior || !exists(prior) };
+  }
+
+  async checkDirectoryChanges(operations: readonly DirectoryChange[]) {
+    // Only this read-only preview shares a LIST. A write always opens a fresh directory.
+    return this.use(async client => {
+      const needsRoles = operations.some(op => (op.action === "folder_move" || op.action === "folder_update") && relocationNeedsRoles(op));
+      let boxes: ImapFolder[] = await this.boxes(client, { allowPlainFallback: !needsRoles });
+      if (operations.length > 1 && (operations[0].action === "folder_move" || operations[0].action === "folder_update")) {
+        // Moves and renames can both replace containers. Track unlisted
+        // children separately so they survive a merge, while listed children
+        // follow their simulated paths in relocatedImapFolders.
+        const parents = new Set(boxes.filter(exists).map(box => box.parentPath));
+        for (const box of boxes) {
+          box.unlistedChildren = !parents.has(box.path) && !!protocolFlag(box.flags, "\\HasChildren");
+        }
+      }
+      let occupied: Set<string> | undefined;
+      const changes: ImapPathChange[] = [];
+      for (const op of operations) {
+        if (op.action === "folder_create") {
+          occupied ??= new Set(boxes.filter(selectable).map(box => box.path));
+          const { mailbox, parent, suppliesParent } = this.prepareFolderCreation(client, op, boxes, occupied);
+          const { path, delimiter } = mailbox;
+          occupied.add(path);
+          changes.push([{ path, delimiter, parent, suppliesParent }]);
+          boxes = boxes.filter(box => box.path !== path);
+          boxes.push(mailbox);
+        } else if (op.action === "tag_update" || op.action === "tag_create") unsupported("IMAP keywords have no independent definitions.");
+        else {
+          // A later item must resolve its original paths in the tree left by prior items.
+          const { path, target, sourceDelimiter, delimiter, after } = await this.prepareFolderRelocation(client, op, boxes);
+          changes.push([{ path, delimiter: sourceDelimiter }, { path: target, delimiter }]);
+          boxes = after;
+        }
+      }
+      return imapPathDependencies(changes);
+    });
+  }
+
+  private async emptyFolder(client: ImapFlow, ref: Ref<"folder">, boxes: ImapFolder[]) {
+    const path = native(ref);
+    const folder = managedFolder(boxes, path);
+    const delimiter = hierarchyDelimiter(folder.delimiter);
+    requireExactPath(client, path);
+    if (protocolFlag(folder.flags, "\\HasChildren") || boxes.some(item => item.path.startsWith(path + delimiter))) {
+      unsupported("Only an empty IMAP folder can be deleted safely.");
+    }
+    const status = await client.status(path, { messages: true });
+    if (!status || status.messages !== 0) {
+      unsupported("Only an empty IMAP folder can be deleted safely.");
+    }
+    return path;
+  }
+
+  async checkFolderDeletionBatch(refs: readonly Ref<"folder">[]) {
+    await this.use(async client => {
+      const boxes = await this.boxes(client, { allowPlainFallback: true });
+      for (const ref of refs) await this.emptyFolder(client, ref, boxes);
+    });
+  }
+
+  async write(op: MailMutation, beforeSend?: BeforeSend) {
     return this.use(async client => {
       switch (op.action) {
-        case "message_create": return this.compose(client, op);
+        case "message_create": return this.compose(client, op, beforeSend);
         case "message_update": return this.update(client, op);
         case "message_reply":
         case "message_forward": {
-          const { model, item } = await this.openMessage(client, op.message, true);
+          const model = await relatedSource(op, this.directory(client), () => this.readMessage(client, op.message, { format: "text" }));
           const reply = op.action === "message_reply";
-          if (reply && !model.internet_message_id) unsupported("The source has no Internet Message-ID for threading.");
-          const parsed = await parseMime(await this.source(client, op.message, maxMime, item.size));
-          model.references = parsed.references?.split(/\s+/);
-          model.body = presentBody(parsed.text, parsed.html, "text");
+          if (reply) requireReplyHeader(model);
           const draft = quoteMessage(relatedDraft(model, op.draft, reply, op.replyAll === true, this.ctx.account.address), model, reply);
-          return this.compose(client, { ...op, draft }, reply ? model : undefined);
+          return this.compose(client, { ...op, draft }, beforeSend, reply ? model : undefined);
         }
         case "message_send": {
-          const config = this.config();
-          if (!config.smtp) unsupported("SMTP is not configured.");
-          const { model, item } = await this.openMessage(client, op.message, true);
+          const server = this.smtpServer();
+          const { model, item } = await this.openMessage(client, op.message, true).catch(preparationFailure);
           if (!model.is_draft) invalid("Only a draft can be sent.");
-          const from = senderAddress(this.ctx.account, model.from);
-          const raw = await this.source(client, op.message, maxMime, item.size);
+          const draftSenderName = model.from?.name ?? null;
+          const from = senderAddress(this.ctx.account, model.from, op.expectedSenderName);
+          const raw = await this.source(client, op.message, maxMime, item.size).catch(preparationFailure);
           const parsed = await parseMime(raw);
-          const sendDraft: Draft = { from, to: model.to, cc: model.cc, bcc: model.bcc, subject: model.subject,
-            body: parsed.html ? { type: "html", content: parsed.html } : { type: "text", content: parsed.text ?? "" },
-            attachments: parsed.attachments.map(file => ({ name: file.filename ?? "attachment", mimeType: file.mimeType, data: new Uint8Array(file.content as ArrayBuffer) })) };
+          const sendDraft = editedDraft(model, parsed, { from });
           requireRecipients(this.ctx.account, this.ctx.sendAllowlist, sendDraft);
-          const warnings = await sendSmtp(config.smtp, this.auth, sendDraft, { inReplyTo: model.in_reply_to, references: parsed.references?.split(/\s+/) });
+          const warnings = await sendSmtp(server, this.auth, sendDraft, {
+            beforeSend: beforeSend && (() => beforeSend(draftSenderName)),
+            inReplyTo: model.in_reply_to, references: parsed.references?.split(/\s+/) });
+          let cleanup = { code: "DRAFT_RETAINED", message: "SMTP accepted the message. MailCP left the original draft in place." };
           if (canExpunge(client)) {
             try {
               const current = await this.openMessage(client, op.message, false);
               if (current.model.is_draft && current.item.size === item.size && current.item.modseq === item.modseq
-                && Buffer.compare(await this.source(client, op.message, maxMime, current.item.size), raw) === 0
-                && await client.messageDelete(op.message.parts[2], uid)) {
+                && Buffer.compare(await this.source(client, op.message, maxMime, current.item.size), raw) === 0) {
+                await this.expungeMessage(client, op.message);
                 return { previous_id: model.id, accepted: true, resulting_ref: "removed" as const, warnings };
               }
-            } catch { /* a delivered message is never sent again to recover draft cleanup */ }
+            } catch {
+              cleanup = { code: "DRAFT_CLEANUP_UNCONFIRMED", message: "SMTP accepted the message. Removal of the original draft could not be confirmed." };
+            }
           }
           return { previous_id: model.id, accepted: true, resulting_ref: "unresolved" as const, retainsSource: true,
-            warnings: [...warnings ?? [], { code: "DRAFT_RETAINED", message: "SMTP sent the message. The source draft remains in the mailbox." }] };
+            warnings: [...warnings ?? [], cleanup] };
         }
         case "message_move":
         case "message_copy":
@@ -592,40 +1385,34 @@ export class Imap implements MailProvider {
         case "trash_restore":
         case "trash_purge": return this.transfer(client, op);
         case "folder_copy": return unsupported("IMAP does not have atomic folder copying.");
-        case "folder_create":
         case "folder_update":
-        case "folder_move":
+        case "folder_move": {
+          const { path, target } = await this.prepareFolderRelocation(client, op).catch(preparationFailure);
+          if (target !== path) {
+            const renamed = await client.mailboxRename(path, target);
+            if (renamed?.path !== path || renamed.newPath !== target) {
+              throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the requested RENAME.");
+            }
+            this.permissionBoxes = undefined;
+          }
+          return { id: this.id("folder", target), previous_id: this.id("folder", path), resulting_ref: "resolved" as const };
+        }
+        case "folder_create": {
+          const boxes = await this.boxes(client, { allowPlainFallback: true }).catch(preparationFailure);
+          const { path } = this.prepareFolderCreation(client, op, boxes).mailbox;
+          const value = await client.mailboxCreate(path);
+          if (value?.created === false) throw new MailcpError("CONFLICT", "The mailbox already exists.");
+          if (value?.path !== path || value.created !== true) {
+            throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the requested CREATE.");
+          }
+          return { id: this.id("folder", value.path), resulting_ref: "resolved" as const };
+        }
         case "folder_delete": {
-          const boxes = await this.boxes(client);
-          const delimiter = boxes.find(box => box.path.toUpperCase() === "INBOX")?.delimiter ?? boxes[0]?.delimiter;
-          if (!delimiter) unsupported("The server did not report a mailbox hierarchy delimiter.");
-          const name = (value: string) => {
-            if (value.includes(delimiter) || /^[*%]/.test(value) || /^inbox$/i.test(value)) invalid("Invalid folder name.");
-            return value;
-          };
-          if (op.action === "folder_create") {
-            const parent = op.parent ? await this.resolve(client, op.parent, boxes) : undefined;
-            const path = (parent ? parent + delimiter : "") + name(op.name);
-            const value = await client.mailboxCreate(path);
-            if (!value.created) throw new MailcpError("CONFLICT", "The mailbox already exists.");
-            return { id: this.id("folder", value.path), resulting_ref: "resolved" as const };
-          }
-          const path = native(op.folder);
-          const folder = boxes.find(item => item.path === path);
-          if (!folder) missing();
-          if (folder.role !== "custom" || !selectable(folder)) unsupported("This mailbox cannot be changed.");
-          const previous_id = this.id("folder", path);
-          if (op.action === "folder_delete") {
-            const status = await client.status(path, { messages: true });
-            if (!status || status.messages !== 0 || boxes.some(item => item.path.startsWith(path + delimiter))) unsupported("Only an empty IMAP folder can be deleted safely.");
-            await client.mailboxDelete(path);
-            return { previous_id, resulting_ref: "removed" as const };
-          }
-          const parent = op.action === "folder_update" ? folder.parentPath : op.parent ? await this.resolve(client, op.parent, boxes) : "";
-          if (parent === path || parent.startsWith(path + delimiter)) invalid("The mailbox cannot move below itself.");
-          const target = (parent ? parent + delimiter : "") + (op.action === "folder_update" ? name(op.name) : folder.name);
-          if (target !== path) await client.mailboxRename(path, target);
-          return { id: this.id("folder", target), previous_id, resulting_ref: "resolved" as const };
+          const boxes = await this.boxes(client, { allowPlainFallback: true }).catch(preparationFailure);
+          const path = await this.emptyFolder(client, op.folder, boxes).catch(preparationFailure);
+          const deleted = await client.mailboxDelete(path);
+          if (deleted?.path !== path) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm the requested DELETE.");
+          return { previous_id: this.id("folder", path), resulting_ref: "removed" as const };
         }
         case "tag_create":
         case "tag_update":

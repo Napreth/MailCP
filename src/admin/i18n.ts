@@ -3,7 +3,7 @@ import { adminOrigin, oauthPagePath } from "../env.ts";
 import type { AuthContext, Session } from "../auth/browser.ts";
 import type { ErrorCode } from "../domain/errors.ts";
 import type { AccountStatus, ProviderKind } from "../domain/model.ts";
-import type { AccountPermission, ClientPermission } from "../domain/scopes.ts";
+import type { ClientPermission } from "../domain/scopes.ts";
 
 const locales = ["en", "zh-CN"] as const;
 export type Locale = typeof locales[number];
@@ -32,7 +32,6 @@ const english = {
     settings: "Account settings", profile: "Account details", connection: "Server settings", permissionSettings: "Permissions",
     settingsSaved: "Settings saved.", connectionSetup: "Connection setup", choosePermissions: "Permission selection", provider: "Mail provider",
     selectPermissions: "Permissions", email: "Email address", incoming: "Incoming (IMAP)", outgoing: "Outgoing (SMTP)",
-    selectPermission: "Select at least one permission.",
     googleUnavailable: "Google OAuth is not configured.", microsoftUnavailable: "Microsoft OAuth is not configured.",
     host: "Server", port: "Port", username: "Username", encryption: "Encryption", password: "Password or access token",
     configureSmtp: "Configure outgoing mail",
@@ -57,11 +56,12 @@ const english = {
     onlyFolders: "Only selected folders", exceptFolders: "Except selected folders", chooseFolders: "Choose folders",
     removeFolder: "Remove", moreFolders: "Load more folders", loadingFolders: "Loading folders…",
     failedFolders: "Couldn't load folders.", searchFolders: "Search folders",
+    incompleteFolders: "Some subfolders could not be opened. The folder list is incomplete.",
+    incompleteFolderRoles: "Some special folder roles could not be determined.",
     noFolders: "No folders available", noFolderMatches: "No matching folders", retryFolders: "Try again",
     gmailFolders: { INBOX: "Inbox", DRAFT: "Drafts", SENT: "Sent", Archive: "Archive", SPAM: "Spam", TRASH: "Trash" },
     sharedFolders: { inbox: "Inbox", drafts: "Drafts", sent: "Sent", archive: "Archive", junk: "Spam", trash: "Trash" },
-    standardFolders: "Standard folders", legacyFolders: "This rule still uses previously selected folders. Selecting a folder or entering a name replaces them.",
-    clearLegacyFolders: "Clear previous selections",
+    standardFolders: "Standard folders",
     folderName: "Folder name", folderNameExample: "Folder name, e.g. favorites", addFolderName: "Add",
     folderNameLimit: "Add up to 100 folder names.",
     selectedFolders: (count: number | string) => `${count} selected`, mailPermissions: "Mail permissions", mailboxManagement: "Mailbox management",
@@ -73,7 +73,6 @@ const english = {
   },
   error: { title: "Request failed", back: "Home", tooLarge: "Request is too large." },
   providers: { gmail: "Gmail", outlook: "Outlook", imap: "IMAP/SMTP" } satisfies Record<ProviderKind, string>,
-  permissions: { read: "Read", write: "Write", send: "Send", delete: "Delete" } satisfies Record<AccountPermission, string>,
   permissionGroups: {
     read: { name: "Read mail", description: "Read messages and attachments." },
     write: { name: "Write mail", description: "Create drafts, insert mail, or create copies in a folder." },
@@ -109,7 +108,6 @@ const chinese: Messages = {
     settings: "账号设置", profile: "账号资料", connection: "服务器设置", permissionSettings: "权限设置",
     settingsSaved: "设置已保存。", connectionSetup: "连接配置", choosePermissions: "权限选择", provider: "邮箱服务",
     selectPermissions: "权限", email: "邮箱地址", incoming: "收件（IMAP）", outgoing: "发件（SMTP）",
-    selectPermission: "请至少选择一项权限。",
     googleUnavailable: "尚未配置 Google OAuth。", microsoftUnavailable: "尚未配置 Microsoft OAuth。",
     host: "服务器", port: "端口", username: "用户名", encryption: "加密方式", password: "密码或访问令牌",
     configureSmtp: "配置发件服务器",
@@ -134,11 +132,12 @@ const chinese: Messages = {
     onlyFolders: "仅限指定目录", exceptFolders: "排除指定目录", chooseFolders: "选择目录",
     removeFolder: "移除", moreFolders: "加载更多目录", loadingFolders: "正在读取目录…",
     failedFolders: "无法加载目录。", searchFolders: "搜索目录",
+    incompleteFolders: "部分子目录无法访问，目录列表不完整。",
+    incompleteFolderRoles: "部分特殊目录的用途无法确认。",
     noFolders: "没有可选目录", noFolderMatches: "没有匹配的目录", retryFolders: "重试",
     gmailFolders: { INBOX: "收件箱", DRAFT: "草稿箱", SENT: "已发送", Archive: "归档", SPAM: "垃圾邮件", TRASH: "回收站" },
     sharedFolders: { inbox: "收件箱", drafts: "草稿箱", sent: "已发送", archive: "归档", junk: "垃圾邮件", trash: "回收站" },
-    standardFolders: "通用目录", legacyFolders: "这条规则仍使用之前选定的目录。选择通用目录或输入目录名后会替换旧设置。",
-    clearLegacyFolders: "清除原来的选择",
+    standardFolders: "通用目录",
     folderName: "目录名", folderNameExample: "目录名，例如 favorites", addFolderName: "添加",
     folderNameLimit: "最多可添加 100 个目录名。",
     selectedFolders: count => `已选 ${count} 个`, mailPermissions: "邮件权限", mailboxManagement: "邮箱管理",
@@ -150,7 +149,6 @@ const chinese: Messages = {
   },
   error: { title: "请求失败", back: "返回首页", tooLarge: "请求过大。" },
   providers: { gmail: "Gmail", outlook: "Outlook", imap: "IMAP/SMTP" },
-  permissions: { read: "读取", write: "写入", send: "发件", delete: "删除" },
   permissionGroups: {
     read: { name: "读取邮件", description: "读取邮件内容和附件。" },
     write: { name: "写入邮件", description: "在文件夹内新建草稿、插入邮件或创建邮件副本。" },

@@ -2,6 +2,7 @@ import { OAuthAuthorizationServer, OAuthError, type GrantSummary } from "@cloudf
 import { adminOrigin, allReadOnlyMcpPath, mcpResource, oauthPagePath, oauthRegisterPath, oauthTokenPath, type AuthEnv } from "../env.ts";
 import { connectScope, scopes, type GrantIdentity } from "../domain/scopes.ts";
 import { Accounts } from "../storage/accounts.ts";
+import { grantKey, usableGrant } from "./grants.ts";
 
 export function authorizationServer(env: AuthEnv) {
   const enabled = env.ALLOW_DYNAMIC_CLIENTS === "true";
@@ -32,53 +33,14 @@ export function authorizationServer(env: AuthEnv) {
   });
 }
 
-// workers-oauth-provider 1.4 stores grants under this key and exposes no single-grant lookup.
-function grantKey(userId: string, grantId: string) {
-  return `grant:${userId}:${grantId}`;
-}
-
-function usableGrant(grant: GrantSummary | null, userId: string, grantId: string, audiences: string[], now: number) {
-  if (grant?.id !== grantId || grant.userId !== userId || grant.expiresAt && grant.expiresAt * 1000 <= now) return false;
-  const resources = typeof grant.resource === "string" ? [grant.resource] : grant.resource;
-  return resources?.some(resource => audiences.includes(resource)) === true;
-}
-
-export async function activeGrant(env: AuthEnv, userId: string, oauthGrantId: string) {
-  const grant = await env.OAUTH_KV.get<GrantSummary>(grantKey(userId, oauthGrantId), "json");
-  return usableGrant(grant, userId, oauthGrantId, [mcpResource(env), mcpResource(env, allReadOnlyMcpPath)], Date.now());
-}
-
 export async function connectClientGrant(env: AuthEnv, identity: GrantIdentity, clientId: string, resource: string, execution: ExecutionContext) {
   const accounts = new Accounts(env);
   const replace = env.ALLOW_CLIENT_METADATA !== "true" || !/^https:\/\//i.test(clientId);
-  const matching: string[] = [];
-  let unsettled = false;
-  if (replace) {
-    const refs = await accounts.legacyGrantRefs(identity.userId, clientId, identity.grantId);
-    for (let offset = 0; offset < refs.length; offset += 100) {
-      const batch = refs.slice(offset, offset + 100);
-      const keys = batch.map(ref => grantKey(identity.userId, ref));
-      const grants = await env.OAUTH_KV.get<GrantSummary>(keys, "json").catch(() => null);
-      for (const [index, key] of keys.entries()) {
-        const grant = grants?.get(key);
-        if (!grant) { unsettled = true; continue; }
-        if (grant.userId !== identity.userId || grant.id !== batch[index] || grant.clientId !== clientId) continue;
-        const audience = grant.resource ?? mcpResource(env);
-        if (audience === resource || Array.isArray(audience) && audience.length === 1 && audience[0] === resource) matching.push(grant.id);
-      }
-    }
-  }
-  const retired = await accounts.connectGrant(identity, clientId, resource, replace, matching, unsettled ? Date.now() + 60_000 : null);
+  const retired = await accounts.connectGrant(identity, clientId, resource, replace);
   if (retired.length) {
     const api = authorizationServer(env).getOAuthApi(env);
     execution.waitUntil(Promise.allSettled(retired.map(ref => api.revokeGrant(ref, identity.userId))));
   }
-}
-
-export async function reconcileClientGrants(env: AuthEnv, execution: ExecutionContext) {
-  const pending = await new Accounts(env).pendingOAuthReconciliations();
-  await Promise.allSettled(pending.map(grant => connectClientGrant(env,
-    { userId: grant.user_id, grantId: grant.id, version: grant.version }, grant.client_id, grant.oauth_resource, execution)));
 }
 
 export async function activeGrantIds(env: AuthEnv, userId: string) {

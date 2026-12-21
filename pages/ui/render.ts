@@ -31,7 +31,7 @@ export function renderPage(data: PageData, url: URL) {
     case "client":
       return clientAuthorizationsPage(view, data.grants);
     case "permissions":
-      return clientPermissionsPage(view, data.grant, data.accounts, data.globalAvailable, data.saved, data.legacyConfirmSend);
+      return clientPermissionsPage(view, data.grant, data.accounts, data.globalAvailable, data.saved);
     case "confirmation-sign-in":
       return layout(view, confirmation.signIn, html`
         <p><a href="/auth/login" target="_blank" rel="noopener">${t.auth.signIn}</a>${confirmation.reload}</p>`);

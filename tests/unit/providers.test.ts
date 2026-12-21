@@ -1,17 +1,53 @@
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
+import { syncBuiltinESMExports } from "node:module";
+import nodemailer from "nodemailer";
+import { sendSmtp } from "../../src/providers/smtp.ts";
+import { Duplex } from "node:stream";
 import { test } from "node:test";
-import { cleanHtml, mime, parseMime, presentBody } from "../../src/providers/mime.ts";
+import { cleanHtml, mime, parseMime, presentBody, quoteMessage } from "../../src/providers/mime.ts";
 import { nextGraphLink } from "../../src/providers/graph.ts";
 import type { Graph } from "../../src/providers/graph.ts";
 import { accountSettings, type AccountRecord } from "../../src/domain/account.ts";
 import { References } from "../../src/domain/references.ts";
-import type { ListResponse } from "imapflow";
-import { imapFolderRoles } from "../../src/providers/imap-folders.ts";
+import { ImapFlow, type ListResponse } from "imapflow";
+import { imapFolderRoles, imapHierarchy, listImapFolders, relocatedImapFolders } from "../../src/providers/imap-folders.ts";
 import { Outlook } from "../../src/providers/outlook.ts";
 import { Gmail } from "../../src/providers/gmail.ts";
 import { MailcpError } from "../../src/domain/errors.ts";
 import { mailHost, mailServer, publicAddress } from "../../src/security/hosts.ts";
-import { cut } from "../../src/services/budgets.ts";
+import { cut } from "../../src/domain/text.ts";
+
+test("IMAP paths without a hierarchy delimiter keep the full mailbox name", () => {
+  const path = "Work.Shared/Notes";
+  assert.deepEqual(imapHierarchy(path, ""), { path, name: path, parentPath: "", parent: [], delimiter: "" });
+  assert.equal(imapHierarchy(path, ".").name, "Shared/Notes");
+  assert.equal(imapHierarchy(path, "/").name, "Notes");
+});
+
+test("IMAP subtree constraints follow the destination parents even with incomplete LIST results", () => {
+  const box = (path: string, ...flags: string[]): ListResponse => ({
+    ...imapHierarchy(path, "."), pathAsListed: path, flags: new Set(flags), listed: true, subscribed: false,
+  });
+  const source = box("Source");
+  const relocate = (destination: ListResponse, ...children: ListResponse[]) =>
+    relocatedImapFolders([source, ...children, destination], source, "Work", ".");
+  for (const flag of ["\\Noselect", "\\NonExistent"]) {
+    const middle = box("Source.Group", flag);
+    const restricted = box("Work.Group", "\\Noselect", "\\NoInferiors");
+    assert.doesNotThrow(() => relocate(restricted, middle));
+    for (const children of [
+      [middle, box("Source.Group.Leaf")],
+      [box("Source.Group", flag, "\\HasChildren")],
+      [box("Source.Group.Section.Leaf")],
+    ]) {
+      assert.throws(() => relocate(restricted, ...children), { code: "UNSUPPORTED_OPERATION" });
+      assert.throws(() => relocate({ ...restricted, flags: new Set(), delimiter: "/" }, ...children), { code: "UNSUPPORTED_OPERATION" });
+      assert.doesNotThrow(() => relocate(box("Work.Group", "\\Noselect"), ...children));
+      assert.doesNotThrow(() => relocate(box("Work.Groups", "\\NoInferiors"), ...children));
+    }
+  }
+});
 
 test("IMAP maps conventional special folders and prefers server-declared roles", () => {
   const folder = (path: string, flags: string[] = []): ListResponse => {
@@ -21,56 +57,426 @@ test("IMAP maps conventional special folders and prefers server-declared roles",
   };
   const conventional = ["INBOX", "Archive", "Drafts", "Junk", "Sent", "Trash"].map(path => folder(path));
   assert.deepEqual([...imapFolderRoles(conventional)], [
-    ["INBOX", "inbox"], ["Archive", "archive"], ["Drafts", "drafts"], ["Junk", "junk"], ["Sent", "sent"], ["Trash", "trash"],
+    ["INBOX", ["inbox"]], ["Archive", ["archive"]], ["Drafts", ["drafts"]], ["Junk", ["junk"]], ["Sent", ["sent"]], ["Trash", ["trash"]],
   ]);
-  const declared = imapFolderRoles([...conventional, folder("Tree/Deleted", ["\\Trash"]), folder("Tree/Sent")]);
-  assert.equal(declared.get("Tree/Deleted"), "trash");
+  const declared = imapFolderRoles([...conventional, folder("Tree/Deleted", ["\\Sent", "\\trash"]), folder("Tree/Sent")]);
+  assert.deepEqual(declared.get("Tree/Deleted"), ["sent", "trash"]);
   assert.equal(declared.has("Trash"), false);
+  assert.equal(declared.has("Sent"), false);
   assert.equal(declared.has("Tree/Sent"), false);
   assert.equal(imapFolderRoles([folder("Trash"), folder("Deleted Items")]).size, 0);
   assert.equal(imapFolderRoles([folder("Trash", ["\\Noselect"])]).size, 0);
+  const appendOnlyTrash = [...conventional, folder("Drop", ["\\Noselect", "\\trash"])];
+  const selectableRoles = imapFolderRoles(appendOnlyTrash);
+  assert.equal(selectableRoles.has("Trash"), false);
+  assert.equal(selectableRoles.has("Drop"), false);
+  const appendRoles = imapFolderRoles(appendOnlyTrash, { forAppend: true });
+  assert.deepEqual(appendRoles.get("Drop"), ["trash"]);
+  assert.equal(appendRoles.has("Trash"), false);
+  const inferredRoles = imapFolderRoles([...conventional, folder("Deleted Items", ["\\Noselect"])], { forAppend: true });
+  assert.deepEqual(inferredRoles.get("Trash"), ["trash"]);
+  assert.equal(inferredRoles.has("Deleted Items"), false);
 });
 
-test("Outlook reconciles a copy accepted without a folder body and protects nonempty descendants", async () => {
+test("IMAP requests special-use roles and falls back only when permitted", async () => {
+  const cases = [
+    { name: "extended LIST works" },
+    { name: "legacy", legacy: true },
+    { name: "display fallback", refusal: "BAD Fixture rejected SPECIAL-USE" },
+    { name: "strict rejection", refusal: "BAD Fixture rejected SPECIAL-USE", strict: true, error: { responseStatus: "BAD" } },
+    { name: "transient NO", refusal: "NO [UNAVAILABLE] Fixture temporarily unavailable", error: { responseStatus: "NO", serverResponseCode: "UNAVAILABLE" } },
+    { name: "coded BAD", refusal: "BAD [AUTHENTICATIONFAILED] Fixture authentication failed", error: { responseStatus: "BAD", serverResponseCode: "AUTHENTICATIONFAILED" } },
+    { name: "throttled BAD", refusal: "BAD Request is throttled. Suggested Backoff Time: 1 milliseconds", error: { responseStatus: "BAD", code: "ETHROTTLE" } },
+  ];
+  for (const server of cases) {
+    const advertisesSpecialUse = !server.legacy;
+    const commands: string[] = [];
+    const client = new ImapFlow({ host: "imap.example.test", port: 993, secure: true, logger: false, disableAutoIdle: true,
+      transport: { connect(_options, onConnect) {
+        const socket = new Duplex({ read() {}, write(chunk: Buffer, _encoding, callback) {
+          const [tag, command, ...args] = chunk.toString().trim().split(" ");
+          const request = [command, ...args].join(" ");
+          commands.push(request);
+          let reply: string;
+          switch (command) {
+            case "CAPABILITY": reply = `* CAPABILITY IMAP4rev1 NAMESPACE${advertisesSpecialUse ? " SPECIAL-USE" : ""}\r\n`; break;
+            case "NAMESPACE": reply = '* NAMESPACE (("" "/")) NIL NIL\r\n'; break;
+            case "LIST": {
+              const extended = request.endsWith(" RETURN (SPECIAL-USE)");
+              if (extended && server.refusal) {
+                callback();
+                socket.push(`* LIST (\\Sent) "/" "Partial"\r\n${tag} ${server.refusal}\r\n`);
+                return;
+              }
+              const flags = extended ? "\\Sent \\Trash" : "";
+              reply = `* LIST () "/" "INBOX"\r\n* LIST (${flags}) "/" "Project"\r\n* LIST () "/" "Trash"\r\n`;
+              break;
+            }
+            default: callback(new Error(`Unexpected fixture command ${command}`)); return;
+          }
+          callback();
+          socket.push(`${reply}${tag} OK Fixture complete\r\n`);
+        } });
+        queueMicrotask(() => {
+          onConnect();
+          socket.push("* PREAUTH Ready\r\n");
+        });
+        return Object.assign(socket, { setTimeout: () => socket });
+      } },
+    });
+    try {
+      await client.connect();
+      const listed = server.strict ? listImapFolders(client) : listImapFolders(client, { allowPlainFallback: true });
+      if (server.error) {
+        await assert.rejects(listed, server.error, server.name);
+      } else {
+        const rows = await listed;
+        assert.deepEqual(rows.map(row => row.path), ["INBOX", "Project", "Trash"]);
+        const roles = imapFolderRoles(rows);
+        if (advertisesSpecialUse && !server.refusal) {
+          assert.deepEqual(roles.get("Project"), ["sent", "trash"]);
+          assert.equal(roles.has("Trash"), false);
+        } else {
+          assert.equal(roles.has("Project"), false);
+          assert.deepEqual(roles.get("Trash"), ["trash"]);
+        }
+      }
+      const listing = commands.filter(command => command.startsWith("LIST "));
+      const plain = 'LIST "" "*"';
+      const expected = advertisesSpecialUse ? [`${plain} RETURN (SPECIAL-USE)`] : [plain];
+      if (server.refusal && !server.error) expected.push(plain);
+      assert.deepEqual(listing, expected, server.name);
+    } finally { client.close(); }
+  }
+});
+
+test("Gmail distinguishes empty files from missing or truncated attachment data", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const gmail = new Gmail({ account, refs }, "fixture");
+  const message = refs.parse(refs.id(account.id, "message", "mail"), "message");
+  const encoded = Buffer.from("文").toString("base64url");
+  let body: { size?: number; attachmentId?: string; data?: string } = { size: 3, attachmentId: "file" };
+  let binary: { size?: number; data?: string } = {};
+  Object.defineProperty(gmail, "api", { value: { messages: {
+    get: async () => ({ data: { id: "mail", payload: { filename: "document.txt", body } } }),
+    attachments: { get: async () => ({ data: binary }) },
+  } } });
+  const [item] = await gmail.attachments(message);
+  const file = () => gmail.attachment(message, refs.parse(item.id, "attachment"), 100);
+  await assert.rejects(file(), { code: "UPSTREAM_UNAVAILABLE" });
+  binary = { data: "YQ==" };
+  await assert.rejects(file(), { code: "UPSTREAM_UNAVAILABLE" });
+  binary = { data: encoded };
+  assert.equal(Buffer.from((await file()).data).toString(), "文");
+  body = { size: 3, data: "" };
+  await assert.rejects(file(), { code: "UPSTREAM_UNAVAILABLE" });
+  body = { size: 0 };
+  assert.equal((await file()).data.byteLength, 0);
+});
+
+test("Gmail body reads use the latest labels and never treat a missing raw message as empty mail", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const gmail = new Gmail({ account, refs }, "fixture");
+  const message = refs.parse(refs.id(account.id, "message", "mail"), "message");
+  let raw: string | undefined = Buffer.from("Subject: Mail\r\n\r\nContent").toString("base64url");
+  Object.defineProperty(gmail, "api", { value: { messages: {
+    get: async ({ format }: { format: string }) => ({ data: format === "raw"
+      ? { id: "mail", labelIds: ["private"], raw } : { id: "mail", labelIds: ["INBOX"] } }),
+  } } });
+  const result = await gmail.message(message, { format: "text" });
+  assert.deepEqual(result.folder_ids, [refs.id(account.id, "folder", "private")]);
+  raw = undefined;
+  await assert.rejects(gmail.message(message, { format: "text" }), { code: "UPSTREAM_UNAVAILABLE" });
+});
+
+test("Gmail inserts into supported system labels and verifies the requested location", async () => {
+  const account = { id: crypto.randomUUID(), address: "owner@example.test" } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const provider = new Gmail({ account, refs }, "fixture");
+  const parseFolder = (label: string) => refs.parse(refs.id(account.id, "folder", label), "folder");
+  const raw = Buffer.from("Subject: fixture\r\n\r\nMessage\r\n");
+  let stored: string[] = [];
+  let storedRaw: string | undefined;
+  Object.defineProperty(provider, "api", { value: { messages: {
+    insert: async ({ requestBody }: { requestBody: { raw: string; labelIds: string[] } }) => {
+      storedRaw = requestBody.raw;
+      stored = requestBody.labelIds;
+      return { data: { id: "copy" } };
+    },
+    get: async ({ id }: { id: string }) => ({ data: { id, labelIds: stored } }),
+  } } });
+  for (const label of ["INBOX", "TRASH", "SPAM", "STARRED", "UNREAD", "SENT", "DRAFT", "@archive"]) {
+    const folder = parseFolder(label);
+    const moved = await provider.appendMessage(folder, { data: raw, is_read: false, is_starred: true });
+    assert.equal(storedRaw, raw.toString("base64url"));
+    const expected = label === "DRAFT" ? ["DRAFT"] : [...new Set([...(label === "@archive" ? [] : [label]), "UNREAD", "STARRED"])];
+    assert.deepEqual(stored, expected);
+    const copy = refs.parse(moved.id!, "message");
+    assert.equal(await provider.verifyMoveCopy(copy, folder), true);
+    stored = label === "INBOX" ? ["TRASH"] : ["INBOX"];
+    assert.equal(await provider.verifyMoveCopy(copy, folder), false);
+  }
+  await assert.rejects(provider.appendMessage(parseFolder("@all"), { data: raw }), { code: "UNSUPPORTED_OPERATION" });
+  for (const label of ["SPAM", "TRASH"]) {
+    await provider.write({ action: "message_create", mode: "insert", destination: parseFolder(label),
+      draft: { subject: "Fixture", body: { type: "text", content: "Fixture" } } });
+    assert.deepEqual(stored, [label, "UNREAD"]);
+  }
+});
+
+test("Gmail checks current labels and flags on initial, resumed and thread candidates", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const valid = ["INBOX", "UNREAD", "STARRED", "Label_42", "CATEGORY_PERSONAL"];
+  const messages = [valid, ...valid.map(label => valid.filter(value => value !== label)),
+    ...["SPAM", "TRASH", "DRAFT"].map(label => [...valid, label])].map((labelIds, index) => ({
+      id: String(index), labelIds, threadId: "conversation",
+    }));
+  const ids = messages.map(item => item.id);
+  const provider = new Gmail({ account, refs }, "fixture", async () => {
+    const parts = messages.map((item, index) => [
+      "--batch", "Content-Type: application/http", `Content-ID: <response-mailcp-${index}>`, "",
+      "HTTP/1.1 200 OK", "Content-Type: application/json", "", JSON.stringify(item),
+    ].join("\r\n"));
+    return new Response([...parts, "--batch--"].join("\r\n"), { headers: { "Content-Type": "multipart/mixed; boundary=batch" } });
+  });
+  Object.defineProperty(provider, "api", { value: {
+    messages: { list: async () => ({ data: { messages: ids.map(id => ({ id })), nextPageToken: "next" } }) },
+    threads: { get: async () => ({ data: { messages: [...messages] } }) },
+  } });
+  const folder = (name: string) => refs.parse(refs.id(account.id, "folder", name), "folder");
+  const tag = (name: string) => refs.parse(refs.id(account.id, "tag", name), "tag");
+  const thread = refs.parse(refs.id(account.id, "thread", "conversation"), "thread");
+  const query = { folder: folder("INBOX"), labels: [tag("Label_42")], categories: [tag("CATEGORY_PERSONAL")],
+    filter: { is_read: false, is_starred: true, is_draft: false }, limit: 10 };
+  for (const extra of [{}, { content: "test" }, { gmailCandidateIds: ids }, { thread }]) {
+    const page = await provider.listMessages({ ...query, ...extra });
+    assert.deepEqual(page.items.map(item => refs.parse(item.id, "message").parts[0]), ["0"]);
+    if (!("thread" in extra || "gmailCandidateIds" in extra)) assert.equal(page.cursor, "next");
+  }
+  const archive = await provider.listMessages({ ...query, folder: folder("@archive"), thread });
+  assert.deepEqual(archive.items.map(item => refs.parse(item.id, "message").parts[0]), ["1"]);
+});
+
+test("Gmail copy verification excludes Spam and Trash from other views", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const provider = new Gmail({ account, refs }, "fixture");
+  const copyId = refs.id(account.id, "message", "copy");
+  const copy = refs.parse(copyId, "message");
+  const thread = refs.parse(refs.id(account.id, "thread", "thread"), "thread");
+  let labelIds: string[] = [];
+  Object.defineProperty(provider, "api", { value: {
+    messages: { get: async () => ({ data: { id: "copy", labelIds } }) },
+    threads: { get: async () => ({ data: { messages: [{ id: "copy", labelIds }] } }) },
+  } });
+
+  for (const hidden of ["SPAM", "TRASH"]) {
+    for (const view of ["STARRED", "UNREAD", "INBOX", "Label_42"]) {
+      labelIds = [view, hidden];
+      const folder = refs.parse(refs.id(account.id, "folder", view), "folder");
+      assert.equal(await provider.verifyMoveCopy(copy, folder), false, `${hidden} in ${view}`);
+      assert.deepEqual((await provider.listMessages({ filter: {}, folder, thread, limit: 10 })).items, []);
+    }
+    const folder = refs.parse(refs.id(account.id, "folder", hidden), "folder");
+    assert.equal(await provider.verifyMoveCopy(copy, folder), true);
+    assert.deepEqual((await provider.listMessages({ filter: {}, folder, thread, limit: 10 })).items.map(item => item.id), [copyId]);
+  }
+
+  const archive = refs.parse(refs.id(account.id, "folder", "@archive"), "folder");
+  for (const hidden of ["SPAM", "TRASH", "INBOX", "DRAFT"]) {
+    labelIds = ["STARRED", hidden];
+    assert.equal(await provider.verifyMoveCopy(copy, archive), false);
+  }
+  labelIds = ["STARRED"];
+  assert.equal(await provider.verifyMoveCopy(copy, archive), true);
+});
+
+test("Gmail verifies source labels before moving or deleting a message into Trash", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const provider = new Gmail({ account, refs }, "fixture");
+  const folder = (name: string) => refs.parse(refs.id(account.id, "folder", name), "folder");
+  const message = refs.parse(refs.id(account.id, "message", "fixture"), "message");
+  let labels = ["INBOX", "Label_current"];
+  let calls = 0;
+  Object.defineProperty(provider, "api", { value: { messages: {
+    get: async () => ({ data: { id: "fixture", labelIds: labels } }),
+    trash: async () => { calls++; labels = ["TRASH"]; },
+  } } });
+  for (const destination of ["trash", folder("TRASH")] as const) {
+    await assert.rejects(provider.write({ action: "message_move", destination, message,
+      sources: [folder("Label_current"), folder("Label_previous")] }), { code: "STALE_REFERENCE" });
+    await assert.rejects(provider.write({ action: "message_move", destination, message,
+      sources: [folder("@archive")] }), { code: "STALE_REFERENCE" });
+  }
+  const expectedFolders = (names: string[]) => names.map(name => refs.id(account.id, "folder", name));
+  await assert.rejects(provider.write({ action: "message_delete", message,
+    expectedFolderIds: expectedFolders(["INBOX", "Label_previous"]) }), { code: "STALE_REFERENCE" });
+  assert.equal(calls, 0);
+  await provider.write({ action: "message_move", destination: "trash", message, sources: [folder("Label_current")] });
+  await provider.write({ action: "message_delete", message });
+  assert.equal(calls, 1);
+  labels = ["INBOX", "Label_current"];
+  await provider.write({ action: "message_delete", message, expectedFolderIds: expectedFolders(labels) });
+  assert.equal(calls, 2);
+});
+
+test("Gmail moves verify the source and leave spam messages visible in the requested destination", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const provider = new Gmail({ account, refs }, "fixture");
+  const folder = (name: string) => refs.parse(refs.id(account.id, "folder", name), "folder");
+  const message = refs.parse(refs.id(account.id, "message", "fixture"), "message");
+  let labels = ["Label_current"];
+  const changes: unknown[] = [];
+  Object.defineProperty(provider, "api", { value: {
+    labels: { list: async () => ({ data: { labels: ["Label_current", "Label_target"].map(id => ({ id, type: "user" })) } }) },
+    messages: {
+      get: async () => ({ data: { id: "fixture", labelIds: labels } }),
+      modify: async ({ requestBody }: { requestBody: { addLabelIds: string[]; removeLabelIds: string[] } }) => {
+        changes.push(requestBody);
+        labels = [...new Set([...labels.filter(label => !requestBody.removeLabelIds.includes(label)), ...requestBody.addLabelIds])];
+        return { data: { id: "fixture", labelIds: labels } };
+      },
+    },
+  } });
+  for (const destination of ["inbox", folder("INBOX")] as const) {
+    await assert.rejects(provider.write({ action: "message_move", destination, message,
+      sources: [folder("INBOX")] }), { code: "STALE_REFERENCE" });
+  }
+  labels = ["INBOX", "Label_current"];
+  await assert.rejects(provider.write({ action: "message_move", destination: "inbox", message,
+    sources: [folder("@archive"), folder("Label_current")] }), { code: "STALE_REFERENCE" });
+  await assert.rejects(provider.write({ action: "message_move", destination: "inbox", message,
+    sources: [folder("Label_current")], expectedFolderIds: [refs.id(account.id, "folder", "Label_current")] }), { code: "STALE_REFERENCE" });
+  assert.deepEqual(changes, []);
+
+  labels = ["Label_current"];
+  await provider.write({ action: "message_move", destination: "inbox", message, sources: [folder("@archive")] });
+  assert.deepEqual(changes, [{ addLabelIds: ["INBOX"], removeLabelIds: [] }]);
+  for (const destination of ["archive", folder("@archive")] as const) {
+    labels = ["INBOX", "Label_current", "Label_unrelated"];
+    await provider.write({ action: "message_move", destination, message, sources: [folder("Label_current")] });
+    assert.deepEqual(changes.at(-1), { addLabelIds: [], removeLabelIds: ["Label_current", "INBOX"] });
+  }
+  for (const target of ["Label_target", "INBOX", "SPAM"]) {
+    labels = ["SPAM", "Label_current", "Label_unrelated"];
+    await provider.write({ action: "message_move", destination: folder(target), message, sources: [folder("Label_current")] });
+    assert.deepEqual(changes.at(-1), { addLabelIds: [target], removeLabelIds: target === "SPAM" ? ["Label_current"] : ["Label_current", "SPAM"] });
+    assert.ok(await provider.verifyMoveCopy(message, folder(target)));
+    assert.ok(labels.includes("Label_unrelated"));
+  }
+});
+
+test("Outlook reads and changes ordinary folders independently of unrelated roles", async () => {
   const account = { id: crypto.randomUUID() } as AccountRecord;
   const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
   const root = "/me/mailFolders";
   const source = { id: "source", displayName: "Reports", parentFolderId: "root", totalItemCount: 0, childFolderCount: 1 };
   const child = { id: "child", displayName: "Subfolder", parentFolderId: "source", totalItemCount: 1, childFolderCount: 0 };
   const copied = { ...source, id: "copied" };
-  const existing = { ...copied, id: "existing" };
-  const created = [existing];
   const writes: string[] = [];
+  const reads: string[] = [];
+  let trashAvailable = false;
   const graph = {
     async data(method: string, path: string, query?: { includeHiddenFolders?: string }, body?: unknown) {
       if (method === "post") {
+        const { destinationId } = body as { destinationId: string };
+        writes.push(`${path} to ${destinationId}`);
+        if (path === "/me/messages/trashed/move") return { id: "restored" };
         assert.equal(path, root + "/source/copy");
-        assert.deepEqual(body, { destinationId: "root" });
-        writes.push("copy");
-        created.push(copied);
-        return undefined;
+        return { ...copied, parentFolderId: destinationId };
       }
       if (method === "delete") { writes.push(path); return; }
+      reads.push(path);
       if (path.endsWith("/childFolders")) {
         assert.equal(query?.includeHiddenFolders, "true");
-        return { value: path === root + "/source/childFolders" ? [child] : created };
+        return { value: path === root + "/source/childFolders" ? [child] : [] };
       }
       if (path === root + "/source") return source;
       if (path === root + "/msgfolderroot") return { id: "root" };
+      if (path === "/me/messages/trashed") return { parentFolderId: "trash-folder" };
+      if (path === root + "/trash-folder" || path === root + "/drafts-folder") return { parentFolderId: "root" };
+      if (path === root + "/deleteditems" && trashAvailable) return { id: "trash-folder" };
+      if (path === root + "/deleteditems" || path === root + "/junkemail") {
+        throw new MailcpError("UPSTREAM_UNAVAILABLE", "Fixture role lookup failed.");
+      }
       return { id: "system:" + path };
     },
   };
   const provider = new Outlook({ account, refs }, graph as unknown as Graph);
-  const folder = refs.parse(refs.id(account.id, "folder", source.id), "folder");
+  const folderRef = (id: string) => refs.parse(refs.id(account.id, "folder", id), "folder");
+  const folder = folderRef(source.id);
+  const details = await provider.folder(folder);
+  assert.equal(details.name, "Reports");
+  assert.equal(details.parent_id, null);
+  assert.ok(reads.includes(root + "/deleteditems"));
+  assert.equal(reads[0], root + "/source");
+  await assert.rejects(provider.folderIdsForRoles(["trash"]), { code: "UPSTREAM_UNAVAILABLE" });
+  reads.length = 0;
   const copy = await provider.write({ action: "folder_copy", folder });
   assert.ok("id" in copy);
   assert.equal(copy.id, refs.id(account.id, "folder", copied.id));
   await assert.rejects(provider.write({ action: "folder_delete", folder, recursive: true }), { code: "CONFLICT" });
-  assert.deepEqual(writes, ["copy"]);
+  assert.deepEqual(writes, [root + "/source/copy to root"]);
   child.totalItemCount = 0;
   await assert.rejects(provider.write({ action: "folder_delete", folder, recursive: false }), { code: "UNSUPPORTED_OPERATION" });
   await provider.write({ action: "folder_delete", folder, recursive: true });
-  assert.deepEqual(writes, ["copy", root + "/source"]);
+  assert.deepEqual(writes, [root + "/source/copy to root", root + "/source"]);
+  for (const id of ["trash-folder", "drafts-folder"]) {
+    const outcome = await provider.write({ action: "folder_copy", folder, parent: folderRef(id) });
+    assert.equal(outcome.id, refs.id(account.id, "folder", copied.id));
+    assert.equal(writes.at(-1), `${root}/source/copy to ${id}`);
+  }
+  assert.ok(!reads.includes(root + "/deleteditems") && !reads.includes(root + "/junkemail"));
+
+  trashAvailable = true;
+  reads.length = 0;
+  const message = refs.parse(refs.id(account.id, "message", "trashed"), "message");
+  const restored = await provider.write({ action: "trash_restore", message, destination: folder });
+  assert.equal(restored.id, refs.id(account.id, "message", "restored"));
+  assert.deepEqual(reads, ["/me/messages/trashed", root + "/deleteditems"]);
+  assert.equal(writes.at(-1), "/me/messages/trashed/move to source");
+});
+
+test("Outlook folder copy resolves only the ID identified by the copy response", async () => {
+  const account = { id: crypto.randomUUID() } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const source = { id: "source", displayName: "Receipts", childFolderCount: 0, totalItemCount: 1 };
+  const unrelated = { ...source, id: "other-copy", parentFolderId: "root" };
+  let outcome: "uncertain" | "accepted" | "identified" = "uncertain";
+  let posts = 0;
+  let destinationReads = 0;
+  const graph = {
+    async data(method: string, path: string) {
+      if (method === "post") {
+        assert.equal(path, "/me/mailFolders/source/copy");
+        posts++;
+        if (outcome === "uncertain") throw new MailcpError("UNKNOWN_OUTCOME", "The copy request could not be confirmed.");
+        return outcome === "accepted" ? undefined : { ...unrelated, id: "receipt-copy" };
+      }
+      if (path === "/me/mailFolders/msgfolderroot") return { id: "root" };
+      if (path === "/me/mailFolders/source") return source;
+      assert.equal(path, "/me/mailFolders/root/childFolders");
+      destinationReads++;
+      return { value: posts ? [unrelated] : [] };
+    },
+  };
+  const provider = new Outlook({ account, refs }, graph as unknown as Graph);
+  const id = (name: string) => refs.id(account.id, "folder", name);
+  const request = { action: "folder_copy" as const, folder: refs.parse(id(source.id), "folder") };
+  await assert.rejects(provider.write(request), { code: "UNKNOWN_OUTCOME" });
+  assert.equal(posts, 1);
+  outcome = "accepted";
+  assert.deepEqual(await provider.write(request), {
+    id: undefined, previous_id: id(source.id), resulting_ref: "unresolved", accepted: true,
+  });
+  outcome = "identified";
+  assert.equal((await provider.write(request)).id, id("receipt-copy"));
+  assert.equal(destinationReads, 0);
 });
 
 test("Outlook sends a captured draft even if its original changes after capture", async () => {
@@ -116,6 +522,23 @@ test("Outlook sends a captured draft even if its original changes after capture"
   assert.equal(sent.length, 1);
 });
 
+test("SMTP checks dispatch permission after DNS and closes the transport on cancellation", async t => {
+  const calls: string[] = [];
+  t.mock.method(dns, "resolve4", async () => { calls.push("dns"); return ["93.184.216.34"]; });
+  t.mock.method(dns, "resolve6", async () => []);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(nodemailer, "createTransport", () => ({
+    sendMail: async () => { calls.push("sent"); return { accepted: ["recipient@example.test"], rejected: [] }; },
+    close: () => calls.push("closed"),
+  }));
+  await assert.rejects(sendSmtp({ host: "smtp.example.org", port: 465, user: "sender@example.org", security: "tls" },
+    { kind: "imap", auth_type: "password", imap: "fixture", smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 },
+    { to: [{ address: "recipient@example.test" }] },
+    { beforeSend: async () => { calls.push("checked"); throw new MailcpError("CONFLICT", "Cancelled"); } }), { code: "CONFLICT" });
+  assert.deepEqual(calls, ["dns", "checked", "closed"]);
+});
+
 test("Gmail sends reviewed MIME without consuming concurrent draft edits", async () => {
   const account = { id: crypto.randomUUID(), address: "sender@example.test", settings: accountSettings() } as AccountRecord;
   const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
@@ -142,6 +565,9 @@ test("Gmail sends reviewed MIME without consuming concurrent draft edits", async
   assert.deepEqual(snapshot.message.bcc?.map(item => item.address), ["bcc@example.test"]);
   message = { ...message, id: "newer", raw: Buffer.from("changed").toString("base64url") };
   await assert.rejects(provider.draftSnapshot(ref), { code: "STALE_REFERENCE" });
+  await assert.rejects(snapshot.send(async () => { throw new MailcpError("PERMISSION_DENIED", "Revoked"); }),
+    { code: "PERMISSION_DENIED" });
+  assert.equal(sent.length, 0);
   const outcome = await snapshot.send();
   assert.equal(outcome.previous_id, refs.id(account.id, "message", "mail"));
   assert.equal(outcome.retainsSource, true);
@@ -182,6 +608,42 @@ test("Outlook replies and forwards through the original message without creating
   assert.deepEqual(payload.message.bccRecipients.map(item => item.emailAddress.address), ["hidden@example.test"]);
 });
 
+test("recursive Outlook folder listing retains siblings after a queued subtree becomes unavailable", async () => {
+  const account = { id: "outlook" } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const parent = refs.parse(refs.id(account.id, "folder", "gone"), "folder");
+  let failure = new MailcpError("NOT_FOUND", "This folder was removed.");
+  const provider = new Outlook({ account, refs }, {
+    async data(_method: string, path: string) {
+      if (path === "/me/mailFolders") return { value: ["gone", "denied", "ok"].map(id => ({ id, displayName: id, childFolderCount: 1 })) };
+      if (path.includes("/mailFolders/gone/childFolders")) throw failure;
+      if (path === "/me/mailFolders/denied/childFolders") throw new MailcpError("PERMISSION_DENIED", "No access.");
+      if (path === "/me/mailFolders/ok/childFolders") return { value: [{ id: "nested", displayName: "Nested" }] };
+      return { id: path.split("/").at(-1) };
+    },
+  } as unknown as Graph);
+  const list = (cursor?: string) => provider.listFolders({ recursive: true, limit: 10, cursor });
+  const root = await list();
+  assert.ok(root.cursor);
+  const gone = await list(root.cursor);
+  assert.deepEqual(gone.items, []);
+  assert.equal(gone.warnings?.[0].code, "NOT_FOUND");
+  assert.ok(gone.cursor);
+  const denied = await list(gone.cursor);
+  assert.equal(denied.warnings?.[0].code, "PERMISSION_DENIED");
+  assert.ok(denied.cursor);
+  const next = await list(denied.cursor);
+  assert.deepEqual(next.items.map(item => item.name), ["Nested"]);
+  assert.equal(next.cursor, undefined);
+  await assert.rejects(provider.listFolders({ parent, recursive: true, limit: 10 }), { code: "NOT_FOUND" });
+  const cursor = JSON.stringify(["https://graph.microsoft.com/v1.0/users/owner/mailFolders/gone/childFolders?$skip=10"]);
+  await assert.rejects(provider.listFolders({ parent, recursive: true, limit: 10, cursor }), { code: "NOT_FOUND" });
+  for (const code of ["REAUTH_REQUIRED", "RATE_LIMITED", "UPSTREAM_UNAVAILABLE"] as const) {
+    failure = new MailcpError(code, "Mailbox failure.");
+    await assert.rejects(list(root.cursor), { code });
+  }
+});
+
 test("Outlook preserves unread and conversation restrictions in query results", async () => {
   const account = { id: crypto.randomUUID() } as AccountRecord;
   const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
@@ -204,6 +666,7 @@ test("Outlook preserves unread and conversation restrictions in query results", 
   const thread = refs.parse(refs.id(account.id, "thread", "thread"), "thread");
   const threaded = await provider.listMessages({ filter: { is_read: false }, thread, limit: 5 });
   assert.deepEqual(threaded.items.map(item => item.id), [refs.id(account.id, "message", "unread")]);
+  await assert.rejects(provider.listMessages({ filter: {}, thread, content: "Project", limit: 5 }), { code: "UNSUPPORTED_FILTER" });
   const related = refs.parse(refs.id(account.id, "message", "source"), "message");
   await assert.rejects(provider.listMessages({ filter: { relation: "thread" }, related, limit: 5 }), { code: "UNSUPPORTED_FILTER" });
 });
@@ -222,6 +685,16 @@ test("Nodemailer and PostalMime preserve recipients, Unicode, bytes and AI prove
   assert.match(source.toString(), /X-Email-MCP-Origin: ai/i);
 });
 
+test("forwarded subjects and quoted bodies never split a Unicode character at the limit", () => {
+  const subject = "S".repeat(997);
+  const message = { id: "original", account_id: "account", folder_ids: [], subject: subject + "📩", to: [], cc: [], is_draft: false,
+    body: { type: "text" as const, content: "A📩B" } };
+  const draft = { body: { type: "text" as const, content: "Note" } };
+  const truncated = quoteMessage(draft, message, false, 2).body!.content;
+  assert.ok(truncated.includes(`Subject: ${subject}\n> A\n> [Original text truncated]`));
+  assert.ok(quoteMessage(draft, message, false, 3).body!.content.includes("> A📩\n"));
+});
+
 test("HTML output drops remote loads and active content", () => {
   const source = '<p>Hello<script>alert(1)</script><img src="https://example.test/"><a href="javascript:bad()">link</a></p>';
   assert.equal(cleanHtml(source), "<p>Hello<a>link</a></p>");
@@ -229,6 +702,17 @@ test("HTML output drops remote loads and active content", () => {
   const breaks = cut("A😀Z", 2);
   assert.equal(breaks.content, "A");
   assert.equal(cut("A😀Z", 2, breaks.offset).content, "😀");
+});
+
+test("HTML output preserves strikethrough, table spans and escaped image descriptions", () => {
+  const source = '<table><tr><th colspan="2"><s>Old</s> <del>Price</del></th></tr>'
+    + '<tr><td rowspan="2"><strike>Was</strike></td><td><img src="https://example.test/pixel" '
+    + 'srcset="https://example.test/pixel2" onerror="alert(1)" alt="Receipt &lt;tag&gt; &amp; total"></td></tr></table>';
+  assert.equal(cleanHtml(source), '<table><tr><th colspan="2"><s>Old</s> <del>Price</del></th></tr>'
+    + '<tr><td rowspan="2"><strike>Was</strike></td><td>Receipt &lt;tag&gt; &amp; total</td></tr></table>');
+  assert.equal(cleanHtml('<span style="color: red; background: url(https://example.test/pixel); text-decoration: line-through">Sale</span>'),
+    '<span style="text-decoration:line-through">Sale</span>');
+  assert.equal(presentBody(undefined, '<p><img src="//example.test/pixel" alt="Receipt &amp; total"></p>', "text").content, "Receipt & total");
 });
 
 test("provider continuations and mail connections enforce origins, public hosts and TLS ports", () => {

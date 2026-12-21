@@ -6,6 +6,9 @@ export const adminApiPath = "/api/admin";
 export const oauthPagePath = "/oauth";
 export const oauthTokenPath = "/api/oauth/token";
 export const oauthRegisterPath = "/api/oauth/register";
+export const freeWorkflowSubrequests = 50;
+export const defaultPaidWorkflowSubrequests = 10_000;
+export const maxWorkflowSubrequests = 10_000_000;
 export type McpPath = typeof mcpPath | typeof allReadOnlyMcpPath;
 
 export function mcpResource(env: Pick<CommonEnv, "PUBLIC_ORIGIN">, path: McpPath = mcpPath) {
@@ -39,9 +42,9 @@ export interface AuthEnv extends CommonEnv {
   MCP_REDIRECT_URIS?: string;
 }
 
-export interface WorkflowParams { jobId: string }
+export interface WorkflowParams { jobId: string; consecutiveWaits: number }
 export interface ResourceEnv extends AuthEnv {
   JOBS: Workflow<WorkflowParams>;
-  SEND_CONFIRMATION?: string;
   MCP_ALLOWED_ORIGINS?: string;
+  WORKFLOW_SUBREQUEST_BUDGET?: string;
 }

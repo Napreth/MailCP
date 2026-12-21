@@ -1,4 +1,5 @@
-import { minimumKey, canonical } from "../domain/references.ts";
+import { canonical } from "../domain/canonical.ts";
+import { minimumKey } from "../domain/references.ts";
 
 export interface KeyEnv { DATA_KEYS: string; DATA_KEY_VERSION: string }
 

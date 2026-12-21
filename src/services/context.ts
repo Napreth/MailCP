@@ -1,19 +1,25 @@
-import type { AccountRecord } from "../domain/account.ts";
-import { MailcpError, invalid, unsupported, upstreamError } from "../domain/errors.ts";
-import type { Folder, Message } from "../domain/model.ts";
-import type { MailProvider, ProviderContext } from "../domain/provider.ts";
+import { accountAllows, type AccountRecord, type Credential } from "../domain/account.ts";
+import { MailcpError, SyncWriteDeferred, invalid, missing, searchPageLimit, unsupported, upstreamError } from "../domain/errors.ts";
+import type { Folder, Message, Warning } from "../domain/model.ts";
+import { freshDirectory, type FolderDirectory, type MailProvider, type MailRead, type ProviderContext } from "../domain/provider.ts";
 import { References, type Ref, type RefKind } from "../domain/references.ts";
 import { intersectRecipientPolicies } from "../domain/recipient-policy.ts";
 import { allowsFolders, type Access, type ClientPermission, type FolderPermission, type FolderRule, type GrantIdentity, type ResolvedFolderRule, type Scope } from "../domain/scopes.ts";
 import type { ResourceEnv } from "../env.ts";
-import { activeGrant } from "../auth/server.ts";
-import { Credentials } from "../credentials/credentials.ts";
-import { capability } from "../providers/capabilities.ts";
-import { Gmail } from "../providers/gmail.ts";
-import { Graph } from "../providers/graph.ts";
+import { activeGrant } from "../auth/grants.ts";
+import { CredentialRefreshDeferred, Credentials } from "../credentials/credentials.ts";
+import { capability, requireUpstreamScopes } from "../providers/capabilities.ts";
+import { Gmail, GmailDraftIndex } from "../providers/gmail.ts";
+import { Graph, type GraphStats } from "../providers/graph.ts";
 import { Imap } from "../providers/imap.ts";
 import { Outlook } from "../providers/outlook.ts";
-import { Accounts } from "../storage/accounts.ts";
+import { Accounts, currentAccountVersion, type StoredCredential } from "../storage/accounts.ts";
+import { OutlookMailbox, type OutlookRequestKind } from "../storage/outlook.ts";
+import { SearchBudget } from "../storage/search-budget.ts";
+
+interface QuotaReservation { pending?: Promise<void> }
+interface Adapter { mail: MailProvider; token?: string }
+interface FolderResolutionOptions { refreshRoles?: boolean; refreshNames?: boolean }
 
 export class Context {
   readonly env: ResourceEnv;
@@ -21,18 +27,34 @@ export class Context {
   readonly trace: string;
   readonly accounts: Accounts;
   readonly refs: References;
+  readonly graphStats: GraphStats;
+  remainingDraftRequests?: () => number;
   private readonly credentials: Credentials;
-  private readonly readAccounts = new Map<string, Promise<AccountRecord>>();
-  private readonly adapters = new Map<string, { mail: MailProvider; token?: string }>();
-  private readonly readLimited = new Set<string>();
-  private readonly resolvedRules = new Map<string, ResolvedFolderRule>();
+  private synchronousCredentials?: ReadonlyMap<string, Credential>;
+  private syncDraftIndexes?: ReadonlyMap<string, GmailDraftIndex>;
+  private syncBudget?: SearchBudget;
+  private meterMail = false;
+  private search?: {
+    budget: SearchBudget;
+    accounts: Accounts;
+    credentials: Credentials;
+    prefetched: ReadonlyMap<string, { stored?: StoredCredential }>;
+  };
+  private deferRefresh = false;
+  private readonly adapters = new Map<string, Adapter>();
+  private readonly opening = new Map<string, Promise<Adapter>>();
+  private readonly readReservations = new Map<string, Promise<void>>();
+  private readonly resolvedRules = new Map<string, ResolvedFolderRule[]>();
   private readonly knownFolderNames = new Map<string, string | null>();
+  private readonly outlookReads = new Map<string, QuotaReservation & { units: number }>();
+  private outlookWrite?: QuotaReservation & { accountId: string };
 
   constructor(env: ResourceEnv, access: Access, trace: string = crypto.randomUUID(), readonly workflow = false,
-    submittedCursor?: { value: string; at: number }) {
+    submittedCursor?: { value: string; at: number }, graphStats?: GraphStats) {
     this.env = env;
     this.access = access;
     this.trace = trace;
+    this.graphStats = graphStats ?? { traceId: trace, requests: 0, batchSubrequests: 0, retries: 0, deferred: 0, statuses: {} };
     this.accounts = new Accounts(env);
     this.refs = new References(env.SIGNING_KEY, submittedCursor);
     this.credentials = new Credentials(env, this.accounts);
@@ -41,51 +63,146 @@ export class Context {
   static async job(env: ResourceEnv, identity: GrantIdentity, tokenScopes: readonly string[]) {
     const accounts = new Accounts(env);
     const access = await accounts.access(identity, undefined, tokenScopes);
-    const grant = await accounts.grant(identity.userId, identity.grantId);
-    if (!grant?.oauth_grant_ref || !await activeGrant(env, identity.userId, grant.oauth_grant_ref)) {
+    if (!access.oauthGrantRef || !await activeGrant(env, identity.userId, access.oauthGrantRef)) {
       throw new MailcpError("PERMISSION_DENIED", "The client authorization expired or was revoked.");
     }
     return new Context(env, access, crypto.randomUUID(), true);
   }
 
-  async refresh() {
+  async refresh(...reservedReadAccounts: string[]) {
     const { userId, grantId, version, tokenScopes } = this.access;
     const access = await this.accounts.access({ userId, grantId, version }, undefined, tokenScopes);
-    return new Context(this.env, access, this.trace, this.workflow);
+    const fresh = new Context(this.env, access, this.trace, this.workflow, undefined, this.graphStats);
+    fresh.synchronousCredentials = this.synchronousCredentials;
+    fresh.syncDraftIndexes = this.syncDraftIndexes;
+    fresh.syncBudget = this.syncBudget;
+    fresh.meterMail = this.meterMail;
+    fresh.remainingDraftRequests = this.remainingDraftRequests;
+    fresh.deferRefresh = this.deferRefresh;
+    for (const reservedReadAccount of reservedReadAccounts) {
+      const reservation = this.readReservations.get(reservedReadAccount);
+      if (reservation) fresh.readReservations.set(reservedReadAccount, reservation);
+      const read = this.outlookReads.get(reservedReadAccount);
+      if (read?.pending) fresh.outlookReads.set(reservedReadAccount, read);
+    }
+    return fresh;
   }
+
+  async prepareSyncCredentials(accounts: readonly AccountRecord[], queries: number,
+    { graphQueries, graphRequests, meterMail }: { graphQueries?: number; graphRequests?: number; meterMail?: boolean } = {}) {
+    this.synchronousCredentials = await this.credentials.prepareForSync(accounts, queries);
+    if (this.synchronousCredentials && graphRequests !== undefined) {
+      this.syncDraftIndexes = new Map(accounts.filter(a => a.provider === "gmail")
+        .map(a => [`${a.id}:${a.auth_version}`, new GmailDraftIndex()]));
+    }
+    if (this.synchronousCredentials && (graphQueries !== undefined || meterMail)) {
+      this.syncBudget = new SearchBudget(this.env.DB, graphQueries, graphRequests);
+      this.meterMail = Boolean(meterMail);
+    }
+    return this.synchronousCredentials !== undefined;
+  }
+
+  async prepareSearchCredentials(accounts: readonly AccountRecord[], d1Limit?: number, externalLimit?: number) {
+    if (this.synchronousCredentials) return;
+    const active = accounts.filter(account => account.status === "active");
+    if (!active.length) return;
+    const budget = this.search?.budget ?? new SearchBudget(this.env.DB, d1Limit, externalLimit);
+    const env = { ...this.env, DB: budget.db };
+    const storage = new Accounts(env);
+    const stored = await storage.storedMany(active.map(account => account.id));
+    this.search = { budget, accounts: storage, credentials: new Credentials(env, storage, budget), prefetched: new Map(active.map(account => [
+      `${account.id}:${account.auth_version}`, { stored: stored.get(account.id) },
+    ])) };
+  }
+
+  async finishSearch() {
+    // Resealing a readable credential can wait for a later request if the page used its budget.
+    await this.search?.credentials.finishSearch().catch(() => {});
+  }
+
+  hasSearchExternalRoom(calls: number) {
+    return this.search?.budget.hasExternal(calls) ?? true;
+  }
+
+  get searchUsage() {
+    return this.search?.budget.used;
+  }
+
+  deferCredentialRefresh() { this.deferRefresh = true; }
 
   async require(id: string, scopes: readonly Scope[], active = true) {
     const account = await this.accounts.require(this.access, id, scopes, active);
-    if (active && scopes.some(scope => !["native", "mapped"].includes(capability(account, scope)))) {
-      unsupported("The connected upstream scopes or provider do not support this operation.");
-    }
+    if (active) requireUpstreamScopes(account, scopes);
     return account;
   }
 
-  readAccount(id: string) {
-    let account = this.readAccounts.get(id);
-    if (!account) {
-      account = this.require(id, ["mail.read"]);
-      this.readAccounts.set(id, account);
-    }
-    return account;
+  async readResultAccounts(ids: readonly string[], includeInactive: boolean) {
+    const readable = ids.filter(id => this.access.scopes.get(id)?.has("mail.read"));
+    if (!readable.length) return [];
+    const accounts = await this.accounts.byIds(this.access.userId, readable);
+    return accounts.filter(account => {
+      if (account.status === "disabled" || !accountAllows(account.settings, "mail.read")) return false;
+      if (account.status !== "active") return includeInactive;
+      return currentAccountVersion(this.access, account) && ["native", "mapped"].includes(capability(account, "mail.read"));
+    });
   }
 
-  async canReadMessage(id: string) {
+  // The supplied accounts have already passed the caller's mail.read and version checks.
+  // An absent key means we ran out of budget before checking that reference.
+  async checkMessageReferences(accounts: readonly AccountRecord[], ids: readonly string[],
+    mode: "create" | "page" | "result", warnings?: Warning[]) {
+    const checked = new Map<string, boolean>();
+    const byAccount = new Map(accounts.map(account => [account.id, account]));
+    const entries = [...new Set(ids)].map(id => ({ id, ref: this.parse(id, "message") }));
+    const groups = Map.groupBy(entries, entry => entry.ref.account);
+    const restricted = accounts.filter(account => groups.has(account.id) && this.folderRules(account, "read").length);
     try {
-      const ref = this.refs.parse(id, "message");
-      const account = await this.readAccount(ref.account);
-      if (this.folderRules(account, "read").length) await this.mail(account, provider => this.checkMessage(account, provider, ref));
-      return true;
-    } catch {
-      return false;
+      if (restricted.length) await this.prepareSearchCredentials(restricted, 30);
+      for (const [accountId, group] of groups) {
+        const account = byAccount.get(accountId);
+        if (!account || !this.folderRules(account, "read").length) {
+          if (!account && mode === "create") this.folderDenied();
+          for (const { id } of group) checked.set(id, Boolean(account));
+          continue;
+        }
+        await this.mail(account, async provider => {
+          const messages = await provider.messageMemberships(group.map(entry => entry.ref), mode !== "create");
+          const memberships = messages.map(message => message && this.folderIds(account, message, true));
+          const rules = await this.messageReadRules(account, provider, memberships.flatMap(ids => ids ? [ids] : []));
+          for (const [i, { id }] of group.entries()) {
+            const folders = memberships[i];
+            if (mode === "create") {
+              if (!folders) missing();
+              this.requireFolders(rules, folders, false);
+            }
+            checked.set(id, !!folders && allowsFolders(rules, folders));
+          }
+        }).catch(error => {
+          if (searchPageLimit(error) || !warnings) throw error;
+          const { code, message } = upstreamError(error);
+          warnings.push({ code, message, account_id: accountId });
+          for (const { id } of group) checked.set(id, false);
+        });
+      }
+    } catch (error) {
+      if (!searchPageLimit(error)) throw error;
+      if (mode !== "page" || !checked.size) {
+        throw new MailcpError("SEARCH_INCOMPLETE", "The message permission checks exceed the request budget. Request fewer messages.");
+      }
+    } finally {
+      if (restricted.length) await this.finishSearch();
     }
+    return checked;
   }
 
   async allowed(ids: string[] | undefined, scope: Scope, active = true) {
     const requested = ids ?? [...this.access.scopes].filter(([, allowed]) => allowed.has(scope)).map(([id]) => id);
     if (requested.length > 100) invalid("Select fewer accounts.");
-    return Promise.all([...new Set(requested)].sort().map(id => this.require(id, [scope], active)));
+    const scopes = [scope];
+    const requirements = [...new Set(requested)].sort().map(accountId => ({ accountId, scopes }));
+    const accounts = await this.accounts.requireMany(this.access, requirements, active);
+    if (active) for (const account of accounts) requireUpstreamScopes(account, scopes);
+    return accounts;
   }
 
   folderRules(account: AccountRecord, permission: FolderPermission) {
@@ -110,35 +227,96 @@ export class Context {
     return ids.some(id => nonArchive.includes(id)) ? ids : [...ids, this.refs.id(account.id, "folder", "@archive")];
   }
 
-  async resolvedFolderRule(account: AccountRecord, permission: FolderPermission, provider: MailProvider, candidates: readonly string[]) {
-    const rules = this.folderRules(account, permission);
-    if (!rules.length) return undefined;
-    const resolved: ResolvedFolderRule[] = [];
-    for (const [index, rule] of rules.entries()) {
-      resolved.push(await this.resolveFolderRule(`${account.id}:${account.auth_version}:${permission}:${index}`, account, rule, provider, candidates));
-    }
-    return resolved;
+  async resolvedFolderRule(account: AccountRecord, permission: FolderPermission, directory: FolderDirectory, candidates: readonly string[],
+    options?: FolderResolutionOptions) {
+    const [check] = await this.resolveFolderChecks(account, directory, [{ permission, ids: candidates }], options);
+    return check.rules;
   }
 
-  private async resolveFolderRule(key: string, account: AccountRecord, rule: FolderRule,
-    provider: MailProvider, candidates: readonly string[]) {
-    let resolved = this.resolvedRules.get(key);
-    if (!resolved) {
-      const roleIds = rule.roles?.length ? await provider.folderIdsForRoles(rule.roles) : [];
-      resolved = { mode: rule.mode, ids: new Set([...rule.folders.map(folder => folder.id), ...roleIds]) };
-      this.resolvedRules.set(key, resolved);
+  async messageReadRules(account: AccountRecord, directory: FolderDirectory, memberships: readonly (readonly string[])[],
+    options?: FolderResolutionOptions) {
+    const [check] = await this.resolveFolderChecks(account, directory, [{ permission: "read", memberships }], options);
+    return check.rules;
+  }
+
+  async resolveFolderChecks(account: AccountRecord, directory: FolderDirectory,
+    checks: readonly ({ permission: FolderPermission; ids: readonly string[] }
+      | { permission: "read"; memberships: readonly (readonly string[])[] })[],
+    { refreshRoles, refreshNames }: FolderResolutionOptions = {}) {
+    const plans = [];
+    const lookup = new Set<string>();
+    for (const check of checks) {
+      const { permission } = check;
+      const rules = this.folderRules(account, permission);
+      const key = `${account.id}:${account.auth_version}:${permission}`;
+      if (refreshRoles) this.resolvedRules.delete(key);
+      const resolved = await this.resolveFolderIds(key, account, rules, directory);
+      // An ID or role match settles only that rule. Other policies may still need the name.
+      const nameIds = new Set<string>();
+      if (rules.some(rule => rule.names?.length) && !resolved.some(rule => rule.missingRoles)) {
+        const grouped = "memberships" in check;
+        for (const ids of grouped ? check.memberships : [check.ids]) {
+          // A single common label satisfies every allow rule for this message.
+          // Exclusions still apply to every label, including other labels on the same message.
+          const allowedById = grouped && ids.some(id => resolved.every(rule => rule.mode !== "only" || rule.ids.has(id)));
+          for (const id of ids) {
+            if (!rules.some((rule, index) => rule.names?.length && (!allowedById || rule.mode === "except")
+              && !resolved[index].ids.has(id))) continue;
+            nameIds.add(id);
+            if (refreshNames || !this.knownFolderNames.has(id)) lookup.add(id);
+          }
+        }
+      }
+      plans.push({ rules, resolved, nameIds });
     }
-    if (!rule.names?.length || !candidates.length) return resolved;
-    const additional = [...new Set(candidates)].filter(id => !resolved.ids.has(id));
-    const missing = additional.filter(id => !this.knownFolderNames.has(id));
-    if (missing.length) {
-      const fetched = await provider.folderNames(missing.map(id => this.parse(id, "folder", account.id)));
-      for (const id of missing) this.knownFolderNames.set(id, fetched.get(id)?.normalize("NFC") ?? null);
+    if (lookup.size) {
+      const refs = [...lookup].map(id => this.parse(id, "folder", account.id));
+      const fetched = await directory.folderNames(refs, refreshNames);
+      for (const id of lookup) this.knownFolderNames.set(id, fetched.get(id)?.normalize("NFC") ?? null);
     }
-    const requested = new Set(rule.names);
+    return plans.map(({ rules, resolved, nameIds }) => ({
+      nameIds,
+      rules: !rules.length ? undefined : !nameIds.size ? resolved
+        : resolved.map((rule, index) => this.matchFolderNames(rule, rules[index].names, nameIds)),
+    }));
+  }
+
+  private async resolveFolderIds(key: string, account: AccountRecord, rules: FolderRule[], directory: FolderDirectory) {
+    if (!rules.length) return [];
+    const cached = this.resolvedRules.get(key);
+    if (cached) return cached;
+    // Gmail and Graph return one ID per available role in request order. Never
+    // assign a partial list by position: a missing role disables the permission.
+    const requested = account.provider === "imap" ? [] : [...new Set(rules.flatMap(rule => rule.roles ?? []))];
+    const matched = requested.length ? await directory.folderIdsForRoles(requested) : [];
+    const roleIds = matched.length === requested.length ? new Map(requested.map((role, i) => [role, matched[i]])) : undefined;
+    const checks: ResolvedFolderRule[] = [];
+    for (const rule of rules) {
+      const roles = rule.roles ?? [];
+      const ids = new Set(rule.folders.map(folder => folder.id));
+      const resolved: ResolvedFolderRule = { mode: rule.mode, ids };
+      if (roles.length && account.provider === "imap") {
+        const resolution = await directory.resolveRoleFolders?.(roles);
+        resolved.missingRoles = !resolution?.complete;
+        if (rule.mode === "except") resolved.isKnownRoleFolder = resolution?.isKnown;
+        for (const id of resolution?.confirmed ?? []) ids.add(id);
+      } else if (roles.length) {
+        resolved.missingRoles = !roleIds;
+        if (roleIds) for (const role of roles) ids.add(roleIds.get(role)!);
+      }
+      checks.push(resolved);
+    }
+    this.resolvedRules.set(key, checks);
+    return checks;
+  }
+
+  private matchFolderNames(resolved: ResolvedFolderRule, names: string[] | undefined, candidates: ReadonlySet<string>) {
+    if (!names?.length) return resolved;
+    const requested = new Set(names);
     const ids = new Set(resolved.ids);
     const unresolved = new Set<string>();
-    for (const id of additional) {
+    for (const id of candidates) {
+      if (ids.has(id)) continue;
       const name = this.knownFolderNames.get(id);
       if (name == null) unresolved.add(id);
       else if (requested.has(name)) ids.add(id);
@@ -151,15 +329,52 @@ export class Context {
   }
 
   requireFolders(rule: readonly ResolvedFolderRule[] | undefined, ids: readonly string[], all = true) {
+    if (rule?.some(entry => entry.missingRoles)) {
+      throw new MailcpError("PERMISSION_DENIED", "The mail server did not declare every selected folder role. Edit this mailbox's folder permissions.");
+    }
     if (!allowsFolders(rule, ids, all)) this.folderDenied();
   }
 
-  async checkMessage(account: AccountRecord, provider: MailProvider, ref: Ref<"message">, permission: FolderPermission = "read") {
+  async readMessage(account: AccountRecord, provider: MailProvider, ref: Ref<"message">, request: MailRead) {
+    const restricted = this.folderRules(account, "read").length > 0;
+    // Graph fetches attachments separately. Check the source on both sides of that request.
+    const separate = restricted && request.attachments && account.provider === "outlook";
+    const message = await provider.message(ref, separate ? { ...request, attachments: false } : request);
+    if (restricted) await this.requireReadableMessage(account, provider, message);
+    if (separate) {
+      message.attachments = await provider.attachments(ref);
+      await this.checkMessage(account, provider, ref, "read", { refreshNames: true });
+    }
+    return message;
+  }
+
+  async requireReadableMessage(account: AccountRecord, provider: FolderDirectory, message: Message) {
+    const folders = this.folderIds(account, message, true);
+    const rules = await this.messageReadRules(account, freshDirectory(provider), [folders], {
+      refreshNames: true, refreshRoles: account.provider === "imap",
+    });
+    this.requireFolders(rules, folders, false);
+  }
+
+  async checkMessage(account: AccountRecord, provider: MailProvider, ref: Ref<"message">, permission: FolderPermission = "read",
+    options?: FolderResolutionOptions) {
     const policies = this.folderRules(account, permission);
     if (!policies.length) return;
     const message = await provider.message(ref, { format: "metadata" });
     const candidates = this.folderIds(account, message, permission === "read" || policies.some(policy => policy.mode === "except"));
-    this.requireFolders(await this.resolvedFolderRule(account, permission, provider, candidates), candidates, permission !== "read");
+    const directory = options?.refreshRoles ? freshDirectory(provider) : provider;
+    const rules = permission === "read" ? await this.messageReadRules(account, directory, [candidates], options)
+      : await this.resolvedFolderRule(account, permission, directory, candidates, options);
+    this.requireFolders(rules, candidates, permission !== "read");
+    return message.folder_ids;
+  }
+
+  async readMessageData<T>(account: AccountRecord, provider: MailProvider, ref: Ref<"message">, read: () => Promise<T>) {
+    const check = () => this.checkMessage(account, provider, ref, "read", { refreshNames: true, refreshRoles: account.provider === "imap" });
+    await check();
+    const data = await read();
+    await check();
+    return data;
   }
 
   folderDenied(): never {
@@ -177,24 +392,70 @@ export class Context {
     return { tool, input, userId, grantId, version, permissionRevision, accounts: accounts.map(row => [row.id, row.auth_version]) };
   }
 
-  async mail<T>(account: AccountRecord, call: (adapter: MailProvider) => Promise<T>, write = false): Promise<T> {
-    if (!write && !this.readLimited.has(account.id)) {
-      await this.accounts.limit(`read:${this.access.userId}:${account.id}`, 120);
-      this.readLimited.add(account.id);
+  async beginWrite(account: AccountRecord, readUnits?: number) {
+    if (account.provider === "outlook") {
+      // A cross-mailbox move needs both quotas before it can create a destination copy.
+      const pending = readUnits ? this.accounts.limitMailbox(account, { read: readUnits, write: 1 }) : undefined;
+      if (pending && readUnits) this.outlookReads.set(account.id, { units: readUnits, pending });
+      this.outlookWrite = { accountId: account.id, pending };
+      await pending;
+      return;
     }
+    await this.accounts.limitMailbox(account, { read: readUnits, write: 1 });
+    if (readUnits) this.readReservations.set(account.id, Promise.resolve());
+  }
+
+  private async reserveOutlookRequest(account: AccountRecord, kind: OutlookRequestKind) {
+    const read = kind === "read" ? this.outlookReads.get(account.id) : undefined;
+    const reservation = kind === "read" ? read : this.outlookWrite?.accountId === account.id ? this.outlookWrite : undefined;
+    if (!reservation) return false;
+    if (reservation.pending) {
+      await reservation.pending;
+      return false;
+    }
+    const storage = this.search?.accounts ?? this.accounts;
+    const pending = storage.limitMailbox(account, kind === "read" ? { read: read!.units } : { write: 1 });
+    reservation.pending = pending;
+    try { await pending; } catch (error) {
+      delete reservation.pending;
+      throw error;
+    }
+    return true;
+  }
+
+  async beginRead(account: AccountRecord) {
+    if (account.provider === "outlook") {
+      if (!this.outlookReads.has(account.id)) this.outlookReads.set(account.id, { units: 1 });
+      return;
+    }
+    const existing = this.readReservations.get(account.id);
+    if (existing) return existing;
+    const pending = (this.search?.accounts ?? this.accounts).limitMailbox(account, { read: 1 });
+    this.readReservations.set(account.id, pending);
+    try { await pending; } catch (error) {
+      if (this.readReservations.get(account.id) === pending) this.readReservations.delete(account.id);
+      throw error;
+    }
+  }
+
+  async mail<T>(account: AccountRecord, call: (adapter: MailProvider) => Promise<T>, write = false, reserveRead = !write): Promise<T> {
+    if (reserveRead) await this.beginRead(account);
     const current = await this.adapter(account);
     try {
       return await call(current.mail);
     } catch (error) {
-      const problem = upstreamError(error, write);
+      if (this.syncBudget && searchPageLimit(error)) throw new SyncWriteDeferred();
+      const problem = searchPageLimit(error) ?? upstreamError(error, write);
       const failure = problem.code === "RATE_LIMITED" && !problem.provider
         ? new MailcpError(problem.code, problem.message, problem.retryAfter, account.provider) : problem;
       if (failure.code !== "REAUTH_REQUIRED" || !current.token) throw failure;
+      if (this.synchronousCredentials || this.deferRefresh) throw new CredentialRefreshDeferred();
       const renewed = await this.adapter(account, current.token);
+      if (account.provider === "outlook") this.graphStats.retries++;
       try { return await call(renewed.mail); }
       catch (retry) {
-        const failure = upstreamError(retry, write);
-        if (failure.code === "RATE_LIMITED") throw new MailcpError(failure.code, failure.message, failure.retryAfter, account.provider);
+        const failure = searchPageLimit(retry) ?? upstreamError(retry, write);
+        if (failure.code === "RATE_LIMITED" && !failure.provider) throw new MailcpError(failure.code, failure.message, failure.retryAfter, account.provider);
         throw failure;
       }
     }
@@ -202,21 +463,44 @@ export class Context {
 
   private async adapter(account: AccountRecord, rejectedToken?: string) {
     const key = `${account.id}:${account.auth_version}`;
+    // Concurrent items in one request share the credential lookup and refresh lease.
+    const pending = this.opening.get(key);
+    if (pending) return pending;
     const cached = this.adapters.get(key);
-    if (cached && rejectedToken === undefined) return cached;
-    const credential = await this.credentials.get(account, rejectedToken);
+    if (cached && (rejectedToken === undefined || cached.token !== rejectedToken)) return cached;
+    const opening = this.openAdapter(account, key, rejectedToken);
+    this.opening.set(key, opening);
+    try {
+      const adapter = await opening;
+      this.adapters.set(key, adapter);
+      return adapter;
+    } finally {
+      this.opening.delete(key);
+    }
+  }
+
+  private async openAdapter(account: AccountRecord, key: string, rejectedToken?: string): Promise<Adapter> {
+    const initial = this.search?.prefetched.get(key);
+    const credentials = this.search?.credentials ?? this.credentials;
+    const credential = this.synchronousCredentials
+      ? this.synchronousCredentials.get(key) : await credentials.get(account, rejectedToken, this.deferRefresh, initial);
+    if (!credential) throw new MailcpError("PERMISSION_DENIED", "The account authorization changed.");
     const args: ProviderContext = { account, refs: this.refs, sendAllowlist: this.sendPolicy(account) };
-    let built: { mail: MailProvider; token?: string };
+    let built: Adapter;
     if (account.provider === "outlook" && credential.kind === "oauth") {
-      built = { mail: new Outlook(args, new Graph(credential.access_token)), token: credential.access_token };
+      const budget = this.syncBudget ?? this.search?.budget;
+      const mailbox = new OutlookMailbox(budget?.db ?? this.env.DB, account.id, account.auth_version, budget);
+      const graph = new Graph(credential.access_token, mailbox, this.graphStats,
+        kind => this.reserveOutlookRequest(account, kind), budget?.spendExternal);
+      built = { mail: new Outlook(args, graph, mailbox, this.remainingDraftRequests), token: credential.access_token };
     } else if (account.provider === "gmail" && credential.kind === "oauth") {
-      built = { mail: new Gmail(args, credential.access_token), token: credential.access_token };
+      built = { mail: new Gmail(args, credential.access_token, this.search?.budget.fetch, this.syncDraftIndexes?.get(key),
+        this.meterMail ? this.syncBudget : undefined), token: credential.access_token };
     } else if (account.provider === "imap" && credential.kind === "imap") {
-      built = { mail: new Imap(args, credential) };
+      built = { mail: new Imap(args, credential, this.meterMail ? this.syncBudget?.spendExternal : this.search?.budget.spendExternal) };
     } else {
       return unsupported("This provider is unavailable.");
     }
-    this.adapters.set(key, built);
     return built;
   }
 

@@ -17,7 +17,7 @@
 - **邮件服务商为事实源**：不预同步整箱邮件、不建立本地镜像和全文索引；搜索与分页尽可能下推至服务商。
 - **统一对象而非统一假象**：统一邮件、文件夹、标签等访问方式，但不强行模拟不存在的服务商功能。
 - **面向 Agent 的有界访问**：任何列表、正文、附件及批量结果都受输出预算限制。大量工作在服务端执行，不消耗 Agent 上下文来搬运 ID。
-- **最小权限与显式副作用**：读取、撰写、插入、发送、软删除、永久删除分别授权；邮件内容始终是不可信数据。
+- **按最小权限原则分组授权**，创建草稿、插入和复制归入写入权限组，软删除和恢复归入移动权限组。读取、发送和永久删除各有独立的权限组。邮件内容始终视为不可信数据。
 
 ### 1.2 非目标
 
@@ -71,11 +71,12 @@ flowchart TD
 | IMAP | `imapflow` | 搜索、抓取、目录、标记、复制、移动、APPEND |
 | SMTP 与 MIME 构造 | `nodemailer` | 邮件投递与 Stream Transport 生成 MIME |
 | MIME 解析 | `postal-mime` | 解析原始 RFC 822/MIME 邮件 |
-| 类型校验 | `zod`（建议） | MCP schema、输入与配置校验 |
-| 凭据加密 | Web Crypto API | AES-GCM、密钥派生与签名 |
+| 类型校验 | `zod` | MCP 输入和游标结构校验 |
+| 凭据加密 | Web Crypto API | 使用版本化密钥进行 AES-GCM 加解密 |
+| 引用和游标签名 | `node:crypto` | HMAC-SHA256 签名及校验 |
 | 持久化与任务 | D1 / KV / Workflows | 元数据、授权状态、任务执行 |
 
-Nodemailer 与 PostalMime 分别负责构造/投递和解析，无需再引入 MIMEText 或另一套 SMTP 客户端。若 SDK 的认证传输需要额外官方依赖，允许引入，但不能并行维护两个同功能实现。以上为拟选依赖，不表示所有版本均已通过 Workers 运行验收；固定版本与兼容性结果应在首阶段 PoC 中记录。
+依赖版本由 `package-lock.json` 锁定。Workers 运行验证范围见[实施清单](IMPLEMENTATION.md)。
 
 ### 2.2 Workers 运行约束
 
@@ -90,39 +91,34 @@ Nodemailer 与 PostalMime 分别负责构造/投递和解析，无需再引入 M
 
 ```text
 src/
-  auth/                  # MCP OAuth 资源鉴权、用户会话、授权页
-  admin/                 # 邮箱绑定、解绑和客户端授权管理
-  mcp/                   # Transport、工具注册、JSON Schema
-    tools/
-      account.ts
-      message.ts
-      folder.ts
-      tag.ts
-      trash.ts
-      attachment.ts
-      selection.ts
-      job.ts
-  domain/                # 统一对象、过滤器、能力声明、错误
-  services/              # 查询、内容预算、撰写、批量及授权策略
+  auth/                  # MCP OAuth、浏览器会话、上游授权
+  admin/                 # 邮箱绑定、授权管理、审批与下载
+  mcp/server.ts          # MCP 传输、工具注册和调用分派
+  domain/                # 输入校验、统一模型、服务商契约和权限规则
+  services/              # 读取、审批、写入、跨邮箱移动和任务提交
   providers/
-    gmail.ts             # 官方 Gmail SDK 调用与模型映射
-    outlook.ts           # 官方 Graph SDK 邮件调用与模型映射
-    imap.ts              # ImapFlow 调用与模型映射
-    smtp.ts              # Nodemailer 投递及 MIME 构造
+    gmail.ts             # Gmail 邮件和标签操作
+    outlook.ts           # Outlook 邮件和目录操作
+    imap.ts              # IMAP 邮件和目录操作
+    smtp.ts              # SMTP 投递
+    mime.ts              # MIME 构造、解析和正文处理
   credentials/           # OAuth token / 应用密码、加密和刷新
   storage/               # D1 / OAuth 存储 / R2 / cursor
   workflows/             # 选择集构建、批量任务分片、协调
-  security/              # URL/主机约束、确认、审计、限流
+  security/hosts.ts      # 邮件服务器地址和端口检查
   entrypoints/           # MailCP Worker 与 Workflow 导出
-schema.sql
+pages/                   # 管理界面与静态资源
+scripts/                 # 实例配置、数据库升级、构建和部署
+schema.sql               # D1 表、索引和触发器
 tests/
-  unit/
-  integration/
-  e2e/
-  fixtures/
+  unit/                  # 单元测试
+  runtime/               # 本地 Worker 和模拟邮箱回归测试
+  sdk/                   # Worker 中的邮件 SDK 与传输测试
+  integration/           # 真实服务集成测试
+  fixtures/              # 测试数据
 ```
 
-依赖方向：`mcp → services → domain/provider contracts → providers`。业务层只依赖统一契约；服务商模块不依赖 MCP、管理页面或用户会话。Provider 接口是项目内部薄适配层，不提供另一套公开邮件客户端 SDK。
+`src/mcp/server.ts` 将工具调用分派给服务层。`src/domain/provider.ts` 定义统一的邮件操作接口。服务层通过该接口调用邮箱服务，也会直接使用各服务商的能力判断、参数校验和批量请求上限。
 
 ## 4. 统一数据模型
 
@@ -204,6 +200,7 @@ interface Message {
   snippet?: string;
   body?: MessageBody;
   attachments?: Attachment[];
+  headers?: Record<string, string>;
 }
 interface Attachment {
   id: string;
@@ -216,7 +213,7 @@ interface Attachment {
 }
 ```
 
-可选字段的缺失表示未知或后端不支持。草稿及部分服务商的邮件可能缺少 From。Gmail 的自定义标签可同时作为逻辑文件夹视图和 Tag，二者引用同一个原生对象。星标、未读和全部邮件是虚拟视图，不允许重命名、删除或写入这些视图。草稿是 `is_draft=true` 的普通邮件对象，草稿箱是具有 `drafts` 角色的文件夹。
+可选字段的缺失表示未知或后端不支持。草稿及部分服务商的邮件可能缺少 From。Gmail 的自定义标签可同时作为逻辑文件夹视图和 Tag，二者引用同一个原生对象。星标、未读和全部邮件等聚合视图不可重命名或删除。跨邮箱移入 Gmail 时可以选择星标或未读，写入时设置相应标签。全部邮件不能作为写入目标。IMAP 同名实体目录按普通目录处理。草稿是 `is_draft=true` 的普通邮件对象，草稿箱是具有 `drafts` 角色的文件夹。
 
 ### 4.3 对象标识
 
@@ -235,46 +232,50 @@ interface Attachment {
 
 命名统一使用 `对象_动作`。单条与批量复用同一个工具，不额外生成 `*_batch_*`。草稿、收件箱、已发送等使用普通邮件与文件夹接口；只有回收站的恢复与永久删除需要额外操作。下面的 scope 是最低应用层权限，实际调用还必须通过账户授权、后端 capability 和上游权限检查。
 
+下表用 `?` 标出可省略的顶层字段，`[]` 表示批量条目。部分操作还会按服务商或目标检查参数组合。
+
 | 工具 | 主要输入 | 语义 | Scope |
 |---|---|---|---|
-| `account_list` | `cursor, limit` | 枚举已授权账户 | `account.read` |
+| `account_list` | `cursor?, limit?` | 枚举已授权账户 | `account.read` |
 | `account_get` | `account_id` | 账户详情、状态与能力 | `account.read` |
-| `message_list` | `filter, sort, limit, cursor` | 按时间列出邮件，支持元数据与会话筛选 | `mail.read` |
-| `message_search` | `query, filter, limit, cursor` | 跨授权账号搜索主题和正文，返回摘要 | `mail.read` |
-| `message_get` | `message_ids, format, budget, cursor` | 批量查看指定邮件及正文分段 | `mail.read` |
-| `message_create` | `items[]` | 创建草稿、发送新邮件、直接插入 | `mail.create` / `mail.send` / `mail.insert` |
-| `message_update` | `selector, set, labels, categories, content, options` | 批量状态/分类修改，或编辑草稿 | `mail.modify` / `mail.draft.edit` |
-| `message_send` | `message_ids, options` | 发送已存在草稿 | `mail.send` |
-| `message_reply` | `items[], options` | 回复或回复全部，保存草稿或发送 | `mail.create` / `mail.send` |
-| `message_forward` | `items[], options` | 转发，保存草稿或发送 | `mail.create` / `mail.send` |
-| `message_move` | `selector, destination, options` | 移动到目标目录 | `mail.move` |
-| `message_copy` | `selector, destination, options` | 创建独立邮件副本 | `mail.copy` |
-| `message_delete` | `selector, options` | 软删除到回收站 | `mail.delete` |
-| `folder_list` | `account_ids, parent_id, recursive, cursor, limit` | 列出目录、层级、用途 | `folder.read` |
-| `folder_get` | `folder_ids` | 目录详情与可获取的计数 | `folder.read` |
-| `folder_create` | `items[]` | 创建目录或子目录 | `folder.manage` |
-| `folder_update` | `items[]` | 重命名或修改支持的属性 | `folder.manage` |
-| `folder_move` | `items[], options` | 移动文件夹及子层级 | `folder.manage` |
-| `folder_copy` | `items[], options` | 复制目录及其内容 | `folder.manage` + `mail.copy` |
-| `folder_delete` | `folder_ids, recursive, options` | 删除目录，默认仅允许空目录 | `folder.manage` |
-| `tag_list` | `account_ids, type, cursor, limit` | 列出标签、类别定义 | `folder.read` |
-| `tag_create` | `items[]` | 创建标签或类别 | `tag.manage` |
-| `tag_update` | `items[]` | 修改标签或类别定义 | `tag.manage` |
-| `tag_delete` | `tag_ids, options` | 删除分类定义，不删除邮件 | `tag.manage` |
-| `trash_restore` | `selector, destination?, options` | 恢复已删除邮件 | `trash.restore` |
-| `trash_purge` | `selector, options` | 永久删除指定回收站邮件 | `trash.purge` |
-| `trash_empty` | `account_ids, folder_ids?, options` | 异步清空回收站，使用 `options.dry_run` 预演 | `trash.purge` |
-| `attachment_list` | `message_ids, cursor, limit` | 列出附件元数据 | `mail.read` |
-| `attachment_get` | `items[], format, budget` | 按需访问附件 | `mail.read` |
-| `selection_create` | `selector, ttl` | 固定目标邮件集合 | `mail.read` |
-| `selection_get` | `selection_id, cursor, limit` | 获取数量、样本、成员或构建状态 | `mail.read` |
-| `selection_delete` | `selection_ids` | 释放临时集合 | 所有者权限 |
-| `job_list` | `status, cursor, limit` | 查询本人可见任务 | 所有者及账户权限 |
-| `job_get` | `job_id, cursor, limit` | 进度、结果、分页错误详情 | 同上 |
+| `message_list` | `filter?, sort?, limit?, cursor?` | 按来源分页列出邮件，支持元数据与会话筛选 | `mail.read` |
+| `message_search` | `query, filter?, limit?, cursor?` | 跨授权账号搜索主题和正文，返回摘要 | `mail.read` |
+| `message_get` | `message_ids, format?, include_headers?, include_quoted_text?, include_attachment_metadata?, budget?, cursor?` | 批量查看指定邮件及正文分段 | `mail.read` |
+| `message_create` | `items[], options?` | 创建草稿、发送新邮件、直接插入 | `mail.create` / `mail.send` / `mail.insert` |
+| `message_update` | `selector, set?, labels?, categories?, content?, options?` | 批量状态/分类修改，或编辑草稿 | `mail.modify` / `mail.draft.edit` |
+| `message_send` | `message_ids, options?` | 发送已有草稿，账号需支持 `capabilities.message_send` | `mail.send` |
+| `message_reply` | `items[], options?` | 回复或回复全部，保存草稿或发送 | `mail.read`，另需 `mail.create` 或 `mail.send` |
+| `message_forward` | `items[], options?` | 转发，保存草稿或发送 | `mail.read`，另需 `mail.create` 或 `mail.send` |
+| `message_move` | `selector, destination, source_folder_ids?, options?` | 移动到同一邮箱或另一邮箱的目标目录 | 同邮箱 `mail.move`。跨邮箱源端 `mail.read`、`trash.purge`，目标端 `mail.insert` |
+| `message_copy` | `selector, destination, options?` | 创建独立邮件副本 | `mail.copy`、`mail.read` |
+| `message_delete` | `selector, options?` | 软删除到回收站 | `mail.move` |
+| `folder_list` | `account_ids?, parent_id?, recursive?, cursor?, limit?` | 列出目录、层级、用途 | `folder.read` |
+| `folder_get` | `folder_ids, cursor?` | 分页读取目录详情与可获取的计数 | `folder.read` |
+| `folder_create` | `items[], options?` | 创建目录或子目录 | `folder.manage` |
+| `folder_update` | `items[], options?` | 重命名目录 | `folder.manage` |
+| `folder_move` | `items[], options?` | 移动文件夹及子层级 | `folder.manage` |
+| `folder_copy` | `items[], options?` | 复制目录及其内容 | `folder.manage` + `mail.copy` + `mail.read` |
+| `folder_delete` | `folder_ids, recursive?, options?` | 删除空目录。Gmail 和 Outlook 支持递归删除没有邮件的目录树 | `folder.manage` |
+| `tag_list` | `account_ids?, type?, cursor?, limit?, prefer_cached?` | 列出标签、类别定义 | `folder.read` |
+| `tag_create` | `items[], options?` | 创建标签或类别 | `tag.manage` |
+| `tag_update` | `items[], options?` | 修改标签或类别定义 | `tag.manage` |
+| `tag_delete` | `tag_ids, options?` | 删除分类定义，保留邮件。Gmail 只允许删除没有邮件的用户标签 | `tag.manage` |
+| `trash_restore` | `selector, destination?, options?` | 恢复已删除邮件 | `trash.restore` |
+| `trash_purge` | `selector, options?` | 永久删除指定回收站邮件 | `trash.purge` |
+| `trash_empty` | `account_ids, folder_ids?, options?` | 异步清空回收站，使用 `options.dry_run` 预演 | `trash.purge` |
+| `attachment_list` | `message_ids, cursor?, limit?` | 列出附件元数据 | `mail.read` |
+| `attachment_get` | `items[], format?, budget?, cursor?` | 按页访问附件，每页应用 `budget`。续页保留原请求参数并传入 `next_cursor` | `mail.read` |
+| `selection_create` | `selector, ttl?` | 固定目标邮件集合 | `mail.read` |
+| `selection_get` | `selection_id, cursor?, limit?` | 获取数量、样本、成员或构建状态 | `mail.read` |
+| `selection_delete` | `selection_ids` | 整批释放选择集。任一项不可用或有活动任务引用时整批保留，待审批的读取也算活动任务 | 所有者权限 |
+| `job_list` | `status?, cursor?, limit?` | 查询本人可见任务 | 所有者及账户权限 |
+| `job_get` | `job_id, status_only?, cursor?, limit?` | 进度、结果、分页错误详情。轮询可设 `status_only: true`，只取任务状态和计数 | 同上 |
 | `job_cancel` | `job_ids` | 停止尚未执行部分 | 同上 |
-| `job_retry` | `job_id, failed_only, options` | 重试可安全重试的失败项 | 原操作权限 |
+| `job_retry` | `job_id, failed_only?, options?` | 重试可安全重试的失败项 | 原操作权限 |
 
 共 36 个工具。可用操作由账号权限、客户端授权和服务商能力共同决定。
+
+`tag_list` 的 IMAP 首屏默认实时发现标签。`prefer_cached: true` 允许复用最近 30 秒内的快照。返回的标签仍会按其来源目录的当前权限核对。
 
 ### 5.2 通用调用与分页契约
 
@@ -294,6 +295,7 @@ interface BatchOptions {
 }
 interface BatchResult {
   status: 'completed' | 'partial' | 'accepted' | 'confirmation_required';
+  dry_run?: true;
   selected?: number;
   succeeded?: number;
   failed?: number;
@@ -340,7 +342,7 @@ interface MessageListRequest {
 }
 interface MessageSearchRequest {
   query: string;
-  filter?: Pick<MessageListFilter, 'account_ids' | 'folder_ids' | 'folder_roles'>;
+  filter?: Pick<MessageListFilter, 'account_ids' | 'folder_ids' | 'folder_roles' | 'thread_id'>;
   limit?: number;
   cursor?: string;
 }
@@ -350,35 +352,83 @@ interface MessageGetRequest {
   include_headers?: boolean;
   include_quoted_text?: boolean;
   include_attachment_metadata?: boolean;
-  max_chars_per_message?: number;
-  max_total_chars?: number;
+  budget?: {
+    max_chars_per_message?: number;
+    max_total_chars?: number;
+  };
   cursor?: string;
 }
 ```
 
-- `message_list` 默认按时间列出获准读取的收件箱邮件。条件之间按 AND 匹配，发件人等字段的多个候选值按 OR 匹配，标签和类别须全部满足。时间统一为 UTC，`after` 包含下界，`before` 排除上界。
+- `message_list` 未指定目录、会话或关联邮件时，默认列出获准读取的收件箱邮件。跨账号和跨目录的结果按来源依次返回，IMAP 在每个目录内按 UID 降序排列。条件之间按 AND 匹配，发件人等字段的多个候选值按 OR 匹配，标签和类别须全部满足。时间统一为 UTC，`after` 包含下界，`before` 排除上界。
 - `message_search` 接受用于匹配主题或正文的关键词或短语。默认搜索各授权账号可读的目录。`folder_roles` 按账户解析为相应目录，`folder_ids` 选中指定目录，两者择一。账号和客户端的读取规则取交集，按授权设置要求确认。
-- Gmail 调用 `messages.list`，分批补齐 metadata/snippet；Graph 使用 SDK 的 `$select`、`$filter`、`$search`、分页；IMAP 搜索 UID 并只 FETCH 当前页。`messages.list` 返回 ID 并不等于已取得邮件正文。[4]
+- 在同一邮箱指定多个目录时，`message_list` 和 `message_search` 会跳过已删除或拒绝访问的目标目录，并在 `warnings` 中提示。当前页可能为空，仍需按 `has_more` 和 `next_cursor` 继续。按查询构建写入目标时，目录读取失败会中止构建。
+- IMAP 多目录读取遇到标有 `\Noselect` 或 `\NonExistent` 的目录时，会跳过该目录并给出 `UNSUPPORTED_OPERATION` 警告。单独指定该目录时，查询直接返回该错误。若打开目录只收到 `NO`，后续 `LIST` 确认目录不存在，则按 `NOT_FOUND` 处理。
+- 同一邮箱内，Outlook 实体目录与 `all`、`unread` 视图、Gmail 的多个标签和 IMAP 指向同一目录的多个角色都可能返回相同邮件。列表和搜索按实际返回的邮件 ID 去重。目录在翻页途中失效时，已返回的邮件不会重复，尚未返回的邮件仍可从其他获准目录查到。Gmail 正文复核未通过的候选邮件也可在其他目录重新核验。
+- 当一页上游结果因条数或响应大小限制被拆开时，续读按邮件 ID 识别已返回的部分，避免删除或重排前面的邮件后按旧下标跳过后续邮件。拆页记录独立于跨目录去重记录，读完当前上游页后即从后续游标中移除。后续上游分页仍遵循服务商的分页规则。
+- Gmail 通过 `messages.list` 取得候选 ID，分批读取元数据和摘要。[4] 首次查询、续读候选和会话查询都按本次读取的元数据核对目录、标签、类别、已读、星标、草稿和时间条件。Graph 使用 SDK 的 `$select`、`$filter`、`$search` 和分页。IMAP 搜索 UID 并只 FETCH 当前页。
+- `filter.thread_id` 用于限定会话。Gmail 的 `message_list` 和 `message_search` 都支持该参数。Outlook 仅在 `message_list` 中支持，全文搜索与会话筛选组合使用时返回 `UNSUPPORTED_FILTER`。IMAP 的两个接口都要求服务器声明 `OBJECTID` 或 `X-GM-EXT-1`，否则返回 `UNSUPPORTED_FILTER`。
+- 只有 `message_list` 支持用 `filter.related_to` 和 `filter.relation` 指定来源邮件和关联方式。这种筛选方式与 `filter.thread_id` 互斥。
+- Gmail 会话查询首次读取每个目录时会固定该目录内获准的候选邮件 ID。续页按 ID 重新核对当前归属和权限，跳过已删除或不再符合条件的邮件。要获取后来加入会话的新邮件，需重新发起查询。
+- `message_list` 使用 `related_to` 且邮箱设有目录读取限制时，查询前后都要核对来源邮件的读取权限。来源邮件失效或失去读取权限时，停止该邮箱的关联查询。通过 `job_get` 取回已审批的结果时也会复核来源邮件。复核未通过时，不返回关联邮件及续页游标。某个目标目录不可读时，仍可继续查询其他获准目录。
+- Gmail 搜索需要核对正文时，MailCP 先用原始邮件响应中的标签复核目录读取权限和查询条件。响应省略标签列表时，重新读取邮件元数据。权限按目录名称匹配时，复核会重新获取所需名称。只有符合条件的邮件才参与正文匹配，结果摘要采用同一组标签和状态。
+- `message_list` 和 `message_search` 取得候选邮件后，按当前目录名称和 IMAP 服务端声明的角色复核读取范围。显式选中的实体目录和邮件归属都要符合权限。即使 Gmail 邮件还有另一个获准标签，也不会从失去权限的目录返回该邮件。
 - Gmail pageToken、Graph nextLink、IMAP UID 扫描边界封装为有签名的短期 cursor，绑定 user/grant、查询哈希、排序及账户状态；Graph nextLink 只能回送给可信 Graph SDK 目标，不可由模型输入任意 URL。
-- 跨账户/文件夹使用来源顺序分页，Gmail 的重叠标签视图按原生消息去重。显式排序限定单一来源和后端支持的字段，IMAP 默认按 UID 反向排序。动态邮箱需要固定对象时使用 Selection。后端不支持的查询条件显式返回错误。有界二次过滤报告截断和覆盖范围。
+- 跨邮箱和目录的结果按来源顺序分页。去重无需重新查询已处理目录的名称或角色。多邮箱列表或搜索遇到需要重新授权的邮箱时，继续处理其他邮箱，并在 `warnings` 标明故障邮箱。显式排序限定单一来源和后端支持的字段，IMAP 默认按 UID 反向排序。动态邮箱需要固定对象时使用 Selection。后端不支持的查询条件显式返回错误。有界二次过滤报告截断和覆盖范围。
 - IMAP `SEARCH` 可能返回大量 UID；优先使用支持的 ESEARCH/PARTIAL 等扩展或按 UID/时间窗口扫描并限制单次结果；绝不使用 `fetchAll('1:*')` 加载整箱邮件。Graph 搜索具有后端上限；无法穷尽时明确 `SEARCH_INCOMPLETE`，不可直接据此执行全量破坏性操作。
-- `message_get` 使用显式 ID，默认不改变已读状态。IMAP 使用不会隐式设置 `\\Seen` 的抓取方式。正文默认为清理后的 text，引用折叠属于可逆的展示策略，不修改源邮件；不执行 HTML、脚本、不加载远程图片。raw 与附件二进制通过资源返回，不直接写入模型文本。
-- 会话查询用 `thread_id` 或 `related_to` + `relation`；Gmail thread、Graph conversation、IMAP 引用/扩展的能力不同。转发关联无法可靠推断时返回未知，不把主题相似视为确定关联。
+- `message_get` 使用显式 ID，默认不改变已读状态。IMAP 使用不会隐式设置 `\Seen` 的抓取方式。正文默认返回清理后的文本，折叠引用不会修改源邮件。客户端不执行脚本或加载远程图片。
+- Outlook 的附件元数据需要单独读取。设有目录读取限制时，`message_get` 和转发为草稿的预演、审批预览都会在获取附件清单前后检查原邮件的读取权限。复核失败时不展示原邮件内容或附件名。
+- 批量获取邮件、附件和目录详情时，单页受请求次数和响应大小限制。`has_more` 为真时，保留原始参数并将 `next_cursor` 作为 `cursor` 传入，继续读取尚未返回的内容。
+- Gmail 的目录和标签列表、IMAP 的目录列表按服务商返回的顺序分页。续读时会核对已读或剩余部分的 ID 顺序。删除已读目录后，若剩余部分未变，可从下一项继续。两部分都已变化、无法确定续读位置时，返回 `CURSOR_EXPIRED`，请移除游标重新查询。目录或标签的上游分页结果因响应大小再次拆分时，也采用这一检查。
+- Outlook 递归列目录时，如果已排队的子目录消失或拒绝访问，`folder_list` 会在 `warnings` 中返回 `NOT_FOUND` 或 `PERMISSION_DENIED`。即使当前页为空，只要有 `next_cursor`，就可以继续读取其余分支。直接指定的父目录无法访问时仍会报错。
+- 权限编辑页会提示 Outlook 目录列表不完整，并保留已加载的目录和已有选择。用户可以继续加载其他分支，后续页面成功加载时仍会保留此前的提示。若仅有特殊目录的用途无法确认，页面会单独说明。
+- IMAP 的 `folder_get` 可返回标有 `\Noselect` 的父目录及其层级信息。这类目录不能直接列出邮件。可选目录的邮件计数由 `STATUS` 提供。若服务器返回无具体错误码的 `BAD` 或 `NO`、`NO [CANNOT]` 或 `NO [NOPERM]`，详情保留已取得的目录信息并省略计数。目录不存在、连接故障和认证失败仍返回错误。启用目录读取限制时，MailCP 隐藏计数并跳过 `STATUS`。
+- IMAP 读写使用目录引用中的完整路径。如果服务器更改个人命名空间前缀，导致客户端会为原路径补上前缀，MailCP 会返回 `UNSUPPORTED_OPERATION`。请重新列出目录并使用当前引用。根收件箱 `INBOX` 不受前缀变化影响。
+- IMAP 默认列出收件箱邮件。按 `inbox` 角色列出或搜索邮件时，也直接打开 `INBOX`。未指定目录的搜索仍会枚举可选目录。服务器拒绝扩展 `LIST` 时，目录名称可通过普通 `LIST` 核对。权限规则依赖服务端角色声明时，仍须取得并核对这些声明。
+- 原始邮件和附件通过下载资源返回。`message_get(format: "raw")` 每页最多读取 10 MiB。下一封超出本页剩余额度时，用 `next_cursor` 续读该封。单封超过整页额度时，该项返回 `PAYLOAD_TOO_LARGE`，其余邮件继续处理。
+- 启用目录读取规则时，`message_get` 逐封核对邮件所在目录。读取原始邮件、附件清单、附件元数据或附件内容时，MailCP 在读取前后都核对来源目录。目录改名或邮件移出允许范围导致复核失败时，该项不返回文件名或内容。
+- 跨邮箱续页仍按完整请求校验游标和读取权限。读取确认只考虑续页可能访问的邮箱。`message_list` 和 `message_search` 从游标定位的邮箱继续，`message_get` 和 `attachment_list` 按去重后的邮件顺序继续，`attachment_get` 按附件请求项的原始顺序继续。已读完的邮箱不再触发确认。同一邮箱还有未读完的邮件正文、附件或其他待查目录时，其确认规则仍然生效。
+- 创建审批任务前，`message_list` 和 `message_search` 会拒绝同时指定目录 ID 和目录角色的请求。`message_list` 还会拒绝空时间区间、互斥或缺少配对参数的关联条件，以及跨多个来源的显式排序。错误码均为 `INVALID_ARGUMENT`。查询选择集和按查询写入时也会提前校验筛选条件。
+- `message_list` 先按未排序的查询确定来源，排除服务商明确不支持的筛选条件和目录角色，并去掉重复来源。账号是否需要重新授权不影响来源计数。只剩一个来源时，再检查服务商能否执行指定排序。若仍有多个来源，预检会拒绝显式排序，即使只有一家服务商支持该排序。
+- 例如，Outlook 同时查询 `inbox` 和 `starred` 时只有收件箱可读，可以按收件时间升序排列。跨 Gmail 和 Outlook 按 `is_flagged` 筛选时只有 Outlook 可查。即使 Gmail 在等待审批或翻页时需要重新授权，Outlook 仍可按原顺序续读。
+- 单邮箱读取会在创建审批前检查已知的服务商限制。例如，Outlook 全文搜索与会话筛选不能组合，IMAP 不支持显式排序，这些请求会返回 `UNSUPPORTED_FILTER`。IMAP 的星标与标记条件相互矛盾时返回 `INVALID_ARGUMENT`。多邮箱列表和搜索会保留其他可用来源的结果，并为不支持的来源返回警告。
+- 目录角色以服务商支持的映射为准。三家服务商都不能用 `custom` 定位具体目录，查询自定义目录请传 `folder_ids`。Outlook 不支持 `starred` 角色，IMAP 不支持 `unread` 角色。单邮箱列表或搜索没有可解析的角色时，预检返回 `UNSUPPORTED_OPERATION`。
+- 同一邮箱的查询混合了支持和不支持的角色时，列表和搜索只访问可能可用的目录。每个明确不支持的角色在首页返回一次 `UNSUPPORTED_OPERATION` 警告，不占用分页位置。例如，IMAP 查询 `unread` 和 `inbox` 时，无论角色顺序如何，都直接从收件箱开始读取。续页仍须保留原始查询参数。
+- IMAP 同时查询 `archive` 和 `inbox` 时，MailCP 先向服务器查询归档角色。若该次扩展 `LIST` 收到不带具体错误码的 `BAD` 或 `NO`，且读取权限不依赖角色声明，MailCP 对归档目录返回 `UPSTREAM_UNAVAILABLE` 警告，继续读取收件箱。列表第一页可能只有警告，仍需按 `next_cursor` 续读。单独查询归档、按角色核对权限和构建选择集时，角色解析失败仍会报错。
+- IMAP 列出或搜索邮件时，按角色定位目录无需通过 `STATUS` 获取邮件计数。解析角色后，MailCP 按原路径核对目录是否仍可打开。若此时扩展 `LIST` 收到上述拒绝，且权限不依赖角色声明，MailCP 可用普通 `LIST` 核对原路径。权限依赖角色声明时，仍须完成严格校验。
+- 多邮箱列表和搜索仍校验所有参与邮箱的授权。若提交时就能确定某个服务商不支持筛选条件，或无法解析任何所选角色，该邮箱不触发读取确认，MailCP 也不会读取其凭据或向它发起请求。首页在 `warnings` 中标明邮箱，分别返回 `UNSUPPORTED_FILTER` 或 `UNSUPPORTED_OPERATION`。若该邮箱同时需要重新授权，则优先返回 `REAUTH_REQUIRED` 警告。筛选条件受支持且至少一个所选角色可能可用时，该邮箱的读取确认规则仍然生效。
+- 按查询创建选择集或写入时，构建过程无法跳过不支持的来源。MailCP 先按目录、标签、会话等条件确定参与查询的邮箱，再逐个检查服务商是否支持筛选条件和每个指定角色。任一参与邮箱不支持时，在创建审批、选择集和后台任务前返回错误。服务商支持但需要服务器实际配置的角色，仍在执行时核对。
+- 需要审批时，列表和搜索的审批页显示本页条数上限、排序方式及首页或续页标记。续页显示页码和游标短编号。页码按实际返回的页面递增，包含空页和受响应大小限制提前结束的页面。
+- 同一用户绑定的多个账号使用相同邮箱地址时，审批页在该地址后附上账号 ID。即使本次只操作其中一个账号，或客户端只获准使用其中一个账号，也会显示该账号的 ID。跨邮箱查询按账号分组展示目录路径、标签、类别和排除的邮件。清空回收站时，显式指定的目录也按账号展示。
+- 跨邮箱读取附件时，`attachment_get` 的审批明细逐项显示来源邮箱。即使某一页的附件都来自同一邮箱，也会保留该标识。
+- 按查询批量写入时，读取审批与后续写入审批均以筛选后实际参与查询的账号为准。按会话或关联邮件筛选时，审批页同时标明来源邮箱。
+- 筛选条件每页最多展示 5 个邮箱的明细，可与已选邮件分别翻页。已固定的选择集通常每页展示 10 封邮件。请求涉及超过 10 个账号且显式指定目录、标签或类别 ID 时，每页展示 5 封，给两组邮箱的令牌续期预留预算。批准范围覆盖审批单的所有页面，翻页不改变请求。
+- 审批已保存的选择集时，按当前页涉及的邮箱批量读取账号和凭据。Outlook 把同一权限项中账号和客户端规则涉及的多个目录角色合并为一次 Graph 批量查询。两层规则分别判断，任一所需角色缺失时，该邮箱的这项权限不可用。
+- 审批页预览 IMAP 邮件主题或附件名称时，同一批次、同一邮箱的邮件共用一条连接，按目录和 UIDVALIDITY 分组读取信封。预览附件名称时一并获取 MIME 结构，不下载文件内容。草稿编辑的附件来源与目标草稿分别复核。
+- 审批 Outlook 附件读取或草稿编辑时，审批页通过 Graph 批量查询指定附件的 ID 和名称。读取审批同时显示来源邮件的主题。设有目录读取限制时，查询前后分别批量复核来源邮件的当前目录及所需的目录名称。某个目录不可读时，相关附件保留短编号，隐藏主题和文件名，其他已通过复核的条目仍可查看。
+- 展示主题或附件名称前，按最新的目录角色和名称复核读取权限。按名称检查时，已不可选的来源目录无法通过复核。引用失效、邮件不存在或权限不允许时，隐藏对应的主题和文件名，其他可读邮件照常显示。
+- 获取已审批的搜索结果时，当前目录权限可能隐藏部分或全部邮件。仍有读取权限且授权版本未变的邮箱会保留 `SEARCH_INCOMPLETE` 等邮箱级警告。即使返回的邮件列表为空，也应检查这些警告。
+- `message_get` 和 `attachment_list` 的续页从已校验的游标位置展示剩余邮件。续读同一封邮件时，审批页标明正文起始字符或起始附件序号。文本和 HTML 正文显示本次总字符上限和每封邮件的字符上限。附件清单显示条数上限，读取附件内容时显示字节上限，提取文本时还显示字符上限。
+- 如果读取来源邮件或会话本身失败，查询返回相应错误。Gmail、Outlook 和 IMAP 支持的关联方式不同。无法可靠识别转发关系时返回未知，仅凭主题相似无法确认关联。
 
-建议初始预算（均为可配置策略，不是服务商硬限制）：
+MailCP 按以下预算控制读取和分页。
 
-| 项目 | 默认 | 上限建议 |
+| 项目 | 默认 | 上限 |
 |---|---:|---:|
 | 列表页 | 20 封 | 100 封 |
-| 每封摘要 | 200 字符 | 500 字符 |
-| 详情单次 ID | 10 | 20 |
+| 每封摘要 | 200 字符 | 200 字符 |
+| 邮件详情单次 ID | 必填 | 20 |
 | 正文总字符 | 20,000 | 40,000 |
 | 单封正文 | 8,000 字符 | 20,000 字符 |
-| 工具序列化响应 | 128 KiB | 256 KiB |
+| 工具序列化响应 | 128 KiB | 128 KiB |
 | 批量结果明细页 | 20 项 | 100 项 |
-| Cursor 有效期 | 15 分钟 | 按授权策略 |
+| 游标有效期 | 15 分钟 | Workflow 生成的邮件列表、搜索、目录列表、标签列表和附件列表游标为 24 小时 |
 
-正文截断返回 `truncated` 与继续读取的游标；不要悄悄截断导致模型误以为已读完。多字节字符按 Unicode 边界裁剪，并同时检查最终 JSON UTF-8 字节大小。
+账号、邮件、目录、标签和附件列表以及邮件搜索都会把分页游标和响应元数据计入字节预算。邮件详情同时统计成功项和错误项，空间不足时从下一条未返回的邮件继续。
+
+- `message_get` 先为邮件头、附件元数据等预留空间，再按字符配额和剩余 JSON 字节数裁剪正文，保留完整的 Unicode 字符。截断时返回 `truncated` 和续读游标。如果仅元数据就超出预算，该项返回 `PAYLOAD_TOO_LARGE`，可减少请求的元数据后重试。续读同一封邮件时，MailCP 核对主题、正文类型和按请求处理后的完整正文。内容变化时该项返回 `CONFLICT`，需要从头读取这封邮件。单独改变已读或星标状态不影响续读。
+- `attachment_list` 续读同一封邮件时，核对已返回的附件 ID 及顺序。已读部分变化会返回 `CURSOR_EXPIRED`，需要去掉游标重新列出附件。仅追加新附件时可沿用原游标。
+- `attachment_get` 的文本模式按页应用字符和字节上限。前面文件用掉部分额度、剩余额度不足时，下一份文件从新页开始。单个文件的文本超过整页字符上限或响应空间时返回 `truncated: true`。游标按文件续页，要获取完整文件可使用 `resource` 格式。
 
 ### 5.4 邮件创建、回复、转发与修改
 
@@ -410,18 +460,77 @@ interface MessageUpdateRequest {
 
 `message_create` 的 action 必须显式给出，不允许由目标文件夹隐式推断发送行为。`draft` 创建草稿；`send` 执行真正外部投递；`insert` 仅写入目标邮箱，不进行 SMTP 投递。发送者必须是账户授权地址或服务商允许的别名；插入模式的 AI 发件人由服务端生成，不接受冒充任意真人/机构的 From。草稿正文可更新，已收取或已发送邮件内容不可修改。批量修改草稿内容需要显式 ID，且逐条校验。
 
-`message_reply` / `message_forward` 每项指定源邮件 ID、回复模式（单人/全部）、内容、附件及 `draft|send`。优先使用 SDK 原生回复/转发方法；IMAP/SMTP 通过 Nodemailer 构造 In-Reply-To、References、收件人及引用内容，转发关系可保留为明确的自定义元数据而不伪造标准头。`message_send` 仅接受显式草稿 ID。发送成功可能仅表示服务商已接受投递，不能承诺最终送达。
+`message_reply` 和 `message_forward` 的每一项都指定源邮件 ID、正文和 `action`（`draft` 或 `send`），可附带附件。只有 `message_reply` 接受 `mode`。默认的 `single` 使用原邮件的回复地址，`all` 也包含原邮件的收件人和抄送人。`message_forward` 通过收件人字段指定转发对象。IMAP/SMTP 通过 Nodemailer 构造回复关联头、收件人和引用内容。`message_send` 仅接受显式草稿 ID。发送成功表示服务商已接受投递，最终送达取决于邮件服务商。
 
-标签 `replace` 仅替换对应可变分类集合，不清除系统状态标签；不可和 add/remove 同时使用。Gmail 标签与 Outlook 类别不能不加说明互换。`message_move`、`message_copy` 默认仅同一账户；跨账户传输会涉及导出和导入，属于后续独立、明确授权的能力，不作为普通 move/copy 隐式实现。
+回复和转发受来源邮件的读取范围约束。MailCP 自行生成引文时，会在读到正文后核对邮件所属目录及其当前权限。需要审批时，执行阶段直接使用通过审批摘要校验的那次读取结果生成引文。来源内容与预览不符时返回 `CONFLICT`，来源不再可读时停止写入。Outlook 原生接口在服务端生成的引文由 Graph 处理。
+
+新建邮件、回复或转发并保存为 IMAP 草稿时，预演和审批准备均检查草稿箱，即使没有设置目录写入规则。每段预检按邮箱查询一次草稿箱，和附件清单共用连接，跳过 `STATUS`。无法定位实体草稿箱时返回 `UNSUPPORTED_OPERATION`，不会进入待审批状态。执行时，MailCP 重新请求 `LIST`，用同一份目录清单定位草稿箱并核对实际写入路径的权限。目录不符合当前写入规则时，不执行 `APPEND`。若写入规则指定了目录角色，服务器必须声明该角色，仅有同名目录不能满足授权条件。
+
+同一角色对应多个 IMAP 目录时，按角色写入优先选择读取时定位的可选目录。没有可选目录时才采用带有 `\Noselect` 标记的实体目录。显式指定的目录 ID 不受该优先级影响。写入草稿前仍可按名称、目录 ID 和服务端声明的角色核对权限。通过检查后，MailCP 直接请求 `APPEND`，由服务器决定是否接受写入。标有 `\NonExistent` 的占位目录不能作为草稿箱。
+
+IMAP 直接插入邮件时，按角色指定的目标和同批草稿箱共用一份目录清单，各自核对写入权限。目标角色无法定位时，预演和审批准备会拒绝请求。指定 `folder_id` 或写入 `INBOX` 时，无需为定位角色额外查询目录。若权限规则需要目录名称或角色，仍会核实。
+
+审批正文预览、转发引文中的主题、引用正文以及下载或重新附加的文件名按 UTF-16 长度截断。若长度上限落在同一字符的两个代理码元之间，MailCP 在该字符前截断，避免出现乱码。
+
+Outlook 转发并直接发送需要审批时，MailCP 在生成审批预览时构造完整 MIME，并将收件人、正文和附件随任务加密保存。审批页展示同一份内容的预览。批准后复查原邮件和所有引用附件的来源邮件，再向原邮件的 Graph `/forward` 提交该 MIME。原邮件有有效的 `Message-ID` 时，用它填写 `In-Reply-To` 和 `References`，否则省略这两个头。提交时检查最终编码请求体的 4 MB 上限。副本最多保留 7 天，其到期前 5 分钟停止接受新批准，为任务执行留出时间。
+
+编辑草稿时，省略 `content.attachments` 会保留已有附件，传入空数组会清空附件，传入非空数组会替换附件。Gmail 与 IMAP 编辑草稿时保留 `Reply-To`。IMAP 替换草稿时保留可写的邮件状态和自定义关键字，发送时保留内嵌图片的 `Content-ID`。
+
+审批页逐封标明直接发送、保存草稿或写入邮箱。直接插入邮件时显示目标目录、系统发件人 `AI Assistant <assistant@ai.invalid>` 和实际收件邮箱。修改标签和类别时分别显示添加、移除、替换或清空操作。编辑草稿时，新主题和替换正文的操作单独列出。清空收件人、抄送、密送、主题或正文时，审批页会标明清空的字段。读取、替换和发送附件时，文件名旁的短编号用于区分同名附件的来源。
+
+按邮件 ID 提交批量修改、永久删除或创建选择集时，审批页按请求顺序去重，每页列出 5 封邮件。每封邮件都有短编号，便于区分同名邮件。实时查询的主题和附件名只在当前读取权限允许时显示。Outlook 按目录限制读取时，列出附件前后都会核对来源邮件所在的目录。批量管理标签和类别时，审批人可以翻页核对每项操作所属的账号、原名称及变更。
+
+`message_create` 批次中有插入操作通过目录 ID 指定目标时，审批页按提交顺序每页展示 5 项，仅解析当前页的目录路径。同一邮箱的目录共用一次查询，混合批次中的草稿、发送和插入操作保留各自的收件人和内容。批准一次覆盖整个批次。
+
+审批页逐项显示收件人、抄送和密送的名称与邮箱地址。没有名称时只显示地址。编辑草稿时，如果请求明确清空某一组收件人，审批页会标明清空该组。
+
+新建、回复和转发邮件时，审批页显示实际使用的发件地址和名称。账号配置的发件名优先于请求中的名称。发件地址与账号地址不同时，每封邮件的审批明细都会列出所属账号，便于区分共用发件别名的邮箱。发送已有草稿时，审批页还会列出草稿指定的回复地址（`Reply-To`）及其显示名称。Outlook 和 IMAP 优先使用账号配置的发件名，否则沿用草稿中的发件名。Gmail 使用草稿原有的发件头。
+
+发送已有草稿前，MailCP 会检查服务商授权能否读取并发送原稿。客户端只需 `mail.send`，无需另授 `mail.read`。可通过 `account_get` 或 `account_list` 的 `capabilities.message_send` 判断是否支持。服务商授权仅支持发送新邮件时，仍可将 `message_create` 的 `items[].action` 设为 `send`，提交 `message_send` 则返回 `UNSUPPORTED_OPERATION`。
+
+- Gmail 需要[读取邮件元数据](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get)、[列出草稿](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/list)、[取得原稿](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/get)和[发送邮件](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send)的权限。常见组合包括 `gmail.readonly` 加 `gmail.send`、`gmail.modify` 或完整邮箱授权。
+- Outlook 除了[发送邮件](https://learn.microsoft.com/en-us/graph/api/user-sendmail?view=graph-rest-1.0)所需的 `Mail.Send`，还需 `Mail.Read` 或 `Mail.ReadWrite` 来读取正文和[附件清单](https://learn.microsoft.com/en-us/graph/api/message-list-attachments?view=graph-rest-1.0)。`Mail.ReadBasic` 无法满足这一要求。
+
+发送 Outlook 和 IMAP 草稿时，MailCP 先检查整批请求的本地授权。需要审批时，从审批快照取得草稿发件名。免审批时，在创建任务前按邮箱批量查询草稿发件名。Outlook 按请求顺序保留各批次中查询成功的结果，IMAP 按目录独立查询。单封草稿或单个邮箱的上游查询失败不影响其他查询成功的草稿。
+
+每次投递 Outlook 或 IMAP 草稿前，MailCP 逐封比较提交时和投递时的有效发件名。账号默认发件名优先。若在排队或读取草稿期间清除了默认发件名，投递前按本次读取的草稿原始发件名复核。有效名称改变时，该项返回 `CONFLICT`。同步发送转入后台、自动重试和手动重试都沿用提交时的基准。草稿没有显示名也属于确定的结果。若提交时未能读取草稿发件名，执行和重试时要求账号默认发件名保持不变。
+
+Outlook 发送已有草稿时，先读取附件清单，再按每组最多 20 个附件向 Graph 请求内容，按清单顺序组装邮件并保留内嵌图片的 `Content-ID`。所有附件都读取成功、总大小符合限制且草稿版本一致时才提交投递。
+
+调用 Gmail、Graph 或 SMTP 发件接口前，MailCP 逐封复核客户端授权、邮箱与发件配置、任务归属和取消状态。准备草稿或附件期间已经生效的取消会阻止投递。已经交给服务商的发送请求无法通过取消任务撤回。
+
+SMTP 接受已有草稿后，MailCP 仅在 IMAP 支持按 UID 清除且原稿内容未变时删除原稿。主动保留原稿时返回 `DRAFT_RETAINED`。复核原稿失败或删除未获确认时返回 `DRAFT_CLEANUP_UNCONFIRMED`。两种情况下发送都已成功，任务不会再次投递。
+
+发送时，`to`、`cc` 和 `bcc` 中至少要有一个收件人。可以只填写密送地址。回复时先按回复模式和源邮件确定默认收件人，再检查最终的收件人列表。保存草稿时可以留空。Gmail 和 IMAP 的回复需要源邮件的 `Message-ID`，转发不要求这个头。Outlook 通过源邮件的 Graph ID 发起回复。
+
+标签 `replace` 仅替换对应可变分类集合，不清除系统状态标签，且不能与 `add` 或 `remove` 同时使用。Gmail 允许新建标签，系统类别只能分配给邮件。Outlook 允许新建类别和更新颜色，不能重命名已有类别。`message_copy` 在同一邮箱内创建独立副本。
+
+修改 Gmail 邮件时，`labels` 只接受用户标签，`categories` 只接受可分配的系统类别。要修改星标，请使用 `set.is_starred`。预演和写入审批准备按邮箱核对标签清单。仅修改类别时，MailCP 在本地校验类别 ID。执行时再次校验。
+
+按邮件 ID 批量替换或清空 Gmail 标签时，如果设置了目录读取限制，预检会从批量元数据中取得每封邮件的原有标签，比较替换前后的可读范围。如果移除标签会让客户端读到原本不可读的邮件，预检会拒绝该操作。执行时仍逐封复核当前标签。
+
+Gmail 在目录权限检查后，按已核对的来源目录执行同邮箱移动、软删除、恢复、永久删除和邮件更新。如果写入前读取的目录集合与授权检查时不一致，该项返回 `STALE_REFERENCE`。已读、星标等状态变化不算目录变化。
+
+跨邮箱移动用 `destination.folder_id` 指定 Gmail 或 IMAP 目标目录。MailCP 检查源端的读取和永久删除权限，以及目标端的写入权限，并遵循各自的目录范围和审批规则。先写入目标并记录成功回执，再清理源邮件。仅有插入权限的 Gmail 目标使用回执中的标签核对落点。无法确认写入结果时保留原件。查询和选择集形态的移动还需读取候选邮件。
+
+使用 `destination.folder_id` 的移动进入写入审批时，审批页显示目标邮箱地址及目录路径。逐封明细列出来源邮箱，标明同邮箱移动或跨邮箱复制。只有跨邮箱移动的条目会提示确认写入后永久删除原件。
 
 ### 5.5 文件夹与回收站
 
-- 文件夹的语义取自服务商 special-use、well-known folder 或系统标签，不能单凭名称猜测。缺少归档/垃圾箱等角色时声明未配置或不支持。
-- 文件夹复制仅在后端具有真正等价能力时启用；目录移动不得形成循环。禁止对系统目录执行删除、重命名或任意复制。
-- `folder_delete` 默认要求空目录。Gmail 删除标签不会删除消息，但 IMAP/Graph 删除目录可能影响全部内容；非空或递归删除必须预览并单独授权，若无法实现安全软删除则禁止该路径，不将其当普通 `mail.delete`。
-- `message_delete` 必须执行软删除。IMAP 优先 MOVE 至 Trash；若没有回收站或安全移动能力，返回错误，不能直接 EXPUNGE。需要使用 COPY+DELETE 的 fallback 时，必须先确认复制成功并使用限定 UID 的安全 expunge，避免误删其他已标记邮件。
-- `trash_restore` 仅接受回收站成员；Gmail 使用 untrash，Graph/IMAP 可移动到用户指定目标。无法恢复原文件夹时明确请求目标，不自动猜测。可选记录本应用执行软删除时的来源目录以辅助恢复。
-- `trash_purge` 处理回收站中的邮件，`trash_empty` 先冻结删除范围。两个操作都使用「永久删除」的目录规则和确认设置。组织合规留存和备份由邮件服务商管理。
+目录审批每页展示 5 项操作。移动和复制逐项列出来源路径和目标父目录，移到顶层时显示“根目录”。同一页内，Outlook 按邮箱合并目录查询，共享父目录的查询结果。无法取得完整路径时，页面保留目录 ID 和可确认的路径部分。
+
+- IMAP 按角色授权以服务端声明为准，Outlook 按 Graph 返回的特殊目录 ID 授权。任一选定角色缺少声明或对应目录不存在时，该邮箱的对应权限项关闭，白名单和黑名单均适用。可单独编辑该邮箱的权限，改选明确的目录 ID。[IMAP 特殊用途目录规范](https://www.rfc-editor.org/rfc/rfc6154.html#section-2)
+- IMAP 定位目录时优先使用已声明的角色。缺少声明时，目录列表和按角色定位的操作可以从顶层或 `INBOX` 下的常用名称中选取唯一符合条件的目录。名称匹配不能用于按角色授权，也不能证明永久删除所需的回收站归属。
+- Outlook 复制目录时检查源目录树的读取权限、目标父目录的写入权限，以及每个接收邮件的副本目录的写入权限。每项都必须提供 `parent_id`，复制到邮箱根目录时显式传入 `parent_id: null`。启用相关目录规则时，执行前会固定获准的目录和邮件清单。按名称授权时，写入前会用 Graph 返回的当前名称复核。名称查询和按 ID 写入各用一次 Graph 请求。审批使用提交的目录清单，各项在执行前单独核验。批量 `dry_run` 默认逐项在后台预演，使用 `job_get` 查看检查结果。超出单次预算时会在创建副本前拒绝。副本已创建、后续复制失败时返回 `PARTIAL_FAILURE`。副本 ID 以 Graph 响应为准。[Graph 目录复制](https://learn.microsoft.com/en-us/graph/api/mailfolder-copy?view=graph-rest-1.0) · [Graph 邮件复制](https://learn.microsoft.com/en-us/graph/api/message-copy?view=graph-rest-1.0)
+- 普通目录操作按权限规则和服务商能力执行。IMAP 可以向实体目录执行 `APPEND`，也可重命名能打开的特殊用途目录。`INBOX` 按协议保留。目录移动不得形成循环，文件夹复制要求后端提供等价操作。[IMAP RENAME](https://www.rfc-editor.org/rfc/rfc9051.html#section-6.3.6) · [IMAP APPEND](https://www.rfc-editor.org/rfc/rfc9051.html#section-6.3.12)
+- `folder_delete` 在删除前检查目录是否为空。IMAP 只删除没有子目录的空目录。Outlook 和 Gmail 递归删除时，整棵目录树都不能有邮件。Gmail 递归删除最多处理一个根标签和 20 个子孙标签。执行时先核对整棵树的标签 ID、路径和邮件数，再由深到浅删除。若部分标签已删除、后续删除失败，返回 `PARTIAL_FAILURE`，调用方应重新列出目录核对结果。
+- 目录删除的审批要求由目录管理权限决定。批量预演或审批准备超过单次请求预算时，`auto` 和 `async` 返回 `accepted`，调用方可用 `job_get` 查看后续进度。预演不删除任何目录。批量同步执行时，若剩余预算不足以处理下一棵 Gmail 标签树，任务会在修改这棵树前转入后台。
+- `message_delete` 必须执行软删除。IMAP 没有可定位的回收站时返回错误。普通移动、软删除和恢复优先使用原生 `MOVE`。没有原生移动能力时，必须支持 `UIDPLUS` 才能执行。MailCP 先请求 `UID COPY`，收到确认后才标记源邮件并按 UID 清除。复制未获确认时停止操作，返回 `UNKNOWN_OUTCOME`。复制确认后若源邮件清理未获确认，返回 `PARTIAL_FAILURE`，并保留 `COPYUID` 中的目标引用。没有映射时目标引用标为 `unresolved`。这两种情况均不会重放复制。
+- `trash_restore` 仅接受回收站中的邮件。Gmail 调用原生 `untrash`，须省略 `destination`。Outlook 和 IMAP 必须指定回收站以外的目标目录。用 `folder_id` 恢复时，预演和写入审批准备会按邮箱核对目标是否为回收站。IMAP 按角色指定目标时也会检查解析出的目录，包括同一目录具有多个角色的情况。普通移动和复制不做这项检查。Outlook 的“全部邮件”和“未读”是虚拟视图，不能作为移动、复制或恢复的目标。
+- 同邮箱移动、软删除以及 Outlook 和 IMAP 的恢复使用相同的读取范围判断。满足操作和目录权限时，可以移动在源目录和目标目录均不可读的邮件。
+- Outlook 同邮箱移动、复制、软删除、恢复、修改状态或编辑草稿时，如需核对来源目录，写入请求的 Graph 路径也包含核准的目录 ID。写入前若再次读取邮件并发现来源目录已变，操作会返回 `STALE_REFERENCE`。永久删除请求使用核实的回收站 ID，跨邮箱移动清理原件时使用删除前最后核实的源目录 ID。
+- `trash_purge` 处理回收站中的邮件，`trash_empty` 先冻结删除范围。两个操作都使用「永久删除」的目录规则和确认设置。IMAP 的回收站资格以服务器对可选目录声明的 `\Trash` 为准。组织合规留存和备份由邮件服务商管理。
+- `trash_empty` 指定 `folder_ids` 时，每个选定邮箱都要提供回收站目录。Gmail 直接核对该邮箱的固定 `TRASH` 标签，Outlook 和 IMAP 按邮箱核验。提交时预算不足的核验由后台任务分段完成。预演和实际执行都会先确认全部目录合格，再开始列出邮件。
 - 对于服务商原生草稿删除无法安全移入回收站的情形，不以 `message_delete` 隐式永久删除草稿；明确报告限制，待独立授权策略决定如何处置。
 
 ## 6. AI 消息：直接写入邮箱
@@ -466,29 +575,70 @@ type MessageSelector =
 
 适用：状态修改、标签/类别、移动、复制、软删除、恢复和永久删除。发送、回复、转发、创建和草稿内容更新必须显式指定对象/内容，禁止对搜索结果隐式外发。文件夹与分类管理使用显式 `items[]` / `ids[]`，不需要通用查询选择器。
 
-`query` 的账户范围必须显式、不能为空；空过滤器表示整个指定账户，必须进入大规模操作预览。`max_count` 是明确的目标上限，而不是悄悄截断；如果无法确定完整集合且用户没有明确接受上限，则禁止执行全量修改。
+`query` 必须指定至少一个账号。`exclude_ids` 只接受所选账号的有效邮件引用，在创建选择集或审批任务前校验。搜索阶段检查读取权限，固定目标后再检查实际命中的源账号和实际使用的目标账号的操作权限，并按有效策略判断是否需要写入审批。空过滤器会在选定的账号内查询全部邮件，固定目标后可通过 `job_get` 查看预览。`max_count` 设置目标数量上限。无法确定完整集合时，只有显式设置上限的查询才能继续执行。
+
+按查询或选择集提交写入时，先校验目录、标签和类别的引用类型。同一标签或类别不能同时添加和移除。实际命中的每封邮件仍需逐项核对引用所属账号。
+
+Workflow 构建选择集时每页请求 12 封，最多扫描 16,667 页，最多选中 20,000 封不同的邮件。重叠目录、过滤后为空的页和服务商返回的短页都占用扫描页数。每页只按候选 ID 查询选择集成员的原始引用和当前引用，移动前后的同一封邮件只计一次。构建过程中不需要维护交互式列表的跨目录去重历史。
+
+未指定 `max_count` 时，选满 20,000 封后仍会核对余下的结果。只有重复项时可返回完整集合。发现额外的不同邮件、达到扫描上限仍有下一页，或上游未能完成查询时，选择集标为 `complete: false`，使用它执行全量写入会返回 `SEARCH_INCOMPLETE`。显式指定 `max_count` 时，达到设定数量即可停止，截断的选择集标为 `capped: true`。
 
 ### 7.2 Selection：固定集合
 
 Selection 是有 TTL 的邮件引用集合，不保存正文。支持 `building → ready / failed → expired` 状态，大规模构建可返回 job_id。以枚举结束时形成的引用集合为操作目标，不承诺邮箱跨页扫描期间具有事务一致性。预览显示实际固定后的数量和样本；受服务商搜索限制的集合标记 incomplete，不可冒充全量。
 
-典型场景：将所有 GitHub CI 通知标记为已读后归档。先创建 Selection，再对同一集合执行 `message_update` 和 `message_move`，避免第一次修改后未读查询条件失效。移动后按已确认的 ID 映射更新集合引用，同时保留原始成员记录和操作审计；无法映射的成员标记失效。任务引用的集合延长保留，不能删除正在执行的任务目标。
+按邮件 ID 创建选择集时，MailCP 按邮箱批量核对受目录规则限制的邮件。只有全部通过才能创建。请求预算不足时返回 `SEARCH_INCOMPLETE`，调用方可减少单次提交的 ID 数量。读取成员和取回已审批的结果时，按当前权限复核原始引用和当前引用。Gmail 和 Outlook 每组最多核对 20 封，IMAP 按目录和 UIDVALIDITY 分组。
+
+`selection_get` 的首页和续页都按本页候选成员的原始引用和当前引用判断读取确认。`selection_create` 引用已有选择集时遵循相同的首页规则。审批页显示选择集总数和本页候选成员的序号，序号从 1 开始，跳号时分段展示。用于判断是否还有下一页的额外记录不参与审批。页面没有成员时，按选择集的邮箱范围判断是否允许读取整体状态。
+
+MailCP 在同一笔 D1 事务中读取选择集的成员总数、构建状态和本页成员。需要审批时，审批预览和批准后返回的本页内容都以提交时的这份快照为准。等待审批期间追加的成员留给续页，续页按其涉及的邮箱判断是否需要确认。提交时为空的页面仅返回当时的选择集状态，调用方可重新请求首页查看构建进度。
+
+审批期间移动邮件使已审成员的引用发生变化时，首页的成员校验会返回 `CONFLICT`。续页先校验游标，选择集版本已变化时返回 `CURSOR_EXPIRED`。此时需从首页重新读取。
+
+`selection_get` 按成员顺序返回已完成权限复核的记录。启用目录读取限制时，如果上游确认邮件已删除或无权读取，隐藏对应引用。上游服务暂时不可用时返回错误。取回审批结果时，如果授权范围和账号版本未变，`job_get` 保留已审批的选择集摘要和分页信息。即使本页所有引用都已不可见，调用方仍会收到摘要和空的 `items` 数组。
+
+`selection_get` 和 `job_get` 的 `limit` 是每页条数上限。权限复核达到请求预算，或再放入一条记录会使响应超过 128 KiB 时，本页提前结束。需要审批的读取还会为任务信息预留空间。若 `has_more` 为 `true`，保持原请求的 `limit`，将 `next_cursor` 作为 `cursor` 传入，从最后一条已返回记录之后继续。
+
+要将所有 GitHub CI 通知标记为已读后归档，可以先创建选择集，再依次执行 `message_update` 和 `message_move`。这样即使未读状态改变，归档仍会处理同一批邮件。操作成功后，按上游确认的 ID 映射更新当前引用，保留原始成员记录。确认原件已移除且无法继续使用原邮箱的引用时，成员标为失效。操作失败时保留原引用，因为 `NOT_FOUND` 或 `STALE_REFERENCE` 也可能指来源标签、目标目录或附件。
+
+同一授权下，`building` 和 `ready` 选择集都会跟踪已收录邮件的引用变化。当前引用改变或失效时，选择集版本递增。构建器在计算剩余名额前，按原始引用和当前引用去重。例如，收件箱里的邮件被移到尚未扫描的归档目录后，扫描归档时不会按新 ID 再收录一次。
+
+查询构建任务在同一笔事务中提交分页进度、成员和总数。只有当前 Workflow 实例可以从最新进度继续追加。如果读取本页后、提交前选择集版本发生变化，构建器保留原进度，下一步重新读取该页。任务交接后，旧实例迟到的结果不会写入选择集。构建前的读取审批被拒绝、取消或过期时，选择集从 `building` 转为 `failed`。单独拒绝读取该选择集的请求不会中止构建。
+
+活动任务引用的选择集会延长保留时间，任务结束前不能删除。待审批的读取也受此保护。读取与写入可以同时提交，同一选择集一次只接受一个活动写任务。新建和重试写任务共用这一限制。已有写任务时，重试返回 `CONFLICT`。选择集被删除或过期后，可重试项数为 0。
+
+`job_retry` 只重试仍指向原目标的有效成员。若候选成员在权限复核期间失效或更换了引用，入队时整批返回 `CONFLICT`，原任务保留失败记录。其他成员的引用变化不影响本次重试。
 
 ### 7.3 批量流程
 
 ```mermaid
 flowchart TD
-    A[提交操作 + selector] --> B[身份 / Scope / 账户 / Capability 校验]
-    B --> C[解析与固定目标集合]
-    C --> D[计算数量、样本、操作风险]
-    D --> E{dry_run 或需确认?}
-    E -->|dry run| P[返回预览]
-    E -->|需确认| F[返回待批准任务与确认链接]
+    A[提交批量操作] --> B[身份 / Scope / 账户 / Capability 校验]
+    B --> C[解析选择器或显式目标]
+    C --> D{请求预演?}
+    D -->|是| P{预演执行方式}
+    P -->|同步| S[直接返回预演]
+    P -->|异步| Q{查询预演需要读取审批?}
+    Q -->|是| R[返回待批准任务与确认链接]
+    R -->|用户批准| W
+    R -->|拒绝或过期| X[结束预演]
+    Q -->|否| T[返回 job_id 和 dry_run]
+    T --> W[Workflow 执行只读检查]
+    W --> V[通过 job_get 查看预演结果]
+    D -->|否| U[固定目标集合并计算数量和样本]
+    U --> E{需要写入审批?}
+    E -->|需确认| A1{邮件预览需要分段?}
+    A1 -->|否| F[返回待批准任务与确认链接]
+    A1 -->|是| A2[返回 job_id，Workflow 分段准备预览]
+    A2 -->|全部检查通过| A3[通过 job_get 获取确认链接]
+    A3 -->|用户批准| I
     F -->|用户批准| I
-    E -->|可执行| G{预计规模与耗时}
-    G -->|小| H[同步分片]
-    G -->|大| I[持久化 Job + Workflow]
-    H --> J[逐项结果与汇总]
+    E -->|可执行| G{检查执行模式、选择器和预算}
+    G -->|允许同步| H[保存任务并同步执行]
+    G -->|后台执行| I[持久化 Job + Workflow]
+    G -->|显式同步且无法开始| Y[返回 INVALID_ARGUMENT]
+    H -->|需要延期或续跑| I
+    H -->|执行结束| J[逐项结果与汇总]
     I --> K[按账户 / 文件夹 / 后端分片]
     K --> L[检查取消 / 授权 / 幂等记录]
     L --> M[SDK 调用 + 结果对账]
@@ -497,32 +647,113 @@ flowchart TD
     N -->|结束| J
 ```
 
-同步阈值建议初始为显式目标不超过 20 项，预计网络及 CPU 开销在请求预算内；超过阈值或无法确定耗时采用 Workflows。真实阈值由负载测试确定，不能仅用邮件数量判断。
+Outlook 批量目录复制默认在后台逐项预演，查询型预演也在后台执行。任务列表、状态轮询和取消结果都以 `dry_run: true` 标记预演任务。取消时保留已记录的检查结果，尚无结果的项目标为跳过。
+
+指定多个邮件 ID 修改状态、同邮箱移动或复制邮件、永久删除回收站邮件时，预演和审批准备按邮箱批量查询所需的来源目录。Outlook 合并目录名称查询。IMAP 用同一份目录清单匹配本段中的来源名称。多封邮件共用目标目录时，每个邮箱在本段内只需定位一次目标目录，仍逐封判断移动后的可读范围。写入前重新复核当前目录权限，永久删除时还要核对回收站归属。
+
+同邮箱移动、复制、软删除和恢复邮件时，预演和写入审批准备按相同规则核对目标目录的写入权限。无论使用邮件 ID、已保存的选择集还是查询条件，都按实际命中的邮箱核对。按角色指定目标时，各邮箱分别解析自己的目录，混合服务商的选择集也会分段处理，全部通过后才进入写入审批。执行前重新核对权限。Gmail 原生恢复无法预先指定落点，设置了目录写入限制时返回 `UNSUPPORTED_OPERATION`。
+
+Gmail 按固定映射将回收站角色定位到 `TRASH`。移动和软删除按目录 ID 或角色核对写入权限时无需读取标签详情。规则需要按名称匹配时才查询标签名称。
+
+IMAP 普通移动和复制直接按目录 ID 定位目标，收件箱角色对应 `INBOX`。核对写入权限和判断移动后邮件是否变为可读时，两种指定方式使用同一目录 ID。每条权限规则独立匹配。已命中 ID 的规则无需再查询名称，其他规则仍可要求查名。规则中指定的角色仍须核实。
+
+移动邮件时，如果指定了 `source_folder_ids`，每个来源目录都必须属于实际参与移动的源邮箱。预演和写入审批准备会检查已保存选择集或查询结果中每个有效成员的当前引用。每段最多检查 400 个成员，剩余部分由 Workflow 继续检查。全部通过后才能进入写入审批。
+
+按邮件 ID 或已保存的选择集跨邮箱移动时，如果写入需要审批，且核对来源或目标目录时需要续期令牌，`auto` 和 `async` 会先返回 `accepted` 和 `job_id`。Workflow 在后台续期，重新核对目标目录的写入权限，并从首项开始完成来源检查。对已保存的选择集，Workflow 还会核对选择集版本。全部通过后，原任务才会进入 `awaiting_approval`。需要续期时，`sync` 在创建任务前返回 `INVALID_ARGUMENT`。
+
+IMAP 邮件引用包含目录路径，核对来源无需访问邮箱。Outlook 和 Gmail 每批最多查询 20 封邮件的目录归属。Outlook、IMAP 和跨邮箱移动遇到来源不符时返回 `INVALID_ARGUMENT`。Gmail 同邮箱移动按下文的标签规则处理。执行前仍会重新核对来源和权限。
+
+IMAP 软删除会定位回收站。恢复时复用同一份目录清单排除目标兼具回收站角色的情况。服务器标记为 `\NonExistent` 的目标返回 `NOT_FOUND`。仅标记为 `\Noselect` 的实体目录仍可作为写入目标。
+
+包含 IMAP 的同步批次会在首次写入前核算外部请求。每次连接计入两次 DNS 查询和一次连接请求。同邮箱移动、复制、软删除和恢复按邮件引用中的源目录和已知目标 ID 判断是否需要 `LIST`。同一封邮件的读取、移动和目标写入规则可以共用一份含角色声明的目录清单。下一封邮件重新复核。
+
+跨邮箱移动的预算包括源邮件信息和原文读取、两端目录权限复核、目标写入和副本验证、源件删除，以及按邮箱复核返回的邮件引用。IMAP 在删除源件的连接上完成最后一次来源复核。如果写入时已查询目标目录并在当前请求中保存了目录清单和名称，结果复核会复用这些信息。预算仍计入新邮件的归属查询。预计超出预算时，`auto` 在复制第一封邮件前将整批交给 Workflow，`sync` 在创建任务前返回 `INVALID_ARGUMENT`。
+
+跨邮箱移动进入 Workflow 后，每个步骤都会重新核对权限，不能沿用上一步的目录清单。默认 50 次请求预算下，如果有 IMAP 来源，MailCP 会根据各来源和目标的目录规则估算连续执行两步的开销。预计超出预算时，每个实例只处理一步，其余情况仍可处理两步。配置更高的 `WORKFLOW_SUBREQUEST_BUDGET` 后，实例可在预算内继续执行更多步骤。
+
+修改状态、编辑草稿和永久删除回收站邮件时，按每封邮件所需的权限检查计算开销。回复和转发即使没有附件，也会计入原邮件读取、目录权限和发送所需的连接。IMAP 编辑草稿时沿用原目录。指定插入目标或引用原信时，预算按已知目录 ID 判断是否需要查名。保存新草稿时，服务器决定的草稿箱路径在提交时尚未确定，仍为结果复核预留目录查询。返回结果前，按邮箱合并受限引用的归属和目录检查。如果预计整批无法在预算内完成，`auto` 转入后台，`sync` 提前返回 `INVALID_ARGUMENT`。
+
+预演和写入审批准备会检查服务商的目录操作限制。执行时再次读取当前目录信息。
+
+- Outlook 按名称授权时分批查询目录名称。批量移动目录时，预检按请求顺序更新每个邮箱的父子关系。分段检查会沿用前面已通过的移动，因此能识别新形成的循环，也允许先移出子目录再将原父目录移入其中。
+- 免审批批次按邮箱分组。同一邮箱有多项操作时，MailCP 在首次写入前按顺序预检目录移动、Gmail 和 IMAP 目录创建与改名、Gmail 标签创建与改名，以及有名称权限规则的 Outlook 目录改名。仅修改 Gmail 标签颜色时跳过目录预检。预检可以分段完成，不增加审批。同步执行的预算包含预检消耗。
+- 多个目录移向同一目标时，也要核对目录层级和服务商能识别的路径冲突。Gmail 和 Outlook 请求中的目录 ID 已经构成循环时，直接返回 `INVALID_ARGUMENT`，无需查询邮箱。预检通过后，其他客户端仍可能改变目录结构。执行每项移动时会重新核对当前目录层级，已完成的操作不会自动回滚。
+- Gmail 目录名中的 `/` 表示层级。用 `folder_create` 建子目录时请单独传入 `parent_id`，用 `folder_update` 改名时只传入新名称。`tag_create` 和 `tag_update` 可以指定完整标签路径。预检按邮箱读取标签清单，检查创建、改名和移动后的路径冲突。改名或移动的标签树最多包含 20 个标签，包含根标签。
+- IMAP 预检按邮箱共用目录清单。创建和移动时使用目标父目录的分隔符，改名和检查子目录时使用源目录的分隔符。例如，收件箱使用 `.`，而 `Shared` 使用 `/` 时，在后者下创建 `New` 的路径为 `Shared/New`。顶层的 `INBOX` 不区分大小写，允许使用 `Project.Inbox` 这样的子目录路径。
+- 同批创建 IMAP 父子目录时，将父目录排在子目录之前。子目录的 `parent_id` 仍需传入有效的目录引用。例如，已取得占位目录 `Archive` 的 ID 时，可先创建 `Archive`，再用该 ID 创建子目录 `New`。预检会替换同路径的占位记录，保留已有子目录。若 `Archive.Old` 已存在，重复创建它仍返回 `CONFLICT`。
+- 批量创建目录时，只要直接父目录原本就能容纳子目录，祖先目录创建失败也不会阻止当前操作。例如，若 `Archive.Old` 已存在且允许创建子目录，即使创建 `Archive` 失败，仍会尝试创建 `Archive.Old.New`。如果必须先创建直接父目录，创建失败后依赖它的子目录会跳过。
+- IMAP 叶目录可移到使用不同分隔符的父目录下，原名称不能包含目标分隔符。若无法确定分隔符、客户端会改写指定路径，或带有子目录的整棵树需要跨分隔符移动，MailCP 会在写入前返回 `UNSUPPORTED_OPERATION`。预检中实体目录覆盖同路径的占位记录时，保留已有的子目录。
+- 创建或移动目录覆盖占位路径时，预检使用目标父目录的分隔符构造路径，再按占位容器原有的分隔符和 `\NoInferiors` 标记判断后续操作。例如，个人目录使用 `.`，而 `Shared` 容器使用 `/`，在根目录创建 `Shared` 后，子目录 `Old` 的路径仍为 `Shared/Old`。若该路径已被可打开的目录占用，整批在写入前返回 `CONFLICT`。
+- 若服务器列出的占位路径与请求指定的父目录或名称不符，创建、改名和移动都会返回 `UNSUPPORTED_OPERATION`。例如，服务器已将 `Shared/Old` 列为 `Shared` 下的占位目录时，请指定父目录 `Shared` 并使用名称 `Old`。直接把 `Shared/Old` 当作根目录下的名称会指向不同的层级。
+- 移动或重命名 IMAP 目录树时，预检会逐层检查迁移后需要容纳子目录的目标路径。即使源目录清单将中间节点标为 `\Noselect`、`\NonExistent` 或省略该节点，只要已知有子目录将落在禁止下级目录的路径下，整批就会在写入前返回 `UNSUPPORTED_OPERATION`。
+- 预检按完整路径合并重叠的子目录记录。可打开的目录优先，其次是已存在的 `\Noselect` 容器，最后是 `\NonExistent` 占位记录。两个已存在的容器重叠时，任何一方声明的 `\NoInferiors` 都会阻止后续操作向该路径移入子目录。
+- IMAP 标记 `\Noselect` 的现有目录可以作为父目录，但不能打开读取邮件。`\NoInferiors` 表示不能在该目录下创建或移入子目录，`\HasNoChildren` 只表示当前没有子目录。服务端已声明 `\HasChildren` 时，即使清单未列出具体子目录，也不能按空目录删除。[IMAP LIST 属性](https://www.rfc-editor.org/rfc/rfc9051.html#section-7.3.1)
+- IMAP 批量改名或移动时，预检按顺序更新目录及其子目录的路径。移出最后一个已列出的子目录后，预检允许将原父目录移到使用不同分隔符的目录下。如果服务器声明 `\HasChildren` 却未列出具体子目录，预检仍会拒绝跨分隔符移动。改名或移动覆盖这样的占位路径后，后续操作也会保留该路径的子目录状态，不能再把它迁到禁止子目录的目标路径。实际写入前重新查询目录清单。
+- 后续 IMAP 操作引用已失效的源路径或目标父路径时，返回 `NOT_FOUND`。例如，要同时修改 `Work.Child` 和 `Work` 的名称，请先改子目录。删除前还会逐项检查邮件数量和子目录。
+- IMAP 和 Gmail 预检发现目标路径已被占用时返回 `CONFLICT`。同一批次可以复用前面已腾出的路径，也可以在不同父目录下使用相同名称。批量创建时，同一邮箱下完全重复的目标会在提交时直接报错。IMAP 写入前还会重新检查目标路径及随目录迁移的子目录路径。
+- 同一邮箱的目录创建、改名、移动和标签创建、更新按请求顺序执行。例如，先将 A 改名为 C，再将 B 改名为 A。若第一项因令牌续期转入后台，第二项会等待第一项结束。等待重试期间，后台仍可处理其他邮箱。
+- IMAP 以路径定位目录。同一邮箱批量创建、改名或移动目录时，预检会为每项记录它依赖的前序操作。若任务缺少该项记录，执行时返回 `CONFLICT`，请核对目录后重新提交。创建、改名、移动或删除没有收到确认，或回执路径与请求不符时，该项记为 `UNKNOWN_OUTCOME`。
+- 若前项失败、结果未知或已跳过，依赖它腾出或占用路径的操作会标为 `skipped`，错误码为 `STALE_REFERENCE`。无关项继续执行。例如，依次将 A 改名为 Spare、B 改名为 A、A 改名为 Final 时，若第一项失败，后两项都会跳过。即使通过 `job_retry` 重试第一项成功，后两项仍保持跳过，任务状态为 `partial_failed`。请核对当前目录后单独提交仍需执行的操作。
+
+Outlook 目录改名按每一项权限的实际授权结果比较改名前后的变化。如果服务端未声明规则中的某个目录角色，对应权限在白名单和黑名单模式下都保持关闭。该权限不会单独阻止改名，其他权限仍分别检查。同一邮箱的同一权限项在一段预检内共用角色查询结果，包括角色缺失的结果。执行改名时重新核对。
+
+上述预检在单次请求内无法完成时，`auto` 和 `async` 返回 `accepted` 和 `job_id`，由 Workflow 从第一项未检查完的操作继续。显式指定 `sync` 时返回 `INVALID_ARGUMENT`。需要审批时，全部预检通过后才生成审批。
+
+批量撰写邮件的审批和预演按邮箱合并附件查询。同一批次中重复引用同一附件时，每封邮件仍按输入顺序显示自己的附件。Gmail 按来源邮件读取附件清单，Outlook 批量读取附件 ID 和名称。IMAP 在同一预览段内共用连接，写入时同一封邮件的多个附件也共用一条读取连接。附件按目录和 UIDVALIDITY 分组读取，再按请求顺序组装。每次建立连接都计入两次 DNS 查询和一次套接字连接。
+
+批量新建、回复、转发和发送已有草稿时，MailCP 根据服务商、操作类型、目录权限和附件引用估算预览请求数。无附件且没有目录限制的 Outlook 回复，每封只需读取一次原信。Gmail 原信标签复核、查找草稿和读取附件清单时的额外请求都计入预算。需要分段时，`auto` 和 `async` 返回 `accepted` 和 `job_id`，由 Workflow 从第一封未检查完的邮件继续。`sync` 在发现预算不足时返回 `INVALID_ARGUMENT`。每段的审批明细、草稿版本和发件人信息加密保存。
+
+需要审批的 Outlook 转发在提交发送请求时固定 MIME 快照，整个批次受单次请求预算限制。取得原信附件清单后，MailCP 按每组最多 20 个附件核算下载请求，并为原信版本复核预留额度。Graph 未随详情返回文件内容时，单独下载文件也计入预算。
+
+转发预演按相同规则校验附件总量和最终编码后的请求大小，不保存 MIME 快照。预演过程中发现剩余额度不足时，`auto` 和 `async` 保留已检查完的进度，从第一封未完成的邮件继续。单封转发所需请求超出整段预算时返回 `SEARCH_INCOMPLETE`。
+
+所有同步批量写入都在创建任务前核算 D1 查询预算。预算包括任务管理、幂等检查、凭据读取、逐项授权、邮箱额度和结果保存。草稿发件名查询、附件读取和跨邮箱移动按各自的操作成本计入。普通显式批次在 `auto` 下最多同步执行 3 项。提交时预计预算不足或凭据需要续期时，`auto` 交给 Workflow，`sync` 在修改邮箱前返回 `INVALID_ARGUMENT`。批量替换或清空多封草稿的附件时，只要涉及 Outlook，就使用异步执行，每步处理一封草稿。
+
+同步发送或编辑 Gmail 草稿时，每个邮箱最多预留 10 次草稿列表请求，每封另计元数据、原始 MIME 和写入各一次。同一批次按邮箱复用草稿 ID 映射，写入前逐封核对原文对应的邮件 ID。读取阶段遇到 503 时，该项可通过 `job_retry` 重试。投递请求发出后遇到 503 时，该项标记为 `UNKNOWN_OUTCOME`，需先核实投递结果。
+
+Outlook 在读取草稿附件清单或固定待复制的目录树后，按后续每次 Graph 请求都需要查询冷却状态估算开销，并为记录限流预留一次 D1 查询。目录复制计入创建目录、批量复制邮件和复核目录名称的请求。
+
+引用附件时，每个写入项共用一次邮箱读取额度预留。同步预算分别核算 D1 调用和外部请求。Gmail 按不同来源邮件数估算邮件结构读取次数，Outlook 按批次估算附件元数据读取次数并预留限流检查。两者都按附件数预留内容下载请求。
+
+若配置了目录读取范围，MailCP 在读取前后逐封核对来源邮件的目录权限。Gmail 和 Outlook 按来源邮件合并复核请求。Gmail 同一封邮件的多个附件共用一次邮件结构读取，每轮复核最多读取一次标签列表。IMAP 在同一条连接上按来源目录分组读取，按名称或角色授权时，下载前后各取一次目录清单。任一来源失去读取权限，操作会在写入前停止。
+
+账号和客户端的目录规则分别判断。每条规则先匹配目录 ID 和已解析的角色，只有仍需按名称判断的目录才查询当前名称。Gmail 邮件的任一标签已满足全部读取白名单时，省略其余标签的白名单名称查询。黑名单仍检查这封邮件的所有标签。跨邮箱移动在删除源件前同时复核读取和永久删除规则。Outlook 复制目录时，按实际需要刷新名称的目录预留请求额度，并在写入前复核对应的来源和目标。
+
+替换 Outlook 草稿附件时，MailCP 批量读取引用的文件。上传和删除分别分组，每组最多 20 项，组内按顺序执行并逐项核对响应。所有新附件上传成功后才开始删除旧附件。省略 `attachments` 会保留原附件，传入空数组会清空附件。
+
+草稿首次写入前，MailCP 按一次字段更新和实际的上传、删除组数检查剩余额度。Workflow 分别统计本步已用的 D1 调用和 Graph 请求，并为凭据续期、任务结果写回和后继实例调度预留额度。
+
+同步请求的剩余预算不足时，当前项在首次修改前交给 Workflow，尝试次数保持不变。单项操作超过后台步骤的安全预算时，在写入前返回 `SEARCH_INCOMPLETE`。如果 Graph 已完成部分写入后才发生上游故障，任务会记录 `PARTIAL_FAILURE`，需要核对邮箱现状后再处理。
 
 | 后端 | 批量策略 |
 |---|---|
-| Gmail | `batchModify` 单次至多 1,000 个 ID；软删除走 `trash`；`batchDelete` 仅用于已授权的永久删除。[4][7] |
+| Gmail | 批量更新标志使用 `batchModify`，软删除使用 `trash`，永久删除逐封调用 `messages.delete`。[4][7] |
 | Graph | SDK JSON batch 每组至多 20 个请求，分别解析子响应及 429/Retry-After。[8] |
-| IMAP | 按账户、文件夹及 UIDVALIDITY 分组，压缩 UID 集合后调用 flags/move/copy；避免不受控的全目录 EXPUNGE。[5] |
-| SMTP | 同一执行步骤内复用 Nodemailer 连接，逐封投递；不将 SMTP PIPELINING 等同于原子批量发送。 |
+| IMAP | 批量更新标志按账户、目录和 UIDVALIDITY 分组，移动和复制逐封执行。[5] |
+| SMTP | 每封邮件单独创建 Nodemailer 传输实例，投递结束或检查失败后关闭。 |
 
 分片大小同时受服务商限流、Worker 内存、子请求与 Workflow step 状态限制约束。Workflow 步骤仅传递任务 ID/分片编号/少量计数，详情落 D1（或受控 R2）。不把全部邮件 ID 塞入单一步骤返回值。[9]
 
 ### 7.4 Job 状态与结果
 
+每小时维护最多检查 30 个停滞任务。恢复时按实际 D1 调用量推进，为保存检查位置和清理下载文件预留额度。剩余额度不足以处理下一项时，下轮从该项继续。
+
+`job_get` 按邮箱合并任务明细和已审批结果中的邮件引用，按当前读取权限复核。没有读取权限的引用会被隐藏。启用目录读取限制时，MailCP 向上游核对邮件所在目录，并隐藏已删除邮件的引用。未启用目录读取限制时，MailCP 保留历史引用，不向上游确认邮件是否仍存在。某个邮箱暂时无法复核时，`warnings` 标明受影响的邮箱，其他邮箱的可见结果仍会返回。
+
 ```ts
-type JobState = 'queued' | 'running' | 'cancel_requested' | 'cancelled'
+type JobState = 'awaiting_approval' | 'queued' | 'running' | 'cancel_requested' | 'cancelled'
   | 'completed' | 'partial_failed' | 'failed';
 interface Job {
   id: string;
   operation: string;
   state: JobState;
   phase: 'selecting' | 'executing' | 'reconciling' | 'finished';
+  dry_run?: true;
   total?: number;
-  succeeded: number;
-  failed: number;
-  skipped: number;
-  unknown: number;
+  succeeded?: number;
+  failed?: number;
+  skipped?: number;
+  unknown?: number;
   created_at: string;
   updated_at: string;
 }
@@ -530,7 +761,11 @@ interface Job {
 
 任务取消只影响未执行操作，不保证回滚。任务重试只包含已知可安全重试的成员；对于发送、插入、复制等非幂等动作，如果服务商响应丢失，标记 `UNKNOWN_OUTCOME` 并优先对账，禁止盲目重新提交。幂等键按用户、操作和请求规范化哈希绑定，同键不同内容返回冲突。不可声称跨外部服务 exactly-once 或事务原子性。
 
-任务执行前及每一分片开始时重新检查 grant、账户有效性和授权版本；用户撤销后停止继续执行。服务商 429/临时 5xx 采用有上限的指数退避和 jitter；认证失败触发一次受控刷新，仍失败则要求重新授权。已成功成员不会因同批其他失败被自动重试。
+执行任务及开始每个分片时，MailCP 复核客户端授权、账号状态和授权版本。发现撤权后停止后续操作。邮箱处于冷却期时，任务延期且不增加尝试次数。写入项收到限流响应后按服务商的等待时间和指数退避重试，并加入随机延迟。临时上游故障仅在能确定重试安全的环节自动重试。其余明确未执行且可重试的失败项可通过 `job_retry` 重新排队。已成功或结果未知的项不自动重试。
+
+IMAP 在发出写入命令前查询目录、检查目录是否为空、打开源目录或读取邮件时，临时服务故障返回 `UPSTREAM_UNAVAILABLE`。这些失败项可以通过 `job_retry` 重试。首次写入没有收到确认，或写入后无法复核标记时，任务项记录 `UNKNOWN_OUTCOME`。跨目录批量修改标记时，各目录分别判断写入是否已开始。写入前已确认不存在的邮件保留 `NOT_FOUND`。
+
+IMAP 替换草稿时先保存新稿，再删除原稿。服务器确认保存后，如果没有返回独立的新稿 ID，或目录的 `UIDVALIDITY` 已改变，MailCP 会停止删除。此时以及删除原稿未获确认时，任务项记录 `PARTIAL_FAILURE`，并在权限允许时返回已确认的新稿 ID。分两步修改标记时，如果服务器接受了添加命令却未确认移除命令，也记录 `PARTIAL_FAILURE`。这些任务项的状态为 `unknown`，不会通过 `job_retry` 重放。
 
 ## 8. 双层 OAuth 与身份管理
 
@@ -599,8 +834,7 @@ MailCP 自行签发 MCP 客户端 OAuth 令牌。资源服务器校验 token aud
 | `mail.copy` | 创建邮件副本 |
 | `mail.send` | 实际发送、回复、转发 |
 | `mail.modify` | 修改状态、标签、类别 |
-| `mail.move` | 移动和归档 |
-| `mail.delete` | 软删除 |
+| `mail.move` | 同邮箱移动、归档和软删除（移入回收站） |
 | `folder.read` | 查看目录和分类定义 |
 | `folder.manage` | 管理目录 |
 | `tag.manage` | 管理标签和类别定义 |
@@ -615,11 +849,14 @@ MailCP 自行签发 MCP 客户端 OAuth 令牌。资源服务器校验 token aud
 
 账号权限对已有客户端授权和后台任务生效。显示名称用于账号列表和 `account_get`。发件名称用于 MailCP 撰写的邮件。Gmail 发件别名通过 SendAs 验证，Outlook 发件别名须出现在 Exchange 邮箱的 `proxyAddresses` 中。IMAP/SMTP 的发件别名由账号所有者配置，并受 SMTP 服务器的发件权限约束。[Gmail SendAs](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs) · [Microsoft Graph User](https://learn.microsoft.com/graph/api/resources/user#mail-and-proxyaddresses-properties)
 
-- Gmail 按所选设置申请所需权限，并申请 `openid email profile` 验证邮箱身份。启用「移动邮件」或「永久删除」时，申请支持跨邮箱移出和永久删除的 `https://mail.google.com/`。具体允许的操作仍受 MailCP 权限限制。[Gmail OAuth scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+- Gmail 按所选设置申请所需权限，并申请 `openid email profile` 验证邮箱身份。仅开启插入时，申请 `gmail.insert` 和目录访问所需的 `gmail.labels`。普通移动使用 `gmail.modify`，启用永久删除才申请完整权限 `https://mail.google.com/`。跨邮箱移出需要源邮箱具备永久删除权限。[Gmail OAuth scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
 - Outlook 申请 `User.Read` 和 `offline_access`。只读使用 `Mail.Read`，写入使用 `Mail.ReadWrite` 和类别管理所需的 `MailboxSettings.ReadWrite`，发件使用 `Mail.Send`。公开客户端以设备码发起授权，并按微软设备码示例请求 `openid` 和 `profile`。Worker 使用浏览器会话保存一次性加密事务，完成连接时轮询微软令牌端点，按服务商元数据验证返回的 ID Token，并通过 Graph 核对邮箱身份。Web 客户端使用授权码和 PKCE。管理员策略可能限制授权。[微软设备码授权](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code) · [Microsoft Graph 权限](https://learn.microsoft.com/en-us/graph/permissions-reference)
 - IMAP/SMTP 支持服务商允许的应用密码或 OAuth2/XOAUTH2。绑定时验证连接、认证、TLS 和实际能力，配置 SMTP 后启用发件。
 
 已有账号启用原凭据未获准的能力时，需要向服务商重新授权。
+
+当 Gmail 设置使用专用的 `gmail.insert` 时，凭据的 Gmail Scope 必须在这些设置所需的范围内。保存设置时发现旧凭据仍有 `gmail.modify` 等额外 Scope，会进入 Google 重新授权流程。已保存的账号会在下次使用凭据或续期前执行同样的检查。发现额外 Scope 时，Worker 会把账号标记为需要重新授权并返回 `REAUTH_REQUIRED`。Google 重新授权成功后，Worker 替换原凭据。
+
 - Refresh Token 只存储在服务端。凭据表的原子账户租约协调刷新，revision 比较交换保存轮换后的 token。解绑时撤销本地账户授权、销毁密文，并在服务商支持时尝试撤销上游 token。重连后需重新同意账户授权。
 - Google Gmail 多个权限属于 restricted scopes，公开应用涉及 OAuth 验证及可能的安全评估；个人开发与公开服务分开评估。这是发布前置条件，不是 SDK 能解决的问题。[11]
 
@@ -638,29 +875,52 @@ MailCP 自行签发 MCP 客户端 OAuth 令牌。资源服务器校验 token aud
 
 ### 9.2 D1 逻辑表
 
-| 表 | 关键字段与约束 |
-|---|---|
-| `users` | id, identity_issuer, identity_subject, status, created_at；issuer+subject 唯一 |
-| `accounts` | id, user_id, provider, address, config_json, status, capability_json, auth_version |
-| `credentials` | account_id, kind, ciphertext, nonce, key_version, expires_at, revision |
-| `grants` | id, user_id, oauth_grant_ref, status, version, revoked_at |
-| `grant_accounts` | grant_id, account_id, scope；唯一组合、所有权检查 |
-| `selections` | id, user_id, grant_id, resource_type, query_hash, status, complete, member_count, expires_at |
-| `selection_members` | selection_id, ordinal, original_ref, current_ref, status；成员去重 |
-| `jobs` | id, user_id, grant_id, selection_id, action, sealed, state, phase, counters, workflow_id, awaiting_approval, approval_review, approved_result |
-| `job_items` | job_id, item_key, status, attempts, error_code, resulting_ref, next_retry_at |
-| `idempotency` | user_id, key, request_hash, state, result_ref, expires_at |
-| `trash_origins` | account_id, message_ref, original_folder_ref, removed_at, expires_at（可选） |
-| `attachment_resources` | id, user_id, account_id, source_ref, job_id, stored_at, expires_at, retained_until |
-| `audit_events` | id, user_id, grant_id, account_id, action, target_count, outcome, trace_id, timestamp |
+下表列出各表的字段。字段类型、约束、索引和触发器见 [schema.sql](../schema.sql)。
 
-所有业务对象以 user_id/账户边界进行所有权检查，建立适当组合索引；授权的存储和 OAuth Provider 库内部状态表/KV namespace 分离，不手写替代 Token 存储实现。任务结果和审计不要持久化完整邮件正文、附件内容、收件地址列表或敏感搜索语句；确需持久化任务 payload 时，加密并限期删除。
+| 表 | 字段与部分约束 |
+|---|---|
+| `users` | id, identity_issuer, identity_subject, status, created_at, identity_display_name。identity_issuer 与 identity_subject 的组合唯一 |
+| `accounts` | id, user_id, provider, external_key, address, display_name, config_json, status, auth_version, created_at, settings_json, settings_updated_at。user_id、provider 与 external_key 的组合唯一 |
+| `credentials` | account_id, kind, sealed, expires_at, revision, lease_id, lease_until |
+| `grants` | id, user_id, oauth_grant_ref, client_id, version, created_at, revoked_at, client_name, permission_revision, future_account_scopes, permission_defaults, future_owner_scopes, folder_policy, permissions_updated_at, oauth_missing_at, oauth_resource, oauth_connected_at |
+| `grant_accounts` | grant_id, account_id, user_id, scope, owner_added, inherits_global |
+| `sessions` | id, user_id, csrf, expires_at |
+| `browser_flows` | id, purpose, browser, sealed, expires_at |
+| `imap_tag_catalogs` | id, query_key, observed_at, expires_at |
+| `mail_page_history` | id, parent, hashes, expires_at |
+| `mail_page_paths` | head, blocks |
+| `mail_page_members` | digest, block_id |
+| `imap_tag_snapshots` | id, sealed, expires_at |
+| `selections` | id, user_id, grant_id, grant_version, permission_revision, resource_type, query_hash, status, complete, capped, member_count, revision, expires_at, read_filtered |
+| `selection_accounts` | selection_id, account_id, auth_version |
+| `selection_members` | selection_id, ordinal, account_id, original_ref, current_ref, status。按 selection_id 和 original_ref 去重 |
+| `jobs` | id, user_id, grant_id, grant_version, selection_id, action, sealed, state, phase, total, succeeded, failed, skipped, unknown, workflow_id, result_json, created_at, updated_at, awaiting_approval, approval_review, approved_result, oauth_scopes, approval_expires_at, result_scope |
+| `job_items` | job_id, ordinal, account_id, input_index, target_ref, status, attempts, error_code, resulting_ref, result_json, next_retry_at |
+| `job_recovery_cursor` | id, after_updated_at, after_job_id |
+| `idempotency` | user_id, key, request_hash, result_ref, expires_at |
+| `attachment_resources` | id, user_id, account_id, grant_id, name, mime_type, size, purpose, source_ref, account_version, job_id, stored_at, retained_until |
+| `attachment_cleanup` | id, after_key, job_after_key |
+| `attachment_deletions` | object_key, ready |
+| `audit_events` | id, user_id, grant_id, action, target_count, outcome, trace_id, timestamp |
+| `rate_windows` | key, window, count |
+| `outlook_mailbox_state` | account_id, folder_version, folder_directory, folder_expires_at, folder_lease, folder_lease_until, retry_at |
+| `outlook_write_cooldowns` | account_id, retry_at |
+
+MailCP 按用户、客户端授权和邮箱检查数据归属。D1 中的授权记录与 OAuth Provider 维护的 KV 令牌状态分开存储。任务请求加密保存在 `jobs.sealed`。获批的读取结果可能包含正文或地址，MailCP 将其加密保存在 `jobs.approved_result`，取回时复核当前权限。审计表仅记录操作摘要。
 
 ### 9.3 保留策略（建议初始值）
 
-游标有效期为 15 分钟。选择集保留 24 小时，活动任务可续期。待审批任务在进入待审批状态 7 天后到期。任务明细保留 30 天，审计摘要保留 90 天。配置备份仅保存加密凭据。注销或解绑时按部署方隐私政策和服务商要求清理记录。
+普通游标有效期为 15 分钟。Workflow 生成的邮件列表、邮件搜索、目录列表、标签列表和附件列表分页游标有效期为 24 小时。任务明细保留 30 天，审计摘要保留 90 天。配置备份仅保存加密凭据。注销或解绑时按部署方隐私政策和服务商要求清理记录。
 
-待审批任务从进入待审批状态起保留 7 天供用户决定。临时附件和原始邮件导出自写入起保留 24 小时，任务关联文件的留存上限为 7 天。下载链接使用文件的留存截止时间，每次打开时校验所有者会话及当前读取权限。留存期内可通过 `job_get` 获取获准读取的任务结果及其下载链接。Worker 定期清理到期文件，R2 对普通文件与任务文件分别设置 1 天和 7 天的过期规则。[R2 生命周期](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+新建选择集时可用 `ttl` 请求 60 至 86,400 秒的有效期，默认 24 小时。审批页按秒列出请求的有效期，活动任务可延长实际留存时间。通过 `selection_create` 引用已有选择集时只读取首页，审批页不显示新期限。
+
+列表和搜索的签名游标最多 24,000 个字符。跨目录和当前拆页的去重记录合计超过 180 条，或带有摘要的游标位置数据超过 17,000 字节时，MailCP 将已返回邮件 ID 的 HMAC 摘要分别分块暂存到 D1。表中不保存邮件原文或原始 ID。
+
+每个区块只登记本次追加的摘要，每条摘要在 `mail_page_members` 中占一行。续页按本页候选摘要查索引，再用 `mail_page_paths` 核对命中的区块是否属于当前游标。重复使用同一游标产生的不同分支互不影响。选择集构建仍使用选择集成员索引去重。
+
+签发续页游标时，即使本页只跳过了不可用目录，也要保证所引用的区块能覆盖 24 小时游标期和 7 天审批期。续期时另加 1 小时余量，避免短时间内重复写入。定时维护从没有后继引用的过期区块开始清理，连同对应的路径和摘要索引一起删除。续页所需的区块或路径缺失时返回 `CURSOR_EXPIRED`。
+
+待审批任务从进入待审批状态起最多等待 7 天。Outlook 转发的审批还须在 MIME 快照到期前至少 5 分钟完成。临时附件和原始邮件导出自写入起保留 24 小时，任务关联文件的留存上限为 7 天。下载链接沿用文件的留存截止时间。Worker 打开 R2 对象后，在交付内容前复核所有者会话、客户端授权、当前读取权限、文件登记和截止时间。留存期内可通过 `job_get` 获取获准读取的任务结果及其下载链接。Worker 定期清理到期文件，R2 对普通文件与任务文件分别设置 1 天和 7 天的过期规则。[R2 生命周期](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
 
 ## 10. 安全设计
 
@@ -668,8 +928,9 @@ MailCP 自行签发 MCP 客户端 OAuth 令牌。资源服务器校验 token aud
 
 - 每条凭据采用 AES-256-GCM，使用随机唯一 nonce；AAD 绑定 user_id、account_id、credential kind 和 schema version。Secrets 中保存主密钥或版本化密钥，支持轮换与旧版本解密迁移；禁止静态 IV。
 - 上游 token、密码、OAuth verifier、Cookie、签名 URL 不进入日志和工具结果。对服务商错误进行脱敏，保留内部 trace_id。
-- 用户绑定自定义 IMAP/SMTP 主机可能构成 SSRF：限制目标协议、端口、主机格式，拒绝 loopback、私有、链路本地、保留地址及已知内部服务；考虑 IPv6、DNS rebinding 及重定向。优先允许已知服务商或管理者明确准入的自建域名。不能证明网络目的地安全时拒绝连接；依赖 Workers 网络限制只是额外防护，不是完整策略。
-- TLS 必须验证服务端证书和主机名；禁止 `rejectUnauthorized: false`。管理页面启用安全 Cookie、CSRF 防护、严格 redirect 校验和 CSP。每用户/每账户/每客户端执行限流。
+- IMAP 和 SMTP 在连接前检查主机名、端口和 DNS 解析结果。无可用地址或结果中含非公网单播地址时拒绝连接。实际连接使用主机名并校验证书，未固定到预检返回的 IP。预检与连接期间的 DNS 变化仍受部署环境出站策略约束。
+- TLS 必须验证服务端证书和主机名，禁止 `rejectUnauthorized: false`。管理页面启用安全 Cookie、CSRF 防护、严格的重定向校验和 CSP。
+- MCP 入口按分钟限流，每个用户最多 300 次请求，每份客户端授权最多 180 次请求。邮箱读写另行计量，每个邮箱每分钟最多使用 120 个读取单位和 90 个写入单位。批量操作按预留的读写单位计数。
 
 ### 10.2 邮件提示词注入
 
@@ -679,9 +940,9 @@ MailCP 自行签发 MCP 客户端 OAuth 令牌。资源服务器校验 token aud
 
 ### 10.3 高风险操作确认
 
-需要审批的请求以 `awaiting_approval` 状态保存，响应包含 `job_id` 和 `confirmation_required.url`。原始请求和预览加密保存。确认页通过会话校验用户身份。
+需要审批时，预览已完成的请求直接返回 `confirmation_required`、`job_id` 和 `confirmation_required.url`。预览需要分段时，提交请求先返回 `accepted` 和 `job_id`。客户端用 `job_get` 查询进度，任务进入 `awaiting_approval` 后从 `confirmation_required.url` 获取确认链接。原始请求和预览加密保存。确认页通过会话校验用户身份。
 
-审批决定以原子状态变更记录。执行时核对授权版本、冻结目标和草稿快照。批量任务检查撤销和取消。
+审批决定以原子状态变更记录。读取账号配置时，MailCP 核对该邮箱的授权版本与本次请求取得审批规则时的版本。若已连接的目标邮箱在两次读取之间变更授权，请求返回 `PERMISSION_DENIED`，重新提交后按当前规则判断是否需要确认。执行时核对授权版本、冻结目标和草稿快照。批量任务检查撤销和取消。
 
 ## 11. 后端能力矩阵
 
@@ -690,22 +951,24 @@ MailCP 自行签发 MCP 客户端 OAuth 令牌。资源服务器校验 token aud
 | 查询/读取 | 原生 q/列表/详情 | 原生列表/filter/search，有限制 | SEARCH/FETCH，扩展决定能力 |
 | 目录层级 | 标签路径映射 | 原生文件夹 | 原生 mailbox 层级 |
 | 目录创建/重命名 | 自定义标签 | 原生 | 原生 |
-| 目录移动/复制 | 移动可做有界标签层级映射；复制无等价 | 原生支持情况按 SDK/服务核实 | 重命名/移动；复制目录非标准，默认不支持 |
+| 目录移动/复制 | 移动可做有界标签层级映射；复制无等价 | 支持移动和复制，目录规则要求逐项核验时按清单复制 | 重命名/移动；复制目录非标准，默认不支持 |
 | 邮件移动 | 移除明确来源标签并添加目标标签 | 原生 | MOVE 或安全 fallback |
 | 邮件复制 | 无独立副本语义，默认不支持 | 原生 | COPY |
 | 标签 | 原生 | 无独立标签语义 | 自定义 keyword，取决于 PERMANENTFLAGS |
 | 类别 | 系统 CATEGORY_*（非任意自定义） | master categories / message categories | 非标准，默认不支持 |
-| 星标 | STARRED | 不等同于 follow-up flag；默认不支持独立星标 | Flagged（与跟进标记同一物理位时公开别名关系） |
+| 星标 | `is_starred` 对应 STARRED | 仅支持 `is_flagged` | `is_starred` 和 `is_flagged` 对应同一标记，同时指定时值须一致 |
 | 已读/未读 | UNREAD | isRead | Seen |
-| 跟进/重要性 | IMPORTANT 等，语义不同 | flag / importance | 视标记及头字段而定 |
+| 跟进/重要性 | 不支持独立跟进标记。重要性可设为 `high` 或 `normal` | flag / importance | 可更改跟进标记，不能修改重要性 |
 | 回复/转发 | SDK send/draft + MIME/Thread | 原生回复与转发 | Nodemailer 构造及 SMTP |
 | 草稿 | Draft API 内部映射 | 原生 | APPEND Drafts + Draft flag |
-| 直接插入非草稿 | insert | 稳定版不依赖该能力；Beta 另行评估 | APPEND |
-| 软删除/恢复 | trash/untrash | Deleted Items / move | Trash + MOVE（若支持） |
-| 永久删除 | delete/batchDelete | 受服务及保留策略约束 | 限定 UID expunge（若安全支持） |
+| 直接插入非草稿 | insert，支持收件箱、垃圾邮件、回收站、归档和自定义标签 | 不支持 | APPEND |
+| 软删除/恢复 | trash/untrash | Deleted Items / move | 回收站与原生 MOVE，或 UIDPLUS 下的复制和按 UID 清除 |
+| 永久删除 | 逐封调用 delete | permanentDelete | 服务端支持时按 UID 清除 |
 | 线程/关联 | Thread ID | Conversation ID | 服务端扩展或邮件头 |
 
-Gmail 在多个标签中展示同一邮件并不意味着多份副本；`message_move` 必须明确来源目录或来源标签集合，保留无关分类。Graph 的搜索、不可变 ID、邮箱规则及分页能力按官方 API 行为实现。[3][4][6][12] IMAP 能力在每次连接时根据 CAPABILITY、SPECIAL-USE、PERMANENTFLAGS 等更新；不能将普通 IMAP 自定义 keyword 与 Gmail 标签扩展假定为同一能力。[5]
+Gmail 同一封邮件可同时带有多个标签。同邮箱 `message_move` 通过 `source_folder_ids` 指定来源，移入回收站时可省略。即使未设置目录权限范围，预演和提交写入审批时也会核对来源标签。缺少必填来源时返回 `INVALID_ARGUMENT`，指定的标签已不属于邮件时返回 `STALE_REFERENCE`。执行前会重新读取最新标签。移入收件箱、普通标签或归档时会移除 `SPAM`，归档还会移除 `INBOX`。这些隐含的标签移除也受来源移动权限约束。
+
+Graph 的搜索、不可变 ID、邮箱规则及分页能力按官方 API 行为实现。[3][4][6][12] IMAP 能力在每次连接时根据 CAPABILITY、SPECIAL-USE、PERMANENTFLAGS 等更新。普通 IMAP 自定义 keyword 与 Gmail 标签扩展分别处理。[5]
 
 ## 12. 错误处理和可观测性
 
@@ -720,16 +983,16 @@ Gmail 在多个标签中展示同一邮件并不意味着多份副本；`message
 | `UNSUPPORTED_FILTER` | 后端不能正确执行某查询条件 |
 | `SEARCH_INCOMPLETE` | 受限或截断，不能视为完整集合 |
 | `STALE_REFERENCE` | UIDVALIDITY、移动或草稿替换使引用过期 |
-| `CURSOR_EXPIRED` | 游标过期或查询/授权不一致 |
+| `CURSOR_EXPIRED` | 游标过期、格式无效、查询或授权不一致，或分页位置已经失效 |
 | `CONFIRMATION_REQUIRED` | 必须完成用户确认 |
 | `IDEMPOTENCY_CONFLICT` | 同一键对应不同请求内容 |
 | `RATE_LIMITED` | 限流；返回建议重试时间 |
 | `PAYLOAD_TOO_LARGE` | 超出附件或正文预算 |
 | `UPSTREAM_UNAVAILABLE` | 上游临时错误 |
 | `UNKNOWN_OUTCOME` | 操作可能已经执行，需对账而不是盲重试 |
-| `PARTIAL_FAILURE` | 批量操作部分失败，详见结果或 job_id |
+| `PARTIAL_FAILURE` | 多步操作或批量操作只完成了部分步骤，或后续步骤未获确认。请核对任务结果和邮箱现状。 |
 
-统一 trace_id 贯穿 MCP、授权服务与任务。记录工具名、账户匿名引用、时延、状态、数量、SDK 错误类别与重试次数，不记录正文或凭据。监控查询延迟、成功率、429 比例、refresh 失败率、任务积压、未知结果数量及过期清理异常。结构化审计供用户查询，不将原始邮件作为调试日志。
+MCP 请求和 Workflow 执行步骤分别生成 `trace_id`。客户端使用 `job_id` 跟踪任务进度与结果。MCP 工具日志记录工具名、执行结果、耗时和数量，以及 Graph 请求数、批量子请求数、重试和延期次数、HTTP 状态码分布。排查任务时可用 `trace_id` 关联工具日志和对应的 `audit_events` 记录。
 
 ## 13. 实施计划与验收标准
 
@@ -745,7 +1008,7 @@ Gmail 在多个标签中展示同一邮件并不意味着多份副本；`message
 
 ### P2 — 邮件写入与管理
 
-完成草稿创建/更新/发送、回复/转发、insert、状态修改、移动/复制、目录/分类管理、软删除/恢复与永久删除能力。验证不支持操作显式失败、软删除不触发永久删除、系统标签不误清除、目录破坏性行为需确认、AI 消息不能冒充外部投递。
+完成草稿创建/更新/发送、回复/转发、insert、状态修改、移动/复制、目录/分类管理、软删除/恢复与永久删除能力。验证不支持操作显式失败、软删除不触发永久删除、系统标签不误清除、目录管理遵循配置的审批规则、AI 消息不能冒充外部投递。
 
 ### P3 — 批量与可靠性
 
@@ -753,7 +1016,7 @@ Gmail 在多个标签中展示同一邮件并不意味着多份副本；`message
 
 ### P4 — 公开部署与加固
 
-完成依赖版本锁定、漏洞扫描、Workers 配额/费用评估、监控、隐私政策、Gmail OAuth 合规验证、微软组织策略验证、备份及恢复演练。安全测试覆盖提示词注入、SSRF、越权、令牌泄露、恶意 MIME、超大附件、回收站绕过、确认 token 重放与任务撤销竞态。
+完成依赖版本锁定、漏洞扫描、Workers 配额/费用评估、监控、隐私政策、Gmail OAuth 合规验证、微软组织策略验证、备份及恢复演练。安全测试覆盖提示词注入、SSRF、越权、令牌泄露、恶意 MIME、超大附件、回收站绕过、重复提交审批决定与任务撤销竞态。
 
 **验收条件：** 36 个工具均有 schema、单元测试与权限测试；各后端支持项有真实集成测试，不支持项有明确错误测试；无全量邮箱正文；任何查询/输出有界；大规模写入有固定目标、进度、取消和失败报告；ChatGPT 不获得任何上游凭据；测试结果如实区分通过、失败、未测试、实验性能力。
 
@@ -767,14 +1030,14 @@ Gmail 在多个标签中展示同一邮件并不意味着多份副本；`message
 | ADR-04 批量 | 复用业务工具，公共选择器、Selection 与 Job；无重复 batch 工具 |
 | ADR-05 AI 消息 | `message_create` 的 insert action，独立授权，非真实投递 |
 | ADR-06 OAuth | MailCP 与服务商各自签发令牌。采用 Cloudflare v1 授权与资源接口，执行账号 × scope 授权矩阵。 |
-| ADR-07 异步 | 优先 Workflows；Queues、跨账户迁移、语义索引均不作为基线 |
+| ADR-07 执行方式 | 允许同步执行且预算充足的小批次在当前请求中完成。后台任务使用 Workflows 处理分段、延期和续跑。Queues、整箱迁移和语义索引不在基线范围内。 |
 | ADR-08 接口规模 | 36 个 MCP 工具；能力与权限按实际账户暴露 |
 | ADR-09 项目名称 | MailCP（邮件 MCP Server） |
 | ADR-12 OAuth 客户端与 MCP SDK | Arctic 已弃用，使用支持 Workers Web API 的 OpenID Client。MCP SDK 2.x 拆分了服务端包，采用官方 Web Standard 入口兼容新旧客户端。 |
-| ADR-13 刷新协调 | D1 的账户租约和凭据 revision 在请求和 Workflow 执行之间提供原子协调。上游调用超时短于租约，回包只能提交到仍持有的版本。 |
+| ADR-13 刷新协调 | 在同一请求的执行上下文中，同一账号和授权版本的并发操作共用一次凭据读取和令牌刷新。不同请求和 Workflow 之间通过 D1 账户租约和凭据 revision 协调。上游调用超时短于租约，回包只能提交到仍持有的版本。 |
 | ADR-14 传输兼容 | workerd 对 `redirect: "error"` 返回错误，SDK 请求改用手动重定向并拒绝跨目标请求。SMTP 使用 Nodemailer 自带的自定义 Socket 接口保留验证主机名。 |
 | ADR-15 保留原生语义 | 仅在后端有安全等价操作时开放。Graph Beta MIME 插入关闭。IMAP/Graph 文件夹删除限定空目录。 |
-| ADR-16 单 Worker 与 Cloudflare 登录 | 授权、管理、MCP 和 Workflows 共用一个公开 origin，保留资源 audience 校验。管理端使用 Cloudflare 私有客户端与 PKCE S256，并用已验证的 OpenID subject 限制为单一实例所有者。 |
+| ADR-16 Pages 管理域与 Worker 公共域 | Pages 提供静态管理页和 OAuth 同意页，管理 API 通过服务绑定访问 Worker。Worker 公共域提供 MCP 和 OAuth API，并校验资源 audience。管理端使用 Cloudflare 私有客户端、PKCE S256 和已验证的 OpenID subject 限制为单一实例所有者。 |
 
 尚未完成的真实服务验证、ChatGPT 互操作、服务商能力探测、负载和 OAuth 合规工作见 [实施与验收](IMPLEMENTATION.md#真实环境验收)。默认页长、任务阈值、TTL、D1 表结构和目录操作限制是初始实施参数。Outlook 个人 Graph 账户的直接插入受服务商能力矩阵约束。
 

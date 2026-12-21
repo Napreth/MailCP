@@ -1,7 +1,18 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import { canonical } from "./canonical.ts";
 import { MailcpError, invalid } from "./errors.ts";
+import { maxCursorLength } from "./model.ts";
 
 export const refKinds = ["message", "folder", "tag", "attachment", "thread"] as const;
+export const cursorLifetime = 900_000;
+export const cursorIndex = z.int().nonnegative();
+const cursorEnvelope = z.strictObject({ until: cursorIndex, binding: z.string(), position: z.unknown() });
+
+export function expiredCursor(): never {
+  throw new MailcpError("CURSOR_EXPIRED", "Start again with the same query and a fresh cursor.");
+}
+
 export type RefKind = typeof refKinds[number];
 export interface Ref<K extends RefKind = RefKind> {
   kind: K;
@@ -16,16 +27,6 @@ export function minimumKey(secret: string): Buffer {
   return key;
 }
 
-export function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    const entries = Object.entries(value).filter(([, item]) => item !== undefined);
-    entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
 export class References {
   private readonly key: Buffer;
   private readonly submittedCursor?: { value: string; at: number };
@@ -37,6 +38,12 @@ export class References {
 
   hash(purpose: string, value: unknown): string {
     return this.sign(purpose, canonical(value));
+  }
+
+  // Stream the rendered text directly so large bodies need no additional JSON copy.
+  bodyRevision(id: string, subject: string, type: string, text: string): string {
+    return createHmac("sha256", this.key).update("message-body\0")
+      .update(JSON.stringify([id, subject, type])).update(text).digest("base64url");
   }
 
   id(account: string, kind: RefKind, ...parts: string[]): string {
@@ -57,32 +64,38 @@ export class References {
     return { account: data[0], kind, parts: data.slice(2) };
   }
 
-  cursor(context: unknown, position: unknown, ttl = 900_000): string {
+  cursor(context: unknown, position: unknown, ttl = cursorLifetime): string {
     const payload = Buffer.from(JSON.stringify({ binding: this.hash("binding", context), position, until: Date.now() + ttl })).toString("base64url");
-    return `c1.${payload}.${this.sign("cursor", payload)}`;
-  }
-
-  private cursorData(value: string, at: number) {
-    const [version, payload, signature, trailing] = value.split(".");
-    if (value.length <= 24000 && version === "c1" && trailing === undefined && payload && this.valid("cursor", payload, signature)) {
-      const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as { until: number; binding: string; position: unknown };
-      if (data.until > at) return data;
+    const cursor = `c1.${payload}.${this.sign("cursor", payload)}`;
+    if (cursor.length > maxCursorLength) {
+      throw new MailcpError("PAYLOAD_TOO_LARGE", "The continuation exceeds the cursor limit. Narrow the query.");
     }
+    return cursor;
   }
 
-  checkCursor(value: string, at: number) {
-    if (!this.cursorData(value, at)) throw new MailcpError("CURSOR_EXPIRED", "Start again with the same query and a fresh cursor.");
-  }
-
-  position<T>(value: string | undefined, context: unknown, fallback: T): T {
-    if (!value) return fallback;
-    const data = this.cursorData(value, this.submittedCursor?.value === value ? this.submittedCursor.at : Date.now());
-    if (data?.binding === this.hash("binding", context)) return data.position as T;
-    throw new MailcpError("CURSOR_EXPIRED", "Start again with the same query and a fresh cursor.");
+  position<T>(value: string | undefined, context: unknown, schema: z.ZodType<T>, fallback: T): T;
+  position<T>(value: string | undefined, context: unknown, schema: z.ZodType<T>): T | undefined;
+  position<T>(value: string | undefined, context: unknown, schema: z.ZodType<T>, fallback?: T): T | undefined {
+    if (value === undefined) return fallback;
+    if (value.length > maxCursorLength) expiredCursor();
+    const [version, payload, signature, trailing] = value.split(".");
+    if (version !== "c1" || trailing !== undefined || !payload || !this.valid("cursor", payload, signature)) expiredCursor();
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(Buffer.from(payload, "base64url").toString());
+    } catch {
+      expiredCursor();
+    }
+    const { success, data } = cursorEnvelope.safeParse(decoded);
+    const at = this.submittedCursor?.value === value ? this.submittedCursor.at : Date.now();
+    if (!success || !(data.until > at) || data.binding !== this.hash("binding", context)) expiredCursor();
+    const position = schema.safeParse(data.position);
+    if (!position.success) expiredCursor();
+    return position.data;
   }
 
   private sign(purpose: string, value: string) {
-    return createHmac("sha256", this.key).update(purpose).update("\0").update(value).digest("base64url");
+    return createHmac("sha256", this.key).update(`${purpose}\0${value}`).digest("base64url");
   }
 
   private valid(purpose: string, payload: string, signature?: string) {

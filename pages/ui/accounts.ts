@@ -223,8 +223,7 @@ export function clientAuthorizationsPage(view: BrowserView, grants: ClientAuthor
     </ul>`, "detail");
 }
 
-function permissionDirectories(copy: Messages["client"], prefix: string, group: string, rule?: FolderRule, account?: ConsentAccount,
-  legacyFolders: FolderRule["folders"] = []) {
+function permissionDirectories(copy: Messages["client"], prefix: string, group: string, rule?: FolderRule, account?: ConsentAccount) {
   return html`<div class="permission-directories" data-folder-rule ${rule ? "" : "hidden"}>
     <div class="permission-shared-folders" data-portable-folders>
     <div class="permission-role-options" role="group" aria-label="${copy.standardFolders}">
@@ -238,14 +237,8 @@ function permissionDirectories(copy: Messages["client"], prefix: string, group: 
       <small data-folder-name-status aria-live="polite"></small>
     </div>
     <ul class="permission-folder-chips" data-folder-name-chips hidden></ul>
-    ${!account && rule?.folders.length ? html`<div class="permission-folder-legacy" data-folder-legacy-note>
-      <input type="hidden" name="${prefix}legacy_${group}" value="on" data-folder-legacy>
-      <small>${copy.legacyFolders}</small>
-      <button type="button" data-clear-legacy>${copy.clearLegacyFolders}</button>
-    </div>` : ""}
     </div>
-    ${account ? html`<div class="permission-folder-rule" data-folder-account="${account.id}" data-provider="${account.provider}"
-      data-legacy-folders="${JSON.stringify(legacyFolders)}">
+    ${account ? html`<div class="permission-folder-rule" data-folder-account="${account.id}" data-provider="${account.provider}">
     <input type="hidden" name="${prefix}folders_${group}" data-folder-value value="${JSON.stringify(rule?.folders ?? [])}">
     <details data-folder-picker>
       <summary><span>${copy.chooseFolders}</span><span data-folder-count>${copy.selectedFolders(rule?.folders.length ?? 0)}</span></summary>
@@ -264,7 +257,7 @@ function permissionDirectories(copy: Messages["client"], prefix: string, group: 
 }
 
 export function permissionSettings(view: BrowserView, prefix: string, available: readonly Scope[], selected: ReadonlySet<Scope>,
-  rules: FolderRules, actions: ActionRules, account?: ConsentAccount, globalRules: FolderRules = {},
+  rules: FolderRules, actions: ActionRules, account?: ConsentAccount,
   consent?: { requested: readonly Scope[]; currentGlobal?: ReadonlySet<Scope> }, accountPolicy?: AccountPolicy) {
   const { t } = view;
   const settings = availableGroups(consent?.requested ?? available, !consent).map(({ group, scopes: requested }) => {
@@ -275,7 +268,6 @@ export function permissionSettings(view: BrowserView, prefix: string, available:
       const label = t.permissionGroups[group];
       const control = `${prefix.replace(":", "-")}permission-${group}`;
       const rule = isFolderPermission(group) ? rules[group] : undefined;
-      const legacyFolders = isFolderPermission(group) ? globalRules[group]?.folders : undefined;
       const accountRule = isFolderPermission(group) ? accountPolicy?.folders[group] : undefined;
       const accountFolders = accountRule ? [...accountRule.roles?.map(role => t.client.sharedFolders[role]) ?? [],
         ...accountRule.names ?? [], ...accountRule.folders.map(folder => folder.name)] : [];
@@ -308,7 +300,7 @@ export function permissionSettings(view: BrowserView, prefix: string, available:
         ${account ? html`<input type="hidden" name="${prefix}baseline_${group}" data-scope-baseline disabled>` : ""}
         ${isFolderPermission(group) && scopes.length ? html`
           <input type="hidden" name="${prefix}partial_${group}" value="on" data-scope-partial ${partial ? "" : "disabled"}>
-          ${permissionDirectories(t.client, prefix, group, rule, account, legacyFolders)}` : ""}
+          ${permissionDirectories(t.client, prefix, group, rule, account)}` : ""}
       </div>` };
   });
   const basic = html`<div class="permission-setting">
@@ -334,6 +326,7 @@ export function permissionScriptCopy(copy: Messages["client"]) {
   return JSON.stringify({
     on: copy.enableGroup, off: copy.disableGroup, keep: copy.partial, only: copy.onlyFolders, except: copy.exceptFolders,
     remove: copy.removeFolder, loading: copy.loadingFolders, failed: copy.failedFolders, more: copy.moreFolders, retry: copy.retryFolders,
+    incomplete: copy.incompleteFolders, incompleteRoles: copy.incompleteFolderRoles,
     noFolders: copy.noFolders, noMatches: copy.noFolderMatches, selected: copy.selectedFolders("{count}"), unavailable: copy.unavailable,
     unsaved: copy.unsaved, gmailFolders: copy.gmailFolders, sharedFolders: copy.sharedFolders,
     folderNameLimit: copy.folderNameLimit, requireConfirmation: copy.requireConfirmation,
@@ -343,14 +336,14 @@ export function permissionScriptCopy(copy: Messages["client"]) {
 }
 
 export function clientPermissionsPage(view: BrowserView, grant: ClientGrant, accounts: PermissionAccount[], globalAvailable: readonly Scope[],
-  saved: boolean, legacyConfirmSend: boolean) {
+  saved: boolean) {
   const { t } = view;
   const copy = t.client;
   const path = `/clients/${grant.id}/permissions`;
   const covered = new Set(grant.permissions.filter(permission => permission.scope === "account.read").map(permission => permission.accountId));
   const mixed = grant.future.length > 0 && accounts.some(account => account.available.includes("account.read") && !covered.has(account.id));
-  const legacy: ActionRules = { confirm: legacyConfirmSend ? ["send", "purge"] : ["purge"] };
-  const globalActions = grant.folderPolicy.actions?.global ?? legacy;
+  const unconfigured: ActionRules = { confirm: [] };
+  const globalActions = grant.folderPolicy.actions?.global ?? unconfigured;
   return layout(view, copy.edit, html`
     <form class="permissions-editor" method="post" action="${path}" data-permission-copy="${permissionScriptCopy(copy)}">
       ${hidden("csrf", view.owner!.csrf)}${hidden("revision", String(grant.revision))}${hidden("updated_at", String(grant.updatedAt))}
@@ -394,7 +387,7 @@ export function clientPermissionsPage(view: BrowserView, grant: ClientGrant, acc
         </section>
         ${accounts.map((account, index) => {
           const current = grant.permissions.filter(permission => permission.accountId === account.id);
-          const { available, globalRules } = account;
+          const { available } = account;
           const inherits = current.some(permission => permission.inherits);
           return html`<section class="permission-panel" id="account-${account.id}" data-permission-panel data-account>
             <header class="permission-panel-heading">
@@ -408,8 +401,8 @@ export function clientPermissionsPage(view: BrowserView, grant: ClientGrant, acc
               </div>
             </header>
             ${permissionSettings(view, `${index}:`, available, new Set(current.map(permission => permission.scope)),
-              inherits ? globalRules : grant.folderPolicy.accounts?.[account.id] ?? {},
-              inherits ? globalActions : grant.folderPolicy.actions?.accounts[account.id] ?? legacy, account, globalRules, undefined, account.accountPolicy)}
+              (inherits ? grant.folderPolicy.global : grant.folderPolicy.accounts?.[account.id]) ?? {},
+              inherits ? globalActions : grant.folderPolicy.actions?.accounts[account.id] ?? unconfigured, account, undefined, account.accountPolicy)}
           </section>`;
         })}
       </div>

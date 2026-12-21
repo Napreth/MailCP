@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS accounts (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL CHECK (provider IN ('gmail', 'outlook', 'imap', 'google_calendar', 'caldav')),
+  provider TEXT NOT NULL CHECK (provider IN ('gmail', 'outlook', 'imap')),
   external_key TEXT NOT NULL,
   address TEXT NOT NULL,
   display_name TEXT,
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 
 CREATE TABLE IF NOT EXISTS credentials (
   account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK (kind IN ('oauth', 'imap', 'caldav')),
+  kind TEXT NOT NULL CHECK (kind IN ('oauth', 'imap')),
   sealed TEXT NOT NULL,
   expires_at INTEGER,
   revision INTEGER NOT NULL DEFAULT 1,
@@ -48,7 +48,6 @@ CREATE TABLE IF NOT EXISTS grants (
   client_name TEXT,
   permission_revision INTEGER NOT NULL DEFAULT 1,
   future_account_scopes TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(future_account_scopes)),
-  legacy_scope_aliases INTEGER NOT NULL DEFAULT 0 CHECK (legacy_scope_aliases IN (0, 1)),
   permission_defaults TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(permission_defaults)),
   future_owner_scopes TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(future_owner_scopes)),
   folder_policy TEXT NOT NULL DEFAULT '{}',
@@ -56,7 +55,6 @@ CREATE TABLE IF NOT EXISTS grants (
   oauth_missing_at INTEGER,
   oauth_resource TEXT,
   oauth_connected_at INTEGER,
-  oauth_reconcile_at INTEGER,
   UNIQUE (id, user_id)
 );
 
@@ -87,12 +85,55 @@ CREATE TABLE IF NOT EXISTS browser_flows (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mail_page_history (
+  id TEXT PRIMARY KEY,
+  parent TEXT,
+  hashes TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+-- Each cursor points at one immutable branch. Its block IDs are small
+-- compared with the message digests, and never need to leave D1.
+CREATE TABLE IF NOT EXISTS mail_page_paths (
+  head TEXT PRIMARY KEY REFERENCES mail_page_history(id) ON DELETE CASCADE,
+  blocks TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS mail_page_members (
+  digest TEXT NOT NULL,
+  block_id TEXT NOT NULL,
+  PRIMARY KEY (digest, block_id)
+) WITHOUT ROWID;
+
+-- The block already lists every digest. Delete by the same composite key
+-- used for reads, avoiding a second index write for every message.
+CREATE TRIGGER IF NOT EXISTS mail_page_members_cleanup
+AFTER DELETE ON mail_page_history
+BEGIN
+  DELETE FROM mail_page_members
+  WHERE digest IN (SELECT value FROM json_each('["' || replace(OLD.hashes,' ','","') || '"]'))
+    AND block_id=OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS imap_tag_snapshots (
+  id TEXT PRIMARY KEY,
+  sealed TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS imap_tag_catalogs (
+  id TEXT PRIMARY KEY,
+  query_key TEXT NOT NULL,
+  observed_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS selections (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
   grant_id TEXT NOT NULL,
   grant_version INTEGER NOT NULL,
-  resource_type TEXT NOT NULL CHECK (resource_type IN ('message', 'event')),
+  resource_type TEXT NOT NULL CHECK (resource_type='message'),
   query_hash TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('building', 'ready', 'failed')),
   complete INTEGER NOT NULL DEFAULT 0,
@@ -175,24 +216,6 @@ CREATE TABLE IF NOT EXISTS idempotency (
   PRIMARY KEY (user_id, key)
 );
 
-CREATE TABLE IF NOT EXISTS confirmations (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL,
-  grant_id TEXT NOT NULL,
-  grant_version INTEGER NOT NULL,
-  selection_id TEXT REFERENCES selections(id) ON DELETE CASCADE,
-  action TEXT NOT NULL,
-  action_hash TEXT NOT NULL,
-  selection_hash TEXT NOT NULL,
-  preview TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  approved_at INTEGER,
-  consumed_at INTEGER,
-  consumed_by TEXT,
-  submission TEXT,
-  FOREIGN KEY (grant_id, user_id) REFERENCES grants(id, user_id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS attachment_resources (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
@@ -202,17 +225,14 @@ CREATE TABLE IF NOT EXISTS attachment_resources (
   mime_type TEXT NOT NULL,
   size INTEGER NOT NULL,
   purpose TEXT NOT NULL CHECK (purpose IN ('upload', 'download')),
-  expires_at INTEGER NOT NULL,
-  permission_revision INTEGER NOT NULL DEFAULT 1,
   source_ref TEXT,
   account_version INTEGER NOT NULL DEFAULT 0,
   job_id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
-  stored_at INTEGER,
+  stored_at INTEGER NOT NULL,
   retained_until INTEGER GENERATED ALWAYS AS (
-  CASE WHEN stored_at IS NULL AND purpose = 'upload' THEN expires_at
-    ELSE COALESCE(stored_at, expires_at - 600000) + CASE WHEN job_id IS NULL THEN 86400000 ELSE 604800000 END
-  END
-) VIRTUAL,
+    stored_at + CASE WHEN job_id IS NULL THEN 86400000 ELSE 604800000 END
+  ) VIRTUAL,
+  CHECK (purpose <> 'download' OR source_ref IS NOT NULL),
   FOREIGN KEY (account_id, user_id) REFERENCES accounts(id, user_id) ON DELETE CASCADE,
   FOREIGN KEY (grant_id, user_id) REFERENCES grants(id, user_id) ON DELETE CASCADE
 );
@@ -241,6 +261,32 @@ CREATE TABLE IF NOT EXISTS attachment_cleanup (
 ,
   job_after_key TEXT);
 
+CREATE TABLE IF NOT EXISTS attachment_deletions (
+  object_key TEXT PRIMARY KEY NOT NULL,
+  ready INTEGER NOT NULL DEFAULT 0 CHECK (ready IN (0,1))
+);
+
+CREATE TABLE IF NOT EXISTS job_recovery_cursor (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  after_updated_at INTEGER NOT NULL,
+  after_job_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outlook_mailbox_state (
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  folder_version INTEGER NOT NULL DEFAULT 0,
+  folder_directory TEXT,
+  folder_expires_at INTEGER NOT NULL DEFAULT 0,
+  folder_lease TEXT,
+  folder_lease_until INTEGER NOT NULL DEFAULT 0,
+  retry_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS outlook_write_cooldowns (
+  account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  retry_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS accounts_user ON accounts(user_id, id);
 
 CREATE INDEX IF NOT EXISTS grants_user ON grants(user_id, created_at DESC);
@@ -250,6 +296,14 @@ CREATE INDEX IF NOT EXISTS grant_accounts_account ON grant_accounts(account_id);
 CREATE INDEX IF NOT EXISTS sessions_expiration ON sessions(expires_at);
 
 CREATE INDEX IF NOT EXISTS browser_flows_expiration ON browser_flows(expires_at);
+
+CREATE INDEX IF NOT EXISTS imap_tag_snapshots_expiration ON imap_tag_snapshots(expires_at);
+CREATE INDEX IF NOT EXISTS mail_page_history_expiration ON mail_page_history(expires_at);
+CREATE INDEX IF NOT EXISTS mail_page_history_parent ON mail_page_history(parent);
+
+CREATE INDEX IF NOT EXISTS imap_tag_catalogs_query ON imap_tag_catalogs(query_key, observed_at DESC);
+
+CREATE INDEX IF NOT EXISTS imap_tag_catalogs_expiration ON imap_tag_catalogs(expires_at);
 
 CREATE INDEX IF NOT EXISTS selections_expiration ON selections(expires_at);
 
@@ -261,15 +315,17 @@ CREATE INDEX IF NOT EXISTS jobs_selection ON jobs(selection_id, state);
 
 CREATE INDEX IF NOT EXISTS jobs_cleanup ON jobs(updated_at);
 
+CREATE INDEX IF NOT EXISTS jobs_recovery ON jobs(updated_at, id)
+  WHERE awaiting_approval=0 AND state IN ('queued','running','cancel_requested');
+
 CREATE INDEX IF NOT EXISTS job_items_progress ON job_items(job_id, status, ordinal);
 
 CREATE INDEX IF NOT EXISTS job_items_account ON job_items(job_id, account_id);
 
+CREATE INDEX IF NOT EXISTS job_items_pending_account ON job_items(job_id, account_id, next_retry_at, ordinal) WHERE status='pending';
+
 CREATE INDEX IF NOT EXISTS idempotency_expiration ON idempotency(expires_at);
 
-CREATE INDEX IF NOT EXISTS confirmations_expiration ON confirmations(expires_at);
-
-CREATE INDEX IF NOT EXISTS resources_expiration ON attachment_resources(expires_at);
 
 CREATE INDEX IF NOT EXISTS audit_user ON audit_events(user_id, timestamp DESC);
 
@@ -290,8 +346,8 @@ CREATE INDEX IF NOT EXISTS resources_retention ON attachment_resources(retained_
 
 CREATE INDEX IF NOT EXISTS resources_job ON attachment_resources(job_id) WHERE job_id IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS grants_oauth_reconciliation ON grants(oauth_reconcile_at)
-WHERE revoked_at IS NULL AND oauth_reconcile_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS attachment_deletions_ready ON attachment_deletions(object_key) WHERE ready=1;
+
 
 CREATE TRIGGER IF NOT EXISTS credentials_supported_kind_insert
 BEFORE INSERT ON credentials

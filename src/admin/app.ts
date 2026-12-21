@@ -2,14 +2,15 @@ import { Hono } from "hono";
 import { AuthorizationError } from "@cloudflare/workers-oauth-provider";
 import { randomNonce, randomState } from "openid-client";
 import { z } from "zod";
-import { csrf, logout, requireSession, saveFlow, session, startSession, takeFlow, type AuthContext, type Session } from "../auth/browser.ts";
-import { activeGrant, activeGrantIds, authorizationServer } from "../auth/server.ts";
+import { csrf, logout, requireSession, saveFlow, session, startSession, takeFlow, type AuthContext } from "../auth/browser.ts";
+import { activeGrant } from "../auth/grants.ts";
+import { activeGrantIds, authorizationServer } from "../auth/server.ts";
 import { cloudflareLoginIssuer, cloudflareUserDetailsScope, cloudflareUserProfile, exchange, loginConfig, revokeUpstream, startOAuth, upstreamConfig, upstreamOAuthAvailable, type OAuthFlow } from "../auth/upstream.ts";
 import { accountSettings } from "../domain/account.ts";
 import { providerKinds } from "../domain/model.ts";
 import { MailcpError, invalid, missing, publicError } from "../domain/errors.ts";
 import { References } from "../domain/references.ts";
-import { accountPermissionsFor, connectScope } from "../domain/scopes.ts";
+import { connectScope, type AccountPolicy } from "../domain/scopes.ts";
 import { adminOrigin, oauthPagePath, type AuthEnv, type ResourceEnv } from "../env.ts";
 import { Accounts, accountSnapshot, mailAccounts } from "../storage/accounts.ts";
 import { expireApprovals, identity, isActive, JobStore, jobScopes, type JobRow } from "../storage/jobs.ts";
@@ -18,17 +19,18 @@ import { senderAddresses } from "../domain/recipient-policy.ts";
 import { downloadObject, temporaryBucket } from "../storage/resources.ts";
 import { editableAccountScopes } from "../providers/capabilities.ts";
 import { readBytes } from "../providers/mime.ts";
-import { accountFolderRules, availableScopes, bulkPermissionChange, clientPermissionChange, globalGrantScopes } from "./client-permissions.ts";
+import { availableScopes, bulkPermissionChange, globalGrantScopes } from "./client-permissions.ts";
 import { consentMatrix, consentScopes } from "./consent.ts";
-import { connectOAuth, finishOAuth, finishOutlookDevice, mailboxPolicy, mailboxRetry, parseAccountPermissions, parseAccountSettings, parseMailboxAddress,
+import { connectOAuth, finishOAuth, finishOutlookDevice, mailboxRetry, parseAccountSettings, parseMailboxAddress,
   recoverMailbox, saveImap, saveOAuth, submittedMailboxPolicy } from "./connections.ts";
 import { browserView, localizedError, requestLocale, switchLanguage } from "./i18n.ts";
 import { pageData, type SetupScopes } from "./page-data.ts";
-import { confirmationPreview } from "./confirmation-view.ts";
+import { confirmationPreview, targetPageSize } from "./confirmation-view.ts";
 
 const app = new Hono<{ Bindings: ResourceEnv }>();
 const UUID = z.uuid();
 const providerType = z.enum(providerKinds);
+const emptyAccountPolicy: AccountPolicy = { scopes: [], folders: {}, actions: { confirm: [] } };
 function id(value: unknown) {
   const result = UUID.safeParse(value);
   if (!result.success) invalid("Invalid identifier.");
@@ -40,9 +42,8 @@ function text(value: unknown, max = 256) {
 }
 function now() { return Date.now(); }
 
-function settingsMatch(form: Record<string, unknown>, revision: number, updatedAt: number, requireTimestamp = false) {
-  return form.revision === String(revision)
-    && (form.updated_at === String(updatedAt) || !requireTimestamp && form.updated_at === undefined);
+function settingsMatch(form: Record<string, unknown>, revision: number, updatedAt: number) {
+  return form.revision === String(revision) && form.updated_at === String(updatedAt);
 }
 
 app.use("*", async (c, next) => {
@@ -228,7 +229,7 @@ app.get("/accounts/new/:provider?", async c => {
   const current = await session(c);
   if (!current) return login(c, c.req.path);
   const draft = await mailboxRetry(c, current);
-  const setup = draft && { address: draft.address, policy: mailboxPolicy(provider, draft.settings), message: draft.message };
+  const setup = draft?.settings.policy && { address: draft.address, policy: draft.settings.policy, message: draft.message };
   return c.json(pageData(c, { page: "new-account", provider, available: providerScopes[provider], providerScopes, setup }, current));
 });
 
@@ -238,21 +239,19 @@ app.post("/accounts/new/:provider?", async c => {
   csrf(c, current, form.csrf);
   const provider = accountProvider(c.req.param("provider") ?? (typeof form.provider === "string" ? form.provider : undefined));
   const address = parseMailboxAddress(form.address);
-  const permissions = parseAccountPermissions(form, provider);
-  const settings = accountSettings({ permissions });
-  if (form.permissions_mode === "account") settings.policy = submittedMailboxPolicy(form, provider, new References(c.env.SIGNING_KEY), settings);
+  const settings = accountSettings();
+  const policy = submittedMailboxPolicy(form, provider, new References(c.env.SIGNING_KEY), settings);
+  settings.policy = policy;
   const storage = new Accounts(c.env);
   if (provider === "imap") {
-    if (!settings.policy) invalid("Select account permissions.");
     await storage.limit(`bind:${current.user_id}`, 8);
     await saveImap(c.env, current.user_id, form, { displayName: null, settings });
     return c.redirect("/", 303);
   }
-  const hasPermission = !!settings.policy || accountPermissionsFor(provider).some(permission => permissions[permission]);
-  if (!hasPermission || !upstreamOAuthAvailable(c.env, provider)) {
-    const error = hasPermission ? (provider === "gmail" ? "googleUnavailable" : "microsoftUnavailable") : "selectPermission";
+  if (!upstreamOAuthAvailable(c.env, provider)) {
+    const error = provider === "gmail" ? "googleUnavailable" : "microsoftUnavailable";
     return c.json(pageData(c, { page: "new-account", provider, available: providerScopes[provider], providerScopes,
-      setup: { address, policy: mailboxPolicy(provider, settings), message: browserView(c).t.account[error] } }, current), hasPermission ? 503 : 400);
+      setup: { address, policy, message: browserView(c).t.account[error] } }, current), 503);
   }
   await storage.limit(`bind:${current.user_id}`, 8);
   return connectOAuth(c, current, provider, { displayName: null, settings }, address);
@@ -270,8 +269,9 @@ app.get("/accounts/:id", async c => {
     account.settings = draft.settings;
     account.display_name = draft.displayName;
     account.auth_version = draft.version ?? account.auth_version;
+    account.settings_updated_at = draft.settingsUpdatedAt ?? account.settings_updated_at;
   }
-  return c.json(pageData(c, { page: "account", account, policy: mailboxPolicy(account.provider, account.settings, account.config),
+  return c.json(pageData(c, { page: "account", account, policy: account.settings.policy ?? emptyAccountPolicy,
     available: editableAccountScopes(account.provider, account.config), authorizedClients, saved: c.req.query("saved") === "1",
     recoveryError: draft?.message }, current));
 });
@@ -282,13 +282,11 @@ app.post("/accounts/:id", async c => {
   csrf(c, current, form.csrf);
   const storage = new Accounts(c.env);
   const account = await storage.account(current.user_id, id(c.req.param("id")));
-  const newEditor = form.permissions_mode === "account";
-  if (!settingsMatch(form, account.auth_version, account.settings_updated_at, newEditor)) {
+  if (!settingsMatch(form, account.auth_version, account.settings_updated_at)) {
     throw new MailcpError("CONFLICT", "The account changed. Reload the page.");
   }
-  const fields = parseAccountSettings(form, account.provider);
-  if (newEditor) fields.settings.policy = submittedMailboxPolicy(form, account.provider, new References(c.env.SIGNING_KEY), fields.settings, account);
-  else if (account.settings.policy) fields.settings.policy = account.settings.policy;
+  const fields = parseAccountSettings(form);
+  fields.settings.policy = submittedMailboxPolicy(form, account.provider, new References(c.env.SIGNING_KEY), fields.settings, account);
   await storage.limit(`edit:${current.user_id}`, 30);
   if (account.provider !== "imap") return saveOAuth(c, current, account, fields);
   await saveImap(c.env, current.user_id, form, fields, account);
@@ -349,27 +347,27 @@ app.get("/clients/:id/permissions", async c => {
     editableGrant(c, storage, current.user_id), storage.list(current.user_id, "", -1),
   ]);
   const active = accounts.filter(account => account.status === "active");
-  const refs = new References(c.env.SIGNING_KEY);
   return c.json(pageData(c, { page: "permissions", grant, globalAvailable: globalGrantScopes(active, grant),
-    saved: c.req.query("saved") === "1", legacyConfirmSend: c.env.SEND_CONFIRMATION !== "false", accounts: active.map(account => ({
+    saved: c.req.query("saved") === "1", accounts: active.map(account => ({
       id: account.id, address: account.address, provider: account.provider, auth_version: account.auth_version,
-      available: availableScopes(account), globalRules: accountFolderRules(grant.folderPolicy.global, account.id, refs), senders: senderAddresses(account),
+      available: availableScopes(account), senders: senderAddresses(account),
       accountPolicy: account.settings.policy,
     })) }, current));
 });
 
 app.get("/accounts/:id/permission-folders", async c => {
   const current = await requireSession(c);
-  const ctx = new Context(c.env, { userId: current.user_id, grantId: "", version: 0, scopes: new Map() });
+  const ctx = new Context(c.env, { userId: current.user_id, grantId: "", version: 0, permissionRevision: 0, scopes: new Map() });
   const account = await ctx.accounts.account(current.user_id, id(c.req.param("id")));
   if (account.status !== "active") missing("The requested account is unavailable.");
   const rawCursor = c.req.query("cursor");
   const binding = ctx.binding("permission-folders", undefined, [account]);
-  const cursor = ctx.refs.position<string | undefined>(rawCursor, binding, undefined);
+  const cursor = ctx.refs.position(rawCursor, binding, z.string().min(1));
   const page = await ctx.mail(account, provider => provider.listFolders({ recursive: true, limit: 100, cursor }));
   c.header("Cache-Control", "private, no-store");
   return c.json({ folders: page.items.filter(folder => folder.type !== "virtual" || folder.role === "archive")
     .map(folder => ({ id: folder.id, name: folder.path ?? folder.name })),
+    warnings: page.warnings,
     cursor: page.cursor ? ctx.refs.cursor(binding, page.cursor) : undefined });
 });
 
@@ -378,31 +376,16 @@ app.post("/clients/:id/permissions", async c => {
   const form = await c.req.parseBody({ all: true });
   csrf(c, current, form.csrf);
   const storage = new Accounts(c.env);
-  if (form.permissions_mode === "bulk") {
-    const [grant, accounts] = await Promise.all([
-      editableGrant(c, storage, current.user_id), storage.list(current.user_id, "", -1),
-    ]);
-    const active = accounts.filter(account => account.status === "active");
-    if (!settingsMatch(form, grant.revision, grant.updatedAt) || form.account_snapshot !== JSON.stringify(accountSnapshot(active))) {
-      throw new MailcpError("CONFLICT", "Permissions changed. Reload the page.");
-    }
-    const { global, selected, removed, policy, includeFuture } = bulkPermissionChange(form, active, grant, new References(c.env.SIGNING_KEY));
-    await storage.updateGrantPermissions(current.user_id, grant, active, global, selected, removed, policy, includeFuture);
-    return c.redirect(`/clients/${grant.id}/permissions?saved=1`, 303);
-  }
-  const [grant, account] = await Promise.all([
-    editableGrant(c, storage, current.user_id), storage.account(current.user_id, id(form.account_id)),
+  if (form.permissions_mode !== "bulk" || form.action_policy !== "on") invalid("Choose account permissions.");
+  const [grant, accounts] = await Promise.all([
+    editableGrant(c, storage, current.user_id), storage.list(current.user_id, "", -1),
   ]);
-  if (!settingsMatch(form, grant.revision, grant.updatedAt)) throw new MailcpError("CONFLICT", "Permissions changed. Reload the page.");
-  if (grant.folderPolicy.actions || Object.keys(grant.folderPolicy.global ?? {}).length || Object.keys(grant.folderPolicy.accounts ?? {}).length) {
+  const active = accounts.filter(account => account.status === "active");
+  if (!settingsMatch(form, grant.revision, grant.updatedAt) || form.account_snapshot !== JSON.stringify(accountSnapshot(active))) {
     throw new MailcpError("CONFLICT", "Permissions changed. Reload the page.");
   }
-  if (account.status !== "active" || form.account_revision !== String(account.auth_version)) {
-    throw new MailcpError("CONFLICT", "The account changed. Reload the page.");
-  }
-  const currentScopes = new Set(grant.permissions.filter(item => item.accountId === account.id).map(item => item.scope));
-  const { selected, removed } = clientPermissionChange(form, account, currentScopes);
-  await storage.updateClientPermissions(grant, account, selected, removed);
+  const { global, selected, removed, policy, includeFuture } = bulkPermissionChange(form, active, grant, new References(c.env.SIGNING_KEY));
+  await storage.updateGrantPermissions(current.user_id, grant, active, global, selected, removed, policy, includeFuture);
   return c.redirect(`/clients/${grant.id}/permissions?saved=1`, 303);
 });
 
@@ -437,43 +420,66 @@ app.get("/resource/:id", async c => {
   const current = await requireSession(c);
   const bucket = temporaryBucket(c.env);
   const resource = id(c.req.param("id"));
-  const row = await c.env.DB.prepare(`SELECT r.id,r.name,r.size,r.source_ref,r.account_id,r.permission_revision,r.job_id,r.stored_at,r.retained_until,
+  const registration = () => c.env.DB.prepare(`SELECT r.id,r.name,r.size,r.source_ref,r.account_id,r.account_version,
+    r.job_id,g.permission_revision,
     g.id AS grant_id, g.version,g.oauth_grant_ref
-    FROM attachment_resources r JOIN grants g ON g.id=r.grant_id
-    JOIN accounts a ON a.id=r.account_id
+    FROM attachment_resources r JOIN grants g ON g.id=r.grant_id AND g.user_id=r.user_id
+    JOIN accounts a ON a.id=r.account_id AND a.user_id=r.user_id
     WHERE r.id=? AND r.user_id=? AND r.purpose='download' AND r.retained_until>? AND g.revoked_at IS NULL AND a.status='active'
-    AND (r.job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j WHERE j.id=r.job_id AND j.state='completed' AND j.approved_result IS NOT NULL))
-    AND g.permission_revision=r.permission_revision AND a.auth_version=r.account_version
+    AND g.oauth_resource IS NOT NULL AND r.stored_at IS NOT NULL AND r.source_ref IS NOT NULL
+    AND (r.job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j WHERE j.id=r.job_id AND j.user_id=r.user_id
+      AND j.grant_id=r.grant_id AND j.grant_version=g.version AND j.state='completed' AND j.approved_result IS NOT NULL))
+    AND a.auth_version=r.account_version
     AND ${mailAccounts}
     AND EXISTS (SELECT 1 FROM grant_accounts p WHERE p.grant_id=g.id AND p.account_id=a.id AND p.scope='mail.read')`)
     .bind(resource, current.user_id, now(), ...providerKinds)
-    .first<{ id: string; name: string; size: number; source_ref: string | null; account_id: string; grant_id: string; job_id: string | null;
-      stored_at: number | null; retained_until: number; version: number; permission_revision: number; oauth_grant_ref: string | null }>();
+    .first<{ id: string; name: string; size: number; source_ref: string; account_id: string; account_version: number; grant_id: string;
+      job_id: string | null; permission_revision: number; version: number; oauth_grant_ref: string | null }>();
+  const row = await registration();
   if (!row?.oauth_grant_ref || !await activeGrant(c.env, current.user_id, row.oauth_grant_ref)) missing("The attachment link expired or is unavailable.");
-  const access = await new Accounts(c.env).access({ userId: current.user_id, grantId: row.grant_id, version: row.version });
-  if (row.permission_revision !== access.permissionRevision || !access.scopes.get(row.account_id)?.has("mail.read")) missing("The attachment link expired or is unavailable.");
-  const ctx = new Context(c.env, access);
-  const account = await ctx.require(row.account_id, ["mail.read"]);
-  if (ctx.folderRules(account, "read").length) {
-    if (!row.source_ref) missing("The attachment link expired or is unavailable.");
-    const target = ctx.parse(row.source_ref, "message", account.id);
-    await ctx.mail(account, provider => ctx.checkMessage(account, provider, target));
-  }
-  if (row.retained_until <= now()) missing("The attachment link expired or is unavailable.");
   const object = await downloadObject(bucket, row);
   if (!object) missing();
-  return new Response(object.body, { headers: {
-    "content-type": "application/octet-stream", "content-length": String(row.size), "cache-control": "private, no-store",
-    "content-disposition": `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(row.name).replaceAll("'", "%27")}`,
-    "x-content-type-options": "nosniff",
-  } });
+  // R2 returns a stream. Do not release any bytes until current access and the
+  // registration have been checked after opening it and resolving the source.
+  try {
+    const grantRef = row.oauth_grant_ref;
+    const authorize = async () => {
+      const access = await new Accounts(c.env).access({ userId: current.user_id, grantId: row.grant_id, version: row.version });
+      if (!access.scopes.get(row.account_id)?.has("mail.read")) missing("The attachment link expired or is unavailable.");
+      const ctx = new Context(c.env, access);
+      const account = await ctx.require(row.account_id, ["mail.read"]);
+      if (account.auth_version !== row.account_version) missing("The attachment link expired or is unavailable.");
+      const source = ctx.parse(row.source_ref, "message", account.id);
+      if (ctx.folderRules(account, "read").length) {
+        await ctx.mail(account, provider => ctx.checkMessage(account, provider, source));
+      }
+      if (!await activeGrant(c.env, current.user_id, grantRef)) missing();
+      const [session, live] = await Promise.all([requireSession(c), registration()]);
+      if (session.id !== current.id || !live || live.grant_id !== row.grant_id || live.version !== row.version
+        || live.oauth_grant_ref !== grantRef || live.account_id !== account.id || live.account_version !== account.auth_version
+        || live.source_ref !== row.source_ref || live.job_id !== row.job_id) missing("The attachment link expired or is unavailable.");
+      return live.permission_revision === access.permissionRevision ? live : undefined;
+    };
+    // A grant revision also changes when another mailbox is edited. Re-evaluate
+    // this source once against fresh rules, failing closed on continued changes.
+    const live = await authorize() ?? await authorize();
+    if (!live) missing("The attachment link expired or is unavailable.");
+    return new Response(object.body, { headers: {
+      "content-type": "application/octet-stream", "content-length": String(live.size), "cache-control": "private, no-store",
+      "content-disposition": `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(live.name).replaceAll("'", "%27")}`,
+      "x-content-type-options": "nosniff",
+    } });
+  } catch (error) {
+    await object.body.cancel().catch(() => {});
+    throw error;
+  }
 });
 
 async function confirmationJob(c: AuthContext, userId: string, jobId: string) {
-  await expireApprovals(c.env.DB, now(), jobId);
+  await expireApprovals(c.env, now(), jobId);
   const result = await c.env.DB.prepare(`SELECT j.*,g.client_name
     FROM jobs j JOIN grants g ON g.id=j.grant_id AND g.version=j.grant_version
-    WHERE j.id=? AND j.user_id=? AND j.approval_review IS NOT NULL AND g.revoked_at IS NULL`)
+    WHERE j.id=? AND j.user_id=? AND j.approval_review IS NOT NULL AND g.revoked_at IS NULL AND g.oauth_resource IS NOT NULL`)
     .bind(jobId, userId).first<JobRow & { client_name: string | null }>();
   if (!result) missing("The approval is unavailable.");
   return result;
@@ -494,12 +500,16 @@ app.get("/confirm/:id", async c => {
   const context = await Context.job(c.env, identity(row), jobScopes(row));
   const store = new JobStore(context);
   const review = await store.approvalReview(row);
-  const requestedPage = Number(c.req.query("page") ?? 1);
-  const targets = row.selection_id && "operation" in review
-    ? await store.reviewTargets(row, Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1)
+  const pageNumber = (key: string) => {
+    const page = Number(c.req.query(key));
+    return Number.isSafeInteger(page) && page > 0 ? page : 1;
+  };
+  const requestedPage = pageNumber("page");
+  const targets = row.selection_id && review.operation
+    ? await store.reviewTargets(row, requestedPage, targetPageSize(review.operation))
     : undefined;
   return c.json(pageData(c, { page: "confirmation", client: row.client_name ?? undefined,
-    reviewKey: store.approvalKey(row), preview: await confirmationPreview(context, review, targets) }, current));
+    reviewKey: store.approvalKey(row), preview: await confirmationPreview(context, review, targets, requestedPage, pageNumber("mailboxes")) }, current));
 });
 
 app.post("/confirm/:id", async c => {

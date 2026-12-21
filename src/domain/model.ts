@@ -20,6 +20,11 @@ export const folderRoles = [
 ] as const;
 export type FolderRole = typeof folderRoles[number];
 
+export function isAggregateView(provider: ProviderKind, folder: string) {
+  return provider === "gmail" && ["@all", "UNREAD", "STARRED"].includes(folder)
+    || provider === "outlook" && ["@all", "@unread"].includes(folder);
+}
+
 export interface Folder {
   id: string;
   account_id: string;
@@ -88,7 +93,8 @@ export interface Message {
   headers?: Record<string, string>;
 }
 
-export interface Warning { code: string; message: string; account_id?: string }
+export interface Warning { code: string; message: string; account_id?: string; message_id?: string }
+export const maxCursorLength = 24_000;
 export interface Page<T> {
   items: T[];
   next_cursor?: string;
@@ -109,6 +115,7 @@ export interface Job {
   operation: string;
   state: JobState;
   phase: JobPhase;
+  dry_run?: true;
   total?: number;
   succeeded?: number;
   failed?: number;

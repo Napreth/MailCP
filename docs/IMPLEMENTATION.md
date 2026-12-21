@@ -10,19 +10,18 @@
 | P1 认证与只读 | P0 接口核对 | 统一模型、Provider 契约、D1、账户绑定、Cloudflare 登录、MCP OAuth、scope、游标、邮件/文件夹/分类/附件读取 | Cloudflare PKCE 登录完成，工具授权隔离，游标绑定查询，读取保持未读，有界分页与附件读取 |
 | P2 邮件写入 | P1 | 草稿、发送、回复、转发、插入、状态、移动、复制、文件夹、分类、回收站 | 各服务商支持项往返验证，不支持项明确拒绝，软删除和永久删除隔离 |
 | P3 批量任务 | P1、P2 | Selection、Job、Workflows、用户确认、审计、幂等、取消、失败重试 | 测试 10,000 目标、断点、部分失败、未知结果、已撤销权限及成员引用变化 |
-| P4 部署 | P0–P3 | 生产配置、密钥、迁移、清理、可观测性、真实验收脚本 | 35 个工具的输入校验、权限测试、单域名部署及真实服务验收记录 |
+| P4 部署 | P0–P3 | 生产配置、密钥、迁移、清理、可观测性、真实验收脚本 | 36 个工具的输入校验、权限测试、Pages 管理域与 Worker 公共域部署及真实服务验收记录 |
 
 ## 依赖核对
 
-2026-11-28 已核对 npm 官方注册表的稳定发布及安装包公开类型。下表记录直接依赖和拟选依赖。锁文件固定安装结果。
+下表列出主要依赖及其验证范围，完整版本见 `package-lock.json`。
 
 | 依赖 | npm 版本 | 许可证 | 公共接口与 Workers 验收 |
 |---|---|---|---|
 | Hono | 4.13.23 | MIT | `Hono.fetch`、HTML、Cookie。单 Worker 打包及路由通过。 [Hono Workers](https://hono.dev/docs/getting-started/cloudflare-workers) |
-| MCP SDK | `server` / `client` 2.4.0，旧 `sdk` 1.32.2 | Apache-2.0，旧包 MIT | 采用 2.x 的 `createMcpHandler` 和 `McpServer`，客户端包用于集成测试。 [Web Standard](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/serving/web-standard.md) |
+| MCP SDK | `server` / `client` 2.4.0 | Apache-2.0 | 采用 `createMcpHandler` 和 `McpServer`，客户端包用于集成测试。 [Web Standard](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/serving/web-standard.md) |
 | Workers OAuth Provider | 1.4.0 | MIT | `OAuthAuthorizationServer`、`OAuthResourceServer`、`getOAuthApi`、同 Worker `validateToken`。 [OAuth Provider](https://github.com/cloudflare/workers-oauth-provider/blob/main/docs/resource-servers.md) |
 | OpenID Client | 6.9.1 | MIT | discovery、`None()`、PKCE、`authorizationCodeGrant`、`refreshTokenGrant` 和 JWS 验证，维护者列出 Workers 支持。 [OpenID Client](https://github.com/panva/openid-client) |
-| Arctic | 3.7.0 | MIT | npm 已弃用且维护者停止支持，移出依赖。 [Arctic](https://github.com/pilcrowonpaper/arctic) |
 | Gmail | 22.1.0 | Apache-2.0 | 使用 Gmail SDK 操作邮件、草稿、标签和线程，并通过 `users.settings.sendAs.list` 验证发件别名。 [官方 SDK](https://github.com/googleapis/google-api-nodejs-client) |
 | Microsoft Graph | 3.1.0 | MIT | `Client.initWithMiddleware`、`AuthenticationHandler`、`HTTPMessageHandler`、`GraphRequest`，授权包打包通过，真实 API 待验收。 [Graph SDK](https://github.com/microsoftgraph/msgraph-sdk-javascript) |
 | ImapFlow | 2.12.2 | MIT | `createSocketsTransport`、`search`、`fetchOne`、`append`、`messageMove`，真实 IMAP 993/143 及 TLS 待验收。 [ImapFlow API](https://imapflow.com/docs/api/imapflow-client/) |
@@ -40,7 +39,7 @@ Cloudflare Node 兼容从 2026-08-04 起默认启用。配置日期为 2026-11-2
 
 - [x] 阅读架构、检查空工作区、确定阶段验收顺序。
 - [x] 安装并锁定依赖，核对主要公开接口和许可证。
-- [x] 实现公共模型、35 个输入 schema、数据库迁移、凭据加密、授权及管理端。
+- [x] 实现公共模型、36 个输入 schema、数据库初始化、凭据加密、授权及管理端。
 - [x] 实现 Gmail、Outlook 和 IMAP/SMTP。
 - [x] 接通 MCP 读取、输出预算、选择集、确认和 Workflows 执行。
 - [x] 完成单 Worker 打包、workerd 集成、真实 SDK 探测、可执行验收脚本和部署说明。
@@ -51,11 +50,32 @@ Cloudflare Node 兼容从 2026-08-04 起默认启用。配置日期为 2026-11-2
 
 | 验证 | 结果 |
 |---|---|
-| `npm run check` | TypeScript 和 10 项单元测试通过，覆盖输入、账号权限、发件别名、迁移、密钥、MIME 和网络目标校验。 |
-| `npm run build` | Wrangler dry run 通过，压缩包约 1,314 KiB。 |
+| `npm run check` | TypeScript 检查和 46 项单元测试通过，覆盖 Outlook 递归列目录时的故障隔离及权限编辑页的警告提示、36 个工具的参数表与输入校验、分页响应大小、IMAP 目录名称及清单不完整时的子目录限制、账号权限、发件别名、26 张 D1 表及其字段与架构文档的一致性、数据库初始化和升级、实例配置校验、密钥、MIME、转发主题和引文的 Unicode 截断边界、Gmail 候选邮件、正文标签和附件完整性校验、投递前复核和服务商适配。 |
+| `npm run build` | Wrangler 部署预检通过。 |
+| `npm run build:pages` | 管理站点构建通过。 |
 | `npm run dev` | 本地管理页、OAuth 授权和资源发现返回 200，未授权 MCP 调用返回 401。 |
 | `npm audit` | 最终依赖锁定版本未报告已知漏洞。 |
-| `npm run test:runtime` | workerd 三项通过，覆盖账号编辑、旧表单拒绝、已有客户端权限收紧、按客户端撤销、Cloudflare 登录、选择集、Workflows 和操作确认。 |
+| `npm run test:runtime` | [250 项本地 Runtime 测试](../tests/runtime/worker.test.ts)全部通过，无跳过。覆盖跨邮箱移动的来源和目标目录校验、令牌续期、审批流程、请求预算及 workerd 集成。 |
+| IMAP 批量目录回归 | 移动和改名均覆盖审批与免审批路径。测试验证不可选的中间目录不会使预检漏掉目标路径的 `\NoInferiors` 限制，连续改名也会保留占位目录声明的子目录状态。另覆盖混合分隔符、直接父目录依赖、路径复用、分段预检、回执异常与重试。 |
+| 查询预检回归 | 全量测试覆盖单邮箱过滤条件、目录角色和混合服务商查询。按查询创建选择集或写入时，在创建任务前检查每个参与邮箱。多邮箱、多目录读取保留可用来源的结果和其他来源的警告，测试同时核对续页结果。 |
+| 收件箱和多邮箱审批回归 | 模拟 IMAP 拒绝扩展 `LIST` 时的默认查询、目录 ID 和收件箱角色查询。多邮箱测试覆盖服务商不支持目录角色、状态筛选或全文搜索条件的情况，核对两种邮箱顺序下的审批范围、授权、凭据读取、首页警告和续页结果。 |
+| 混合目录角色回归 | 模拟 IMAP 拒绝扩展 `LIST`，核对审批和免审批查询的收件箱结果、角色警告、分页及实时权限检查。混合查询归档和收件箱时，不带具体错误码的 `BAD` 或 `NO` 只影响需要查询角色的目录。另验证了带 `UNAVAILABLE` 错误码的故障、按角色授权和严格构建选择集时仍会报错。 |
+| 目录路径复核与排序回归 | IMAP 解析角色后，第二次扩展 `LIST` 失败时仍按原路径复核，涉及角色授权时保持严格校验。排序测试覆盖排除不支持的角色或筛选条件后只剩一个来源的情况，同时验证排序不能排除原本可查询的邮箱。 |
+| 重新授权与 IMAP 目录计数回归 | 模拟 Gmail 在查询前、等待审批时或翻页间需要重新授权，验证按 `is_flagged` 筛选时 Outlook 仍按收件时间升序返回两页。IMAP 列表和搜索按目录 ID、归档角色或归档与收件箱组合读取时均不请求计数。`folder_get` 在服务器拒绝计数时保留目录信息，仍报告目录不存在、服务不可用和认证失败。 |
+| IMAP 草稿目录回归 | 新建、回复和转发草稿覆盖可选与只写目录的两种排列、仅有 `\Noselect` 实体目录、只有 `\NonExistent` 占位目录、目标变化和未声明角色时的白名单与黑名单。20 封同邮箱草稿预演与审批准备各查询一次草稿箱，附件清单复用该连接，均跳过 `STATUS`。 |
+| IMAP 移动回归 | 在本地模拟服务器上用 ImapFlow 验证普通移动、软删除和恢复。分别模拟复制、标记删除、按 UID 清除失败，检查目标引用和重试范围。另覆盖缺少 `COPYUID`、单纯复制、缺少安全移动能力、原生 `MOVE` 和 IMAP4rev2。 |
+| 目标目录预检 | Gmail、Outlook 和 IMAP 的本地模拟对比邮件 ID、已保存选择集和查询型操作的目标写入限制，另覆盖 IMAP 与 Outlook 混合选择集。21 个 IMAP 邮箱按 ID 和选择集分段预检，每段外部请求不超过 50 次。最后一个邮箱的目标无效或不允许写入时，任务不会进入写入审批。 |
+| 移动来源预检 | 对照邮件 ID、已保存选择集和查询三种入口，覆盖 IMAP 当前引用变化、失效成员、Outlook 同邮箱移动及 Outlook 和 Gmail 跨邮箱移动。41 封邮件的来源检查分别使用 3 次 Graph 或 Gmail 批量请求。三个服务商的第 401 封邮件来源不符时，Workflow 续检均返回 `INVALID_ARGUMENT`，任务未进入写入审批。 |
+| 跨邮箱移动审批续期 | 按邮件 ID 和已保存的选择集分别模拟来源、目标及两端令牌过期，以及上游返回 401。`auto` 和 `async` 由 Workflow 续期并核对目录后再请求审批，`sync` 在创建任务前拒绝。来源不符、目标禁止写入、选择集变化或授权失效时，任务在写入审批前失败。选择集未指定来源目录且目标无需续期时，仍可直接进入审批。 |
+| IMAP 同步移动预算 | 同时使用名称和角色规则时，同一邮箱自动移动 3 封、显式同步移动 4 封分别使用 33、42 次模拟外部请求，所有目标引用都能返回。源和目标都命中读取白名单的目录 ID 时，额外配置无关名称不改变 4 封邮件的 27 次请求。模拟 `LIST` 不可用时，收件箱角色和 ID 均能按明确的目录授权完成移动和复制。 |
+| IMAP 跨邮箱移动预算 | 模拟两端按名称限制目录，移动 1 封用了 36 次外部请求。移动 2 封时，显式同步在创建任务前拒绝，自动模式在写入前转入后台，分步完成 2 次复制和 2 次源件删除。仅来源按名称限制时，2 封用 48 次请求同步完成。仅目标按名称限制写入时，读取规则按 ID 或名称匹配均使用 48 次外部请求和 38 次 D1 调用。读取权限要求的角色缺失时，结果隐藏目标引用。 |
+| IMAP 跨邮箱 Workflow 分组 | 通过完整 Workflow 入口模拟移动 2 封邮件。两端都按名称限制时，默认预算下分为两个实例，每个实例使用 27 次外部请求和 22 次 D1 调用。预算设为 500 时，同一实例用 54 次外部请求完成。不限目录时，默认预算下同一实例用 36 次外部请求完成。 |
+| IMAP 草稿和插入预算 | 4 个邮箱各处理 1 封，核对目录 ID 白名单以及增加无关名称后的结果。编辑草稿、回复存草稿、转发存草稿每批均用 36 次模拟外部请求。按 ID 或收件箱角色插入共用 24 次，无需查询目录。 |
+| IMAP 多邮箱同步写入 | 模拟 3 个邮箱各标记 1 封邮件为已读，共 45 次外部请求。同一邮箱标记 4 封共 42 次，均返回全部引用。另覆盖修改状态、编辑草稿、永久删除、无附件回复和转发的超预算场景，核对首次写入前的拒绝和自动转后台行为。 |
+| 目录角色和恢复目标 | Gmail 按 ID 或角色定位回收站和软删除无需请求标签详情，按名称授权时查询标签清单。IMAP 恢复在预演、审批准备和执行时拒绝标有 `\NonExistent` 的目标，并允许恢复到仅标有 `\Noselect` 的实体目录。 |
+| IMAP 写入与重试回归 | 模拟写入前的目录查询、打开目录和读取邮件失败，核对任务项状态及 `job_retry` 恢复后的实际写入次数。另模拟写入回执丢失、标记写入后复核失败和同批不同目录出现不同结果，核对重试范围。 |
+| IMAP 多步写入回归 | 替换草稿时模拟原稿删除失败、新稿 ID 缺失或重复、`UIDVALIDITY` 变化，核对删除命令和新稿引用。单封和批量标记测试覆盖第二条命令被拒绝、未获确认和批内邮件已不存在的情况，确认部分写入不会重试。 |
+| `npm run test:sdk` | 关闭外部网络和 TCP 探测后，Nodemailer 与 PostalMime 的本地 MIME 往返测试通过。公网端点测试另列如下。 |
 | `MAILCP_SDK_NETWORK=1 npm run test:sdk` | Gmail 标签、Gmail SendAs 和 Graph 用户资料的 SDK 请求在 workerd 中收到真实服务预期的 401。Nodemailer 和 PostalMime 完成 MIME 往返。 |
 | `MAILCP_SDK_TCP=1 npm run test:sdk` | 最终运行通过 IMAP 993、SMTP 465 和 SMTP 587 STARTTLS 的公开端点握手。465 在此前复验中出现连接超时，仍需在部署目标检查稳定性。 |
 | `npm run test:live` | 线上首页和 Cloudflare PKCE 跳转通过。其余 14 项需要 MCP 测试授权或专用邮箱。 |
@@ -90,7 +110,7 @@ Worker 版本 `5d54831c-9b14-4b59-a1ae-48f81ffa342a` 将生产实例的 Outlook 
 
 Worker 版本 `1afab1a4-9d4e-4021-8e3e-7213478a7de7` 部署了 ChatGPT 插件的完整和只读入口。Worker 从 ChatGPT 的 CIMD 地址获取元数据时收到 403，因此插件使用动态客户端注册，并只接受配置中列出的完整 OAuth 回调地址。类型检查、12 项单元测试和 4 项 Workerd 集成测试通过。Workerd 使用真实 MCP SDK 验证了两个入口的工具清单、令牌受众、写权限拒绝及附件和原始邮件格式限制。生产环境的动态注册、两个资源的发现与所有者登录跳转均已通过。ChatGPT 安装、所有者同意和真实账号调用待验收。
 
-2026-11-29 将第二个 MCP 入口改为 `/mcp/all-read-only`。两个入口均注册全部 35 个工具。第二个入口为所有工具设置 `readOnlyHint`，可能使客户端跳过写操作确认。
+2026-11-29 将第二个 MCP 入口改为 `/mcp/all-read-only`。两个入口注册同一套工具。第二个入口为所有工具设置 `readOnlyHint`，可能使客户端跳过写操作确认。
 
 版本 `05d738c2-029f-4881-a5fe-7ae5cbc759b4` 已通过 Wrangler 部署到原 Worker。类型检查、12 项单元测试、4 项 workerd 集成测试和 Worker 试构建通过。workerd 使用真实 MCP SDK 确认两个入口具有相同的工具、参数与返回 schema，使用独立的 OAuth 受众。线上两个资源发现端点返回 200，未授权请求返回 401。
 

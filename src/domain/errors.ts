@@ -21,6 +21,27 @@ export class MailcpError extends Error {
   }
 }
 
+export class DispatchCancelled extends MailcpError {
+  constructor() { super("CONFLICT", "The job was cancelled."); }
+}
+
+export class DispatchCheckUnavailable extends MailcpError {
+  constructor() { super("UPSTREAM_UNAVAILABLE", "The authorization check is temporarily unavailable."); }
+}
+
+export class SearchPageLimit extends MailcpError {
+  constructor() { super("SEARCH_INCOMPLETE", "Continue the search with the next cursor."); }
+}
+
+export class SyncWriteDeferred extends MailcpError {
+  constructor() { super("RATE_LIMITED", "The synchronous write request budget is exhausted."); }
+}
+
+export function searchPageLimit(error: unknown) {
+  if (error instanceof SearchPageLimit) return error;
+  if (error instanceof Error && error.cause instanceof SearchPageLimit) return error.cause;
+}
+
 export function invalid(message: string): never {
   throw new MailcpError("INVALID_ARGUMENT", message);
 }
@@ -54,11 +75,21 @@ export function upstreamError(error: unknown, write = false): MailcpError {
     response?: { status?: number; headers?: Headers };
     headers?: Headers;
     authenticationFailed?: boolean;
+    serverResponseCode?: string;
+    responseStatus?: string;
+    mailboxMissing?: boolean;
   } | null;
   const status = data?.statusCode ?? data?.status ?? data?.response?.status;
+  const responseCode = typeof data?.serverResponseCode === "string" ? data.serverResponseCode.toUpperCase() : undefined;
   if (status === 401 || data?.authenticationFailed) return new MailcpError("REAUTH_REQUIRED", "Reconnect the upstream account.");
-  if (status === 403) return new MailcpError("PERMISSION_DENIED", "The upstream service denied this operation.");
-  if (status === 404 || status === 410) return new MailcpError("NOT_FOUND", "The upstream object is unavailable.");
+  if (status === 403 || responseCode === "NOPERM") {
+    return new MailcpError("PERMISSION_DENIED", "The upstream service denied this operation.");
+  }
+  // ImapFlow verifies a plain NO from SELECT/EXAMINE with a follow-up LIST.
+  const missingMailbox = data?.responseStatus === "NO" && !responseCode && data.mailboxMissing === true;
+  if (status === 404 || status === 410 || responseCode === "NONEXISTENT" || missingMailbox) {
+    return new MailcpError("NOT_FOUND", "The upstream object is unavailable.");
+  }
   if (status === 409 || status === 412) return new MailcpError("CONFLICT", "The upstream object changed. Read it again.");
   if (status === 413) return new MailcpError("PAYLOAD_TOO_LARGE", "The upstream service rejected the payload size.");
   if (status === 429) {

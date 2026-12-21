@@ -1,10 +1,21 @@
 import type { AccountRecord } from "../domain/account.ts";
 import { MailcpError, invalid, missing } from "../domain/errors.ts";
-import type { Selector } from "../domain/input.ts";
+import { defaultSelectionTtl, type Selector } from "../domain/input.ts";
+import { cursorIndex, expiredCursor } from "../domain/references.ts";
 import type { Scope } from "../domain/scopes.ts";
+import { approvedReadBytes, responseMetadata, sizedPage } from "../services/budgets.ts";
 import type { Context } from "../services/context.ts";
+import type { JobRow } from "./jobs.ts";
+
+type Builder = Pick<JobRow, "id" | "workflow_id" | "result_json">;
+const activeBuilder = `id=? AND selection_id=? AND workflow_id IS ? AND result_json IS ?
+  AND phase='selecting' AND state='running' AND awaiting_approval=0`;
 
 export type QuerySelector = Extract<Selector, { type: "query" }>;
+export function isWholeMailboxQuery(selector: QuerySelector) {
+  return Object.values(selector.filter).every(value => value === undefined);
+}
+
 export interface Selection {
   id: string;
   resource_type: "message";
@@ -25,15 +36,26 @@ export interface SelectionMember {
   status: "active" | "stale";
 }
 
+export function selectionNeedsPreview(row: Selection) {
+  return row.query_hash.startsWith("whole-mailbox:");
+}
+
+function requireSelection(row: Selection | null | undefined, ready = false) {
+  if (!row || !/^(ids|filtered|whole-mailbox):/.test(row.query_hash)) missing("The selection has expired or is unavailable.");
+  if (ready && row.status !== "ready") invalid("The selection is not ready.");
+  return row;
+}
+
 export class Selections {
   private readonly ctx: Context;
   constructor(context: Context) { this.ctx = context; }
 
-  async create(selector: Selector, accounts: AccountRecord[], ttl = 86_400, scope: Scope = "mail.read") {
+  async create(selector: Exclude<Selector, { type: "selection" }>, accounts: AccountRecord[], ttl = defaultSelectionTtl, scope: Scope = "mail.read") {
     const ctx = this.ctx;
     const db = ctx.env.DB;
     const id = crypto.randomUUID();
-    const hash = ctx.refs.hash("selection-query", selector);
+    const scopeKey = selector.type === "ids" ? "ids" : isWholeMailboxQuery(selector) ? "whole-mailbox" : "filtered";
+    const hash = `${scopeKey}:${ctx.refs.hash("selection-query", selector)}`;
     const initial = selector.type === "ids" ? [...new Set(selector.message_ids)]
       .map(ref => [ctx.parse(ref, "message").account, ref]) : [];
     const status = selector.type === "ids" ? "ready" : "building";
@@ -41,7 +63,7 @@ export class Selections {
     await db.batch([
       db.prepare(`INSERT INTO selections(id,user_id,grant_id,grant_version,resource_type,query_hash,status,complete,member_count,expires_at,permission_revision,read_filtered)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id, ctx.access.userId, ctx.access.grantId, ctx.access.version, "message", hash,
-        status, status === "ready" ? 1 : 0, initial.length, expiresAt, ctx.access.permissionRevision ?? 1, scope === "mail.read" ? 1 : 0),
+        status, status === "ready" ? 1 : 0, initial.length, expiresAt, ctx.access.permissionRevision, scope === "mail.read" ? 1 : 0),
       db.prepare(`INSERT INTO selection_accounts(selection_id,account_id,auth_version)
         SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)`)
         .bind(id, JSON.stringify(accounts.map(account => [account.id, account.auth_version]))),
@@ -50,59 +72,85 @@ export class Selections {
     return this.get(id);
   }
 
-  async get(id: string, ready = false) {
+  private selectionQuery(id: string) {
     const ctx = this.ctx;
-    const row = await ctx.env.DB.prepare(`SELECT id,resource_type,query_hash,status,complete,capped,member_count,revision,expires_at,read_filtered FROM selections
+    return ctx.env.DB.prepare(`SELECT id,resource_type,query_hash,status,complete,capped,member_count,revision,expires_at,read_filtered FROM selections
       WHERE id=? AND user_id=? AND grant_id=? AND grant_version=? AND expires_at>? AND permission_revision=? AND resource_type='message'`)
-      .bind(id, ctx.access.userId, ctx.access.grantId, ctx.access.version, Date.now(), ctx.access.permissionRevision ?? 1).first<Selection>();
-    if (!row) missing("The selection has expired or is unavailable.");
-    if (ready && row.status !== "ready") invalid("The selection is not ready.");
-    return row;
+      .bind(id, ctx.access.userId, ctx.access.grantId, ctx.access.version, Date.now(), ctx.access.permissionRevision);
+  }
+
+  async get(id: string, ready = false) {
+    return requireSelection(await this.selectionQuery(id).first<Selection>(), ready);
   }
 
   async accounts(row: Selection, scope: Scope) {
     const ctx = this.ctx;
     const result = await ctx.env.DB.prepare("SELECT account_id,auth_version FROM selection_accounts WHERE selection_id=? ORDER BY account_id")
       .bind(row.id).all<{ account_id: string; auth_version: number }>();
-    const accounts: AccountRecord[] = [];
-    for (const stored of result.results) {
-      const account = await ctx.require(stored.account_id, [scope]);
-      if (account.auth_version !== stored.auth_version) throw new MailcpError("PERMISSION_DENIED", "A selection account changed. Create a fresh selection.");
-      accounts.push(account);
+    const versions = new Map(result.results.map(row => [row.account_id, row.auth_version]));
+    const accounts = await ctx.allowed([...versions.keys()], scope);
+    if (accounts.some(account => account.auth_version !== versions.get(account.id))) {
+      throw new MailcpError("PERMISSION_DENIED", "A selection account changed. Create a fresh selection.");
     }
     return accounts;
   }
 
-  async members(id: string, after: number, limit: number) {
-    return (await this.ctx.env.DB.prepare(`SELECT ordinal,account_id,original_ref,current_ref,status FROM selection_members
-      WHERE selection_id=? AND ordinal>? ORDER BY ordinal LIMIT ?`).bind(id, after, limit).all<SelectionMember>()).results;
+  private membersQuery(id: string, after: number, limit: number) {
+    return this.ctx.env.DB.prepare(`SELECT ordinal,account_id,original_ref,current_ref,status FROM selection_members
+      WHERE selection_id=? AND ordinal>? ORDER BY ordinal LIMIT ?`).bind(id, after, limit);
   }
 
-  canReadContents(row: Selection, accounts: AccountRecord[]) {
+  async members(id: string, after: number, limit: number) {
+    return (await this.membersQuery(id, after, limit).all<SelectionMember>()).results;
+  }
+
+  async targetAccounts(id: string) {
+    const { results } = await this.ctx.env.DB.prepare(`SELECT DISTINCT account_id FROM selection_members
+      WHERE selection_id=? AND status='active' AND current_ref IS NOT NULL`).bind(id).all<{ account_id: string }>();
+    return results.map(item => item.account_id);
+  }
+
+  canReadContents(row: Selection, accounts: readonly AccountRecord[]) {
     return row.read_filtered === 1 || accounts.every(account => !this.ctx.folderRules(account, "read").length);
   }
 
-  async inspect(id: string, cursor?: string, limit = 20, scope?: Scope) {
+  async readPage(selection: Selection, accounts: readonly AccountRecord[], cursor?: string, limit = 20) {
+    const binding = (revision: number) => this.ctx.binding("selection_get", [selection.id, revision, limit], accounts);
+    const after = this.ctx.refs.position(cursor, binding(selection.revision), cursorIndex, -1);
+    // Appends update the count without changing the revision. Read the header and page in one D1 transaction.
+    const [header, data] = await this.ctx.env.DB.batch<Selection | SelectionMember>([
+      this.selectionQuery(selection.id), this.membersQuery(selection.id, after, limit + 1),
+    ]);
+    const row = requireSelection(header.results[0] as Selection | undefined);
+    if (cursor !== undefined && row.revision !== selection.revision) expiredCursor();
+    const members = data.results as SelectionMember[];
+    return { row, accounts, binding: binding(row.revision), page: members.slice(0, limit), more: members.length > limit };
+  }
+
+  async inspect(id: string, cursor?: string, limit = 20, approved = false) {
     const row = await this.get(id);
+    const accounts = await this.accounts(row, "mail.read");
+    return this.inspectPage(await this.readPage(row, accounts, cursor, limit), approved);
+  }
+
+  async inspectPage({ row, accounts, binding, page, more }: Awaited<ReturnType<Selections["readPage"]>>, approved = false) {
     const ctx = this.ctx;
-    const accounts = await this.accounts(row, scope ?? "mail.read");
     if (!this.canReadContents(row, accounts)) {
       throw new MailcpError("PERMISSION_DENIED", "The selection may include mail outside the allowed folders.");
     }
-    const binding = ctx.binding("selection_get", [id, row.revision, limit], accounts);
-    const after = ctx.refs.position(cursor, binding, -1);
-    const members = await this.members(id, after, limit + 1);
-    const page = members.slice(0, limit);
-    const items = await Promise.all(page.map(async item => {
-      const original = await ctx.canReadMessage(item.original_ref);
-      const current = item.current_ref === item.original_ref ? original
-        : item.current_ref && await ctx.canReadMessage(item.current_ref);
-      return { ...item, original_ref: original ? item.original_ref : undefined, current_ref: current ? item.current_ref : null };
-    }));
-    return {
-      ...this.model(row), items, has_more: members.length > limit,
-      next_cursor: members.length > limit ? ctx.refs.cursor(binding, items[items.length - 1].ordinal) : undefined,
-    };
+    const checked = await ctx.checkMessageReferences(accounts,
+      page.flatMap(item => item.current_ref ? [item.original_ref, item.current_ref] : [item.original_ref]), "page");
+    const items = [];
+    for (const item of page) {
+      if (!checked.has(item.original_ref) || item.current_ref && !checked.has(item.current_ref)) break;
+      items.push({ ...item, original_ref: checked.get(item.original_ref) ? item.original_ref : undefined,
+        current_ref: item.current_ref && checked.get(item.current_ref) ? item.current_ref : null });
+    }
+    if (page.length && !items.length) throw new MailcpError("SEARCH_INCOMPLETE", "The selection member could not be verified within the request budget.");
+    const model = this.model(row);
+    const fields = approved ? model : { ...model, ...responseMetadata("selection_get", ctx.trace) };
+    return { ...model, ...sizedPage(fields, items, more || page.length > items.length,
+      last => ctx.refs.cursor(binding, last.ordinal), approved ? approvedReadBytes : undefined) };
   }
 
   model(row: Selection) {
@@ -113,48 +161,58 @@ export class Selections {
     };
   }
 
-  hash(row: Selection) {
-    return this.ctx.refs.hash("frozen-selection", [row.id, row.revision, row.query_hash, row.member_count, row.complete, row.capped]);
-  }
-
-  private insert(id: string, members: string[][]) {
+  private insert(id: string, members: string[][], afterCheckpoint = false) {
     return this.ctx.env.DB.prepare(`INSERT OR IGNORE INTO selection_members(selection_id,ordinal,account_id,original_ref,current_ref)
       SELECT ?, (SELECT COALESCE(MAX(ordinal)+1,0) FROM selection_members WHERE selection_id=?) + CAST(key AS INTEGER),
-      json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[1]') FROM json_each(?)`)
+      json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[1]') FROM json_each(?)
+      ${afterCheckpoint ? "WHERE changes()=1" : ""}`)
       .bind(id, id, JSON.stringify(members));
   }
 
-  async append(row: Selection, refs: string[], jobId: string, checkpoint: unknown) {
+  async append(row: Selection, refs: string[], job: Builder, checkpoint: unknown) {
     const ctx = this.ctx;
     const db = ctx.env.DB;
     const members = refs.map(ref => [ctx.parse(ref, "message").account, ref]);
-    const encrypted = await ctx.accounts.vault.seal(checkpoint, "job-progress", ctx.access.userId, ctx.access.grantId, jobId);
+    const encrypted = await ctx.accounts.vault.seal(checkpoint, "job-progress", ctx.access.userId, ctx.access.grantId, job.id);
+    // A remap can change which candidates are duplicates. Keep the checkpoint
+    // unchanged so the next step can retry this page against the new revision.
     await db.batch([
-      this.insert(row.id, members),
-      db.prepare(`UPDATE selections SET member_count=(SELECT COUNT(*) FROM selection_members WHERE selection_id=?),
-        expires_at=MAX(expires_at,?) WHERE id=? AND status='building'`).bind(row.id, Date.now() + 3_600_000, row.id),
-      db.prepare(`UPDATE jobs SET result_json=?,updated_at=? WHERE id=? AND phase='selecting'`).bind(encrypted, Date.now(), jobId),
+      db.prepare(`UPDATE jobs SET result_json=?,updated_at=? WHERE ${activeBuilder}
+        AND EXISTS (SELECT 1 FROM selections WHERE id=jobs.selection_id AND status='building' AND revision=?)`)
+        .bind(encrypted, Date.now(), job.id, row.id, job.workflow_id, job.result_json, row.revision),
+      this.insert(row.id, members, true),
+      db.prepare(`UPDATE selections SET member_count=member_count+changes(),
+        expires_at=MAX(expires_at,?) WHERE id=? AND status='building'
+        AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND result_json=?)`)
+        .bind(Date.now() + 3_600_000, row.id, job.id, encrypted),
     ]);
-    return this.get(row.id);
   }
 
-  async markReady(id: string, complete: boolean, capped: boolean) {
-    await this.ctx.env.DB.prepare("UPDATE selections SET status='ready',complete=?,capped=? WHERE id=? AND status='building'")
-      .bind(Number(complete), Number(capped), id).run();
-    return this.get(id);
+  async markReady(id: string, job: Builder, complete: boolean, capped: boolean) {
+    const result = await this.ctx.env.DB.prepare(`UPDATE selections SET status='ready',complete=?,capped=?
+      WHERE id=? AND status='building' AND EXISTS (SELECT 1 FROM jobs WHERE ${activeBuilder})`)
+      .bind(Number(complete), Number(capped), id, job.id, id, job.workflow_id, job.result_json).run();
+    if (result.meta.changes) return this.get(id);
   }
 
   async delete(ids: string[]) {
-    const ctx = this.ctx;
-    const out = [];
-    for (const id of new Set(ids)) {
-      await this.get(id);
-      const deleted = await ctx.env.DB.prepare(`DELETE FROM selections WHERE id=? AND user_id=? AND grant_id=? AND NOT EXISTS
-        (SELECT 1 FROM jobs WHERE selection_id=? AND state IN ('queued','running','cancel_requested')) RETURNING id`)
-        .bind(id, ctx.access.userId, ctx.access.grantId, id).first();
-      if (!deleted) throw new MailcpError("CONFLICT", "An active job is using the selection.");
-      out.push(id);
-    }
-    return { deleted: out };
+    const { env: { DB }, access } = this.ctx;
+    const requested = [...new Set(ids)];
+    const parameters = [JSON.stringify(requested), access.userId, access.grantId, access.version, access.permissionRevision, Date.now()];
+    const visible = `SELECT id FROM selections WHERE id IN (SELECT value FROM json_each(?))
+      AND user_id=? AND grant_id=? AND grant_version=? AND permission_revision=? AND expires_at>?
+      AND resource_type='message' AND (query_hash GLOB 'ids:*' OR query_hash GLOB 'filtered:*' OR query_hash GLOB 'whole-mailbox:*')`;
+    // Materialize the entire authorized set before any cascading deletes. An active job blocks the whole batch.
+    const [found, removed] = await DB.batch([
+      DB.prepare(visible).bind(...parameters),
+      DB.prepare(`WITH targets AS MATERIALIZED (${visible})
+        DELETE FROM selections WHERE id IN (SELECT id FROM targets)
+          AND (SELECT COUNT(*) FROM targets)=?
+          AND NOT EXISTS (SELECT 1 FROM jobs WHERE selection_id IN (SELECT id FROM targets)
+            AND state IN ('queued','running','cancel_requested')) RETURNING id`).bind(...parameters, requested.length),
+    ]);
+    if (found.results.length !== requested.length) missing("The selection has expired or is unavailable.");
+    if (removed.results.length !== requested.length) throw new MailcpError("CONFLICT", "An active job is using the selection.");
+    return { deleted: requested };
   }
 }

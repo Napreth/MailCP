@@ -595,8 +595,6 @@ export function layout(view: BrowserView, title: string, body: Markup, page: "fo
     .permission-folder-name-entry button { min-height: 1.95rem; padding: .2rem .55rem; font-size: .82rem; }
     .permission-folder-name-entry small:empty { display: none; }
     .permission-folder-name-entry small[data-error] { color: var(--danger); }
-    .permission-folder-legacy { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; margin-top: .45rem; }
-    .permission-folder-legacy button { min-height: 1.75rem; padding: .12rem .45rem; font-size: .79rem; }
     .permission-folder-rule:not([hidden]):not(:has(details[open])) { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .5rem; }
     .permission-folder-rule summary {
       display: inline-flex; align-items: center; gap: .45rem; min-height: 1.9rem; padding: .2rem .48rem; font-size: .82rem; font-weight: 570;

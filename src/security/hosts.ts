@@ -29,7 +29,8 @@ export function publicAddress(value: string) {
 export async function publicDestination(host: string) {
   const results = await Promise.allSettled([resolve4(host), resolve6(host)]);
   const addresses = results.flatMap(result => result.status === "fulfilled" ? result.value : []);
-  if (!addresses.length || addresses.some(value => !publicAddress(value))) {
+  if (!addresses.length) throw new MailcpError("UPSTREAM_UNAVAILABLE", "The mail server address could not be resolved.");
+  if (addresses.some(value => !publicAddress(value))) {
     throw new MailcpError("PERMISSION_DENIED", "The mail server did not resolve exclusively to public addresses.");
   }
   return addresses[0];

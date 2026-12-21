@@ -1,7 +1,7 @@
 import * as oidc from "openid-client";
 import { z } from "zod";
 import type { AccountRecord, AccountSettings, Credential } from "../domain/account.ts";
-import { MailcpError, invalid } from "../domain/errors.ts";
+import { MailcpError, invalid, searchPageLimit } from "../domain/errors.ts";
 import type { ProviderKind } from "../domain/model.ts";
 import type { AuthEnv, CommonEnv } from "../env.ts";
 
@@ -13,7 +13,7 @@ export interface OAuthFlow {
   address?: string;
   settings?: AccountSettings;
   displayName?: string | null;
-  account?: { id: string; version: number };
+  account?: { id: string; version: number; settingsUpdatedAt: number };
   scopes: string[];
   verifier: string;
   nonce?: string;
@@ -22,6 +22,7 @@ export interface OAuthFlow {
 export const googleScopes = {
   fullMail: "https://mail.google.com/",
   mailRead: "https://www.googleapis.com/auth/gmail.readonly",
+  mailMetadata: "https://www.googleapis.com/auth/gmail.metadata",
   mailWrite: "https://www.googleapis.com/auth/gmail.modify",
   mailSend: "https://www.googleapis.com/auth/gmail.send",
   mailDraft: "https://www.googleapis.com/auth/gmail.compose",
@@ -29,6 +30,43 @@ export const googleScopes = {
   mailTags: "https://www.googleapis.com/auth/gmail.labels",
   settings: "https://www.googleapis.com/auth/gmail.settings.basic",
 };
+
+export type OAuthProvider = "gmail" | "outlook";
+export const gmailAliasScopes = [googleScopes.settings, googleScopes.fullMail, googleScopes.mailWrite, googleScopes.mailRead];
+
+export function oauthScopes(provider: OAuthProvider, settings: AccountSettings) {
+  if (!settings.policy) invalid("Select account permissions.");
+  const selected = new Set(settings.policy.scopes);
+  const read = selected.has("mail.read");
+  const send = selected.has("mail.send");
+  const insert = selected.has("mail.insert");
+  const purge = selected.has("trash.purge");
+  const modify = (["mail.create", "mail.copy", "mail.modify", "mail.draft.edit", "mail.move", "trash.restore"] as const)
+    .some(scope => selected.has(scope));
+  const manageFolders = selected.has("folder.manage");
+  const manageTags = selected.has("tag.manage");
+  if (provider === "outlook") return ["offline_access", "User.Read",
+    modify || insert || purge || manageFolders ? "Mail.ReadWrite" : read ? "Mail.Read" : "Mail.ReadBasic",
+    manageTags ? "MailboxSettings.ReadWrite" : "MailboxSettings.Read", ...(send ? ["Mail.Send"] : [])];
+  if (purge || modify) return ["openid", "email", "profile", purge ? googleScopes.fullMail : googleScopes.mailWrite];
+  return ["openid", "email", "profile", ...(read ? [googleScopes.mailRead] : []),
+    ...(insert ? [googleScopes.mailInsert] : []),
+    ...(!read || manageFolders || manageTags ? [googleScopes.mailTags] : []), ...(send ? [googleScopes.mailSend] : []),
+    ...(!read && settings.aliases.length ? [googleScopes.settings] : [])];
+}
+
+export function gmailInsertGrantTooBroad(account: Pick<AccountRecord, "provider" | "settings" | "config">) {
+  return account.provider === "gmail" && account.config.kind === "oauth" && account.settings.policy !== undefined
+    && hasExtraGmailInsertScopes(oauthScopes("gmail", account.settings), account.config.scopes);
+}
+
+function hasExtraGmailInsertScopes(allowed: readonly string[], granted: readonly string[]) {
+  const expected = new Set(allowed.map(scope => scope.toLowerCase()));
+  return expected.has(googleScopes.mailInsert) && granted.some(scope => {
+    const value = scope.toLowerCase();
+    return (value === googleScopes.fullMail || value.startsWith("https://www.googleapis.com/auth/gmail.")) && !expected.has(value);
+  });
+}
 
 export const cloudflareLoginIssuer = "https://dash.cloudflare.com";
 export const cloudflareUserDetailsScope = "user-details.read";
@@ -71,7 +109,7 @@ export async function cloudflareUserProfile(tokens: oidc.TokenEndpointResponse) 
   return { id, displayName: fullName || email?.trim() || null };
 }
 
-export async function upstreamConfig(env: CommonEnv, provider: ProviderKind) {
+export async function upstreamConfig(env: CommonEnv, provider: ProviderKind, fetchUpstream?: oidc.CustomFetch) {
   if (provider === "gmail") {
     if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) invalid("Google OAuth is unavailable.");
     const config = new oidc.Configuration({
@@ -82,6 +120,7 @@ export async function upstreamConfig(env: CommonEnv, provider: ProviderKind) {
       jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
     }, env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, oidc.ClientSecretPost(env.GOOGLE_CLIENT_SECRET));
     config.timeout = 15;
+    if (fetchUpstream) config[oidc.customFetch] = fetchUpstream;
     oidc.enableNonRepudiationChecks(config);
     return config;
   }
@@ -93,7 +132,9 @@ export async function upstreamConfig(env: CommonEnv, provider: ProviderKind) {
     const origin = `https://login.microsoftonline.com/${tenant}`;
     if (outlookUsesDeviceCode(env)) {
       const config = await oidc.discovery(new URL(`${origin}/v2.0`), clientId,
-        { token_endpoint_auth_method: "none" }, oidc.None(), { timeout: 15, execute: [oidc.enableNonRepudiationChecks] });
+        { token_endpoint_auth_method: "none" }, oidc.None(), {
+          timeout: 15, execute: [oidc.enableNonRepudiationChecks], [oidc.customFetch]: fetchUpstream,
+        });
       config.timeout = 15;
       return config;
     }
@@ -105,6 +146,7 @@ export async function upstreamConfig(env: CommonEnv, provider: ProviderKind) {
       token_endpoint: `${origin}/oauth2/v2.0/token`,
     }, clientId, { token_endpoint_auth_method: "client_secret_post" }, oidc.ClientSecretPost(secret));
     config.timeout = 15;
+    if (fetchUpstream) config[oidc.customFetch] = fetchUpstream;
     return config;
   }
   return invalid("The provider does not use this OAuth flow.");
@@ -149,12 +191,23 @@ export function credentialFromToken(tokens: { access_token: string; refresh_toke
   return { kind: "oauth", access_token: tokens.access_token, refresh_token: refresh, expires_at: Date.now() + tokens.expires_in * 1000 };
 }
 
-export async function refreshCredential(env: CommonEnv, account: AccountRecord, old: Credential & { kind: "oauth" }) {
+export async function refreshCredential(env: CommonEnv, account: AccountRecord, old: Credential & { kind: "oauth" }, spendExternal?: () => void) {
+  const fetchUpstream: oidc.CustomFetch | undefined = spendExternal && ((url, options) => {
+    spendExternal();
+    const body = options.body instanceof Uint8Array ? new Uint8Array(options.body) : options.body;
+    return fetch(url, { ...options, body });
+  });
   try {
-    const tokens = await oidc.refreshTokenGrant(await upstreamConfig(env, account.provider), old.refresh_token);
-    return { credential: credentialFromToken(tokens, old.refresh_token), scopes: tokens.scope?.split(/\s+/).filter(Boolean) };
+    const tokens = await oidc.refreshTokenGrant(await upstreamConfig(env, account.provider, fetchUpstream), old.refresh_token);
+    const scopes = tokens.scope?.split(/\s+/).filter(Boolean);
+    if (account.provider === "gmail" && account.config.kind === "oauth" && scopes && hasExtraGmailInsertScopes(account.config.scopes, scopes)) {
+      throw new MailcpError("REAUTH_REQUIRED", "Google granted extra Gmail permissions. Authorize the mailbox again.");
+    }
+    return { credential: credentialFromToken(tokens, old.refresh_token), scopes };
   } catch (error) {
     if (error instanceof MailcpError) throw error;
+    const limit = searchPageLimit(error);
+    if (limit) throw limit;
     const name = (error as { error?: string } | null)?.error;
     if (name === "invalid_grant" || name === "invalid_token") throw new MailcpError("REAUTH_REQUIRED", "Reconnect the upstream account.");
     throw new MailcpError("UPSTREAM_UNAVAILABLE", "The upstream token could not be refreshed.");

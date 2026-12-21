@@ -1,6 +1,7 @@
 import { MailcpError } from "./errors.ts";
 import type { AccountStatus, Address, ProviderKind, Service } from "./model.ts";
-import { accountPermissionsFor, permissionForScope, type AccountPermission, type AccountPolicy, type Scope } from "./scopes.ts";
+import { canonical } from "./canonical.ts";
+import { actionRulesAuthority, folderRulesAuthority, isScope, type AccountPolicy, type Scope } from "./scopes.ts";
 
 export interface Server {
   host: string;
@@ -17,30 +18,34 @@ export function defaultMailPort(kind: keyof typeof defaultMailPorts, security: S
 
 export type AccountConfig =
   | { kind: "oauth"; services: Service[]; scopes: string[] }
-  | { kind: "imap"; services: Service[]; imap: Server; smtp?: Server; extensions?: string[]; keywords?: boolean };
+  | { kind: "imap"; services: Service[]; imap: Server; smtp?: Server; smtpVersion?: number; extensions?: string[]; keywords?: boolean };
 
 export interface AccountSettings {
   senderName: string | null;
   aliases: string[];
-  permissions: Record<AccountPermission, boolean>;
   policy?: AccountPolicy;
 }
 
-type AccountSettingsInput = Omit<Partial<AccountSettings>, "permissions"> & { permissions?: Partial<AccountSettings["permissions"]> };
-
-export function accountSettings(value: AccountSettingsInput = {}): AccountSettings {
+export function accountSettings(value: Partial<AccountSettings> = {}): AccountSettings {
   return {
     senderName: value.senderName ?? null,
     aliases: value.aliases ?? [],
-    permissions: { read: true, write: true, send: true, delete: false, ...value.permissions },
-    ...(value.policy ? { policy: value.policy } : {}),
+    ...(value.policy ? { policy: { ...value.policy, scopes: value.policy.scopes.filter(isScope) } } : {}),
   };
 }
 
-export function accountAllows(settings: AccountSettings, scope: Scope, provider: ProviderKind) {
-  if (settings.policy) return scope === "account.read" || scope === "folder.read" || settings.policy.scopes.includes(scope);
-  if (scope === "account.read" || scope === "folder.read") return accountPermissionsFor(provider).some(permission => settings.permissions[permission]);
-  return settings.permissions[permissionForScope(scope, provider)];
+export function accountAllows(settings: AccountSettings, scope: Scope) {
+  return settings.policy !== undefined && (scope === "account.read" || scope === "folder.read" || settings.policy.scopes.includes(scope));
+}
+
+function authority({ aliases, policy }: AccountSettings) {
+  const granted = policy?.scopes.filter(scope => scope !== "account.read" && scope !== "folder.read").sort();
+  return { aliases: [...aliases].sort(), scopes: granted, folders: folderRulesAuthority(policy?.folders),
+    ...actionRulesAuthority(policy?.actions) };
+}
+
+export function sameAccountAuthorization(left: AccountSettings, right: AccountSettings) {
+  return canonical(authority(left)) === canonical(authority(right));
 }
 
 export interface AccountRecord {
@@ -59,11 +64,24 @@ export interface AccountRecord {
 
 export type Credential =
   | { kind: "oauth"; access_token: string; refresh_token: string; expires_at: number }
-  | { kind: "imap"; imap: string; smtp?: string; auth_type: "password" | "oauth2"; smtp_auth_type?: "password" | "oauth2" };
+  | { kind: "imap"; imap: string; smtp?: string; smtpVersion?: number; auth_type: "password" | "oauth2"; smtp_auth_type?: "password" | "oauth2" };
 
-export function senderAddress(account: Pick<AccountRecord, "address" | "settings">, requested?: Address): Address {
+export function displayAddress({ address, name }: Address) {
+  return name ? `${name} <${address}>` : address;
+}
+
+export function effectiveSenderName(configured?: string | null, requested?: string) {
+  return configured ?? requested;
+}
+
+export function senderAddress(account: Pick<AccountRecord, "address" | "settings">, requested?: Address,
+  expectedName?: string | null): Address {
   const address = requested?.address ?? account.address;
   const configured = [account.address, ...account.settings.aliases].find(value => value.toLowerCase() === address.toLowerCase());
   if (!configured) throw new MailcpError("PERMISSION_DENIED", "Use the account address or a configured sending alias.");
-  return { address: configured, name: account.settings.senderName ?? requested?.name };
+  const name = effectiveSenderName(account.settings.senderName, requested?.name);
+  if (expectedName !== undefined && (name ?? null) !== expectedName) {
+    throw new MailcpError("CONFLICT", "The sending name changed. Submit the operation again.");
+  }
+  return { address: configured, name };
 }

@@ -14,7 +14,7 @@ async function showPage(data: PageData, address: URL) {
   document.body.replaceChildren(...page.body.childNodes);
   if (data.page === "permissions" || data.page === "consent" || data.page === "account" || data.page === "new-account") {
     const script = document.createElement("script");
-    script.src = "/assets/permission-editor.js?v=mailbox-recovery";
+    script.src = "/assets/permission-editor.js?v=folder-warnings";
     document.body.appendChild(script);
   }
   const hash = location.hash.slice(1);
