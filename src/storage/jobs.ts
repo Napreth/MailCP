@@ -17,6 +17,31 @@ import type { QuerySelector, Selection } from "./selections.ts";
 export const activeJob = ["queued", "running", "cancel_requested"] as const;
 export function isActive(state: JobState) { return (activeJob as readonly string[]).includes(state); }
 export const jobRetention = 30 * 86_400_000;
+
+// A sender can see the outcome without read access to the draft. Never copy
+// arbitrary provider text, message IDs or account IDs into this restricted view.
+function deliveryWarnings(warnings?: Warning[]) {
+  const safe: Warning[] = [];
+  for (const { code, message } of warnings ?? []) {
+    switch (code) {
+      case "PARTIAL_FAILURE":
+        safe.push({ code, message: /^SMTP rejected \d+ recipient\(s\)\.$/.test(message)
+          ? message : "Some recipients were rejected. Check delivery before retrying." });
+        break;
+      case "SENT_COPY_UNCONFIRMED":
+        safe.push({ code, message: "SMTP accepted the message. MailCP could not confirm a copy in Sent. Do not resend." });
+        break;
+      case "DRAFT_RETAINED":
+        safe.push({ code, message: "The original draft remains in the mailbox." });
+        break;
+      case "DRAFT_CLEANUP_UNCONFIRMED":
+        safe.push({ code, message: "Removal of the original draft could not be confirmed." });
+        break;
+    }
+  }
+  return safe.length ? safe : undefined;
+}
+
 export const retryableItemErrors = "'RATE_LIMITED','UPSTREAM_UNAVAILABLE'";
 const retryableTarget = `i.status='failed' AND i.error_code IN (${retryableItemErrors})
   AND (jobs.selection_id IS NULL OR EXISTS (SELECT 1 FROM selection_members m
@@ -491,12 +516,16 @@ export class JobStore {
       const previous = mutation?.previous_id && checked.get(mutation.previous_id) ? mutation.previous_id : undefined;
       const visible = (!item.target_ref || targetRef) && (!item.resulting_ref || resultRef)
         && (!destination || ctx.access.scopes.get(destination)?.has("mail.read"));
+      const scopes = ctx.access.scopes.get(item.account_id);
+      const itemWarnings = visible && (!mutation?.accepted || scopes?.has("mail.read")) ? mutation?.warnings
+        : mutation?.accepted && scopes?.has("mail.send")
+          ? deliveryWarnings(mutation.warnings) : undefined;
       items.push({
         ordinal: item.ordinal, target_ref: targetRef, status: item.status, attempts: item.attempts,
         error_code: item.error_code ?? undefined, resulting_ref: resultRef,
         result: mutation && { accepted: mutation.accepted, resulting_ref: mutation.resulting_ref, id: resultRef, previous_id: previous,
           destination_account_id: destination && ctx.access.scopes.get(destination)?.has("account.read") ? destination : undefined,
-          warnings: visible ? mutation.warnings : undefined },
+          warnings: itemWarnings },
       });
     }
     if (page.length && !items.length) throw new MailcpError("SEARCH_INCOMPLETE", "Could not verify the next job item within the request budget.");

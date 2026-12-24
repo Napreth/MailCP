@@ -712,9 +712,12 @@ export class Reader {
     let offset = start.offset;
     let source = start.source;
     let revision: string | undefined = start.revision;
-    let remaining = input.budget?.max_total_chars ?? defaultReadLimits.totalChars;
-    const charLimit = input.budget?.max_chars_per_message ?? defaultReadLimits.charsPerMessage;
     const format = input.format ?? defaultReadFormats.message_get;
+    // MIME carries the entire wire message, often including encoded files.
+    // Use the available response budget unless the client chose a smaller page.
+    const mimeLimit = format === "mime" ? defaultReadLimits.mimeChars : undefined;
+    let remaining = input.budget?.max_total_chars ?? mimeLimit ?? defaultReadLimits.totalChars;
+    const charLimit = input.budget?.max_chars_per_message ?? mimeLimit ?? defaultReadLimits.charsPerMessage;
     const pageBytes = (this.jobId ? approvedReadBytes : responseBytes) - 6000;
     const items: unknown[] = [];
     let bytes = 0;
@@ -730,12 +733,29 @@ export class Reader {
         let next: ReturnType<typeof cut> | undefined;
         let nextRevision: string | undefined;
         let count = 0;
-        if (format === "raw") {
+        if (format === "raw" || format === "mime") {
           const file = await ctx.mail(target.account, provider =>
             ctx.readMessageData(target.account, provider, target.ref, () => provider.raw(target.ref, binary)));
           binary -= file.data.byteLength;
-          resource = { account: target.account, source: target.id, file };
-          result = { id: target.id, name: file.name, mime_type: file.mimeType };
+          if (format === "raw") {
+            resource = { account: target.account, source: target.id, file };
+            result = { id: target.id, name: file.name, mime_type: file.mimeType };
+          } else {
+            const data = Buffer.from(file.data);
+            const utf8 = data.toString("utf8");
+            const encoding = Buffer.from(utf8).equals(data) ? "utf8" : "base64";
+            const content = encoding === "utf8" ? utf8 : data.toString("base64");
+            const detail = { id: target.id, mime: { encoding, content: "" }, body_offset: offset, truncated: false };
+            next = bodySegment(content, Math.min(remaining, charLimit), offset, pageBytes - bytes - byteLength(detail));
+            if (revision || next.truncated) {
+              nextRevision = ctx.refs.bodyRevision(target.id, "mime", encoding, content);
+              if (revision && revision !== nextRevision) throw new MailcpError("CONFLICT", "The MIME message changed between pages.");
+            }
+            count = next.content.length;
+            detail.mime.content = next.content;
+            detail.truncated = next.truncated;
+            result = detail;
+          }
         } else {
           const message = await ctx.mail(target.account, provider => ctx.readMessage(target.account, provider, target.ref, {
             format, headers: input.include_headers, attachments: input.include_attachment_metadata,
@@ -779,7 +799,8 @@ export class Reader {
           if (items.length) break;
           throw new MailcpError("SEARCH_INCOMPLETE", "Reading this message exceeded the request budget.");
         }
-        if (format === "raw" && error instanceof MailcpError && error.code === "PAYLOAD_TOO_LARGE" && binary < maxBinary) break;
+        // Retry the current message on a new page only if this one advanced.
+        if (items.length && (format === "raw" || format === "mime") && error instanceof MailcpError && error.code === "PAYLOAD_TOO_LARGE" && binary < maxBinary) break;
         const failure = { id: target.id, error: publicError(error, ctx.trace) };
         const size = byteLength(failure) + 16;
         if (items.length && bytes + size > pageBytes) break;

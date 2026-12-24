@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomInt } from "node:crypto";
 import dns from "node:dns/promises";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:net";
 import { Duplex } from "node:stream";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { test, type TestContext } from "node:test";
+import { beforeEach, test, type TestContext } from "node:test";
 import { CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, Client, PROTOCOL_VERSION_META_KEY, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { Miniflare, convertV4MiniflareOptions, type V4WorkerOptions } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 import { calculatePKCECodeChallenge, randomPKCECodeVerifier } from "openid-client";
 import { unstable_splitSqlQuery } from "wrangler";
 import { transformSync } from "esbuild";
@@ -23,7 +25,7 @@ import { References, type Ref } from "../../src/domain/references.ts";
 import { allowsFolders, scopes, type ActionRules, type FolderPolicy, type FolderRule, type FolderRules, type Scope } from "../../src/domain/scopes.ts";
 import { Accounts, accountSnapshot } from "../../src/storage/accounts.ts";
 import { continueJob, jobScopes, JobStore, requeueJobItems, terminal, type JobItem, type JobRow, type ReadSubmission } from "../../src/storage/jobs.ts";
-import { cleanDownloads, storeForwardMime, type Download } from "../../src/storage/resources.ts";
+import { cleanDownloads, uploadFile, storeForwardMime, type Download } from "../../src/storage/resources.ts";
 import { Selections } from "../../src/storage/selections.ts";
 import { MailHistory } from "../../src/storage/mail-history.ts";
 import { SearchBudget } from "../../src/storage/search-budget.ts";
@@ -35,7 +37,8 @@ import { confirmationPreview, targetPageSize } from "../../src/admin/confirmatio
 import { pageView } from "../../src/admin/i18n.ts";
 import { submittedRules } from "../../src/admin/client-permissions.ts";
 import { publicAccount } from "../../src/providers/capabilities.ts";
-import { checkSize, mime, parseMime } from "../../src/providers/mime.ts";
+import { checkSize, mime, parseAddresses, parseMime, presentBody } from "../../src/providers/mime.ts";
+import { envelope, wireParts } from "../../src/providers/mime-headers.ts";
 import { Graph } from "../../src/providers/graph.ts";
 
 const issuer = "https://mailcp.localhost";
@@ -56,6 +59,7 @@ const imapTagConfig = {
 const bundle = new URL("../../.wrangler/build/mailcp/", import.meta.url);
 const base = {
   name: "mailcp",
+  host: "127.0.0.1", port: 0,
   compatibilityDate: "2026-11-27",
   compatibilityFlags: ["global_fetch_strictly_public"],
   modulesRoot: fileURLToPath(bundle),
@@ -65,7 +69,24 @@ const base = {
   kvNamespaces: { OAUTH_KV: "mailcp-runtime" },
   workflows: { JOBS: { name: "mailcp-jobs", className: "MailcpWorkflow" } },
   bindings: { PUBLIC_ORIGIN: issuer, DATA_KEYS: JSON.stringify({ 1: key }), DATA_KEY_VERSION: "1", SIGNING_KEY: key },
-} satisfies V4WorkerOptions;
+} satisfies V4MiniflareOptions;
+
+// Some systems allocate ephemeral ports that Fetch forbids. Miniflare uses
+// Fetch for its local D1 proxy too. Pick a free high loopback port per test.
+beforeEach(async () => {
+  for (let attempt = 0; ; attempt++) {
+    const port = randomInt(49152, 65536);
+    await using server = createServer();
+    try {
+      server.listen(port, base.host);
+      await once(server, "listening");
+      base.port = port;
+      return;
+    } catch (error) {
+      if (attempt >= 7 || !["EADDRINUSE", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
+  }
+});
 
 // Load Worker modules for direct storage and IMAP tests. The fixtures supply all I/O.
 const sourceRoot = new URL("../../src/", import.meta.url).href;
@@ -73,7 +94,11 @@ const connectionsSource = new URL("admin/connections.ts", sourceRoot).href;
 const smtpProbeModule = `data:text/javascript,${encodeURIComponent(`
   export const smtpProbes = [];
   export const smtpDrafts = [];
-  export async function sendSmtp(_server, _auth, draft, extra) { await extra?.beforeSend?.(); smtpDrafts.push(draft); return []; }
+  export async function sendSmtp(_server, _auth, draft, extra) {
+    await extra?.beforeSend?.();
+    smtpDrafts.push(draft);
+    return { sent: { messageId: "<sent@example.test>", date: new Date(), baseBoundary: "fixture" } };
+  }
   export async function probeSmtp(server) { smtpProbes.push(server); }
 `)}`;
 const workerModules = registerHooks({
@@ -150,16 +175,35 @@ function secureCookie(response: Response, name: string) {
   return pair;
 }
 
+const binaryAttachment = Buffer.from([0, 0xff, 10, 13, 10, 0x81, 10, 65]);
+const binaryWithCR = Buffer.concat([binaryAttachment, Buffer.from("\r\r")]);
+const emptyBinaryPart = ["Content-Type: application/octet-stream", "Content-Disposition: attachment; filename=zero.bin",
+  "Content-Transfer-Encoding: binary"].join("\r\n");
+function singleBinaryMessage(headers: string, data = binaryAttachment) {
+  return Buffer.concat([Buffer.from(headers + "\r\nContent-Type: application/octet-stream\r\n"
+    + "Content-Disposition: attachment; filename=old.bin\r\nX-Original: keep\r\nContent-Transfer-Encoding: binary\r\n\r\n"),
+  data]);
+}
+function binaryMessage(headers: string, data = binaryAttachment, pad = "") {
+  return Buffer.concat([singleBinaryMessage(headers + "\r\n--binary-part" + pad, data),
+    Buffer.from("\r\n--binary-part--" + pad + "\r\n")]);
+}
+
 test("draft edits preserve omitted attachments and explicitly clear an empty list on Gmail and IMAP", async () => {
-  const ctx = new Context(base.bindings as unknown as ResourceEnv, {
+  const ctx = mockReviewContext({
     userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map(),
   });
   const bytes = Buffer.from([0, 42, 127, 255]);
   const replyTo = [{ name: "Support", address: "reply@example.test" }, { name: "", address: "team@example.test" }];
-  const original = await mime({ subject: "Old", replyTo, body: { type: "html", content: '<p>Original body</p><img src="cid:logo@test">' },
+  const textAlternative = "Plain text only — 独立正文";
+  const body = await mime({ subject: "Old", replyTo, textAlternative, body: { type: "html", content: '<p>Original body</p><img src="cid:logo@test">' },
     attachments: [{ name: "preserve.bin", mimeType: "application/octet-stream", data: bytes },
       { name: "logo.png", mimeType: "image/png", data: bytes, contentId: "logo@test" }] });
   for (const provider of ["gmail", "imap"] as const) {
+    let original: Buffer = Buffer.concat([Buffer.from("From: Ann <ann@example.test>, Ben <ben@example.test>\r\n"
+      + "Sender: Team <team@example.test>\r\nTo: Guest <recipient@example.test>\r\n"
+      + "Cc: copy@example.test\r\nBcc: private@example.test\r\nIn-Reply-To: <parent@example.test>\r\n"
+      + "References: <root@example.test> <parent@example.test>\r\n"), body]);
     const account = { id: crypto.randomUUID(), provider, address: "sender@example.test", settings: accountSettings(), auth_version: 1,
       config: provider === "gmail" ? { kind: "oauth", services: ["mail"], scopes: [] }
         : { ...imapTagConfig, smtp: imapTagConfig.imap, smtpVersion: 1 } } as AccountRecord;
@@ -167,7 +211,10 @@ test("draft edits preserve omitted attachments and explicitly clear an empty lis
     const written: Buffer[] = [];
     const gmail = new Gmail({ account, refs }, "fixture");
     Object.defineProperty(gmail, "api", { value: {
-      messages: { get: async () => ({ data: { id: "draft", labelIds: ["DRAFT"], raw: original.toString("base64url") } }) },
+      messages: { get: async ({ id }: { id: string }) => ({ data: id === "source"
+        ? { id, payload: { filename: "new.bin", mimeType: "application/octet-stream",
+          body: { data: binaryAttachment.toString("base64url") } } }
+        : { id: "draft", labelIds: ["DRAFT"], raw: original.toString("base64url") } }) },
       drafts: {
         list: async () => ({ data: { drafts: [{ id: "d", message: { id: "draft" } }] } }),
         get: async () => ({ data: { message: { id: "draft", raw: original.toString("base64url") } } }),
@@ -182,11 +229,16 @@ test("draft edits preserve omitted attachments and explicitly clear an empty lis
     const originalFlags = ["\\Draft", "\\Seen", "\\Flagged", "\\Answered", "MyTag", "$Forwarded"];
     const client = {
       capabilities: new Set(["UIDPLUS"]), enabled: new Set(),
-      mailboxOpen: async () => ({ path: "Drafts", uidValidity: 1n }),
-      fetchOne: async () => ({ uid: 7, flags: new Set([...originalFlags, "\\Recent"]),
+      list: async () => [{ path: "Sent", name: "Sent", flags: new Set() }],
+      mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      search: async (): Promise<number[]> => [],
+      fetchOne: async (id: string) => ({ uid: Number(id), flags: new Set([...originalFlags, "\\Recent"]),
         envelope: { to: [{ address: "recipient@example.test" }] }, source: original }),
-      async append(_path: string, raw: Buffer, flags: string[]) {
-        assert.deepEqual(new Set(flags), new Set(originalFlags));
+      fetchAll: async () => [{ uid: 9, bodyStructure: { part: "1", type: "application/octet-stream",
+        disposition: "attachment", dispositionParameters: { filename: "new.bin" } } }],
+      download: async () => ({ content: [binaryAttachment] }),
+      async append(path: string, raw: Buffer, flags: string[]) {
+        assert.deepEqual(new Set(flags), new Set(path === "Sent" ? ["\\Seen"] : originalFlags));
         written.push(raw);
         return { uid: 8, uidValidity: 1n };
       },
@@ -194,13 +246,30 @@ test("draft edits preserve omitted attachments and explicitly clear an empty lis
     };
     Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
     ctx.mail = async (_account, call) => call(provider === "gmail" ? gmail : imap);
-    for (const content of [{ subject: "Edited" }, { subject: "Edited", attachments: [] }]) {
+    const author = { address: "author@example.org", name: "Draft author" };
+    for (const content of [{ subject: "Edited" }, { subject: "Edited", from: author },
+      { subject: "Edited", from: author, attachments: [], cc: [], bcc: [] }]) {
       const { operation } = writeRequest("message_update", { selector: { type: "ids", message_ids: [message] }, content });
       await new Writer(ctx).apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } },
         { accountId: account.id, authVersion: 1, ref: message, index: 0, ordinal: 0 }, "job", account);
       const result = await parseMime(written.shift()!);
       assert.equal(result.subject, "Edited");
+      if (content.from) {
+        assert.deepEqual(result.from, author);
+        assert.equal(result.sender, undefined);
+      } else {
+        assert.deepEqual(parseAddresses(result.headers.find(header => header.key === "from")?.value).map(a => a.address),
+          ["ann@example.test", "ben@example.test"]);
+        assert.deepEqual(result.sender, { name: "Team", address: "team@example.test" });
+      }
+      assert.deepEqual(result.to, [{ address: "recipient@example.test", name: "Guest" }]);
+      assert.deepEqual(result.cc?.map(a => a.address) ?? [], content.cc ? [] : ["copy@example.test"]);
+      assert.deepEqual(result.bcc?.map(a => a.address) ?? [], content.bcc ? [] : ["private@example.test"]);
+      assert.equal(result.inReplyTo, "<parent@example.test>");
+      assert.equal(result.references, "<root@example.test> <parent@example.test>");
+      assert.ok(!result.headers.some(h => h.key === "x-email-mcp-origin"));
       assert.deepEqual(result.replyTo, replyTo);
+      assert.equal(result.text?.trim(), textAlternative);
       assert.match(result.html!, /Original body/);
       assert.equal(result.attachments.length, content.attachments ? 0 : 2, provider);
       if (!content.attachments) {
@@ -211,18 +280,122 @@ test("draft edits preserve omitted attachments and explicitly clear an empty lis
         assert.deepEqual(Buffer.from(file.content as ArrayBuffer), bytes);
       }
     }
+    const file = { source: "existing" as const,
+      message_id: provider === "gmail" ? refs.id(account.id, "message", "source") : refs.id(account.id, "message", "INBOX", "1", "9"),
+      attachment_id: provider === "gmail" ? refs.id(account.id, "attachment", "source", "0")
+        : refs.id(account.id, "attachment", "INBOX", "1", "9", "1") };
+    const plain = "Subject: still body\r\n\r\n  Keep this text.\t";
+    const headerless = binaryMessage("Subject: Outer\r\nContent-Type: multipart/mixed; boundary=binary-part\r\n\r\n"
+      + "--binary-part \t\r\n\r\n" + plain, binaryWithCR, "\t ");
+    const editFiles = async (input: Buffer, attachments: (typeof file)[], body: string, part?: string) => {
+      original = input;
+      const { operation } = writeRequest("message_update", inputs.message_update.parse({
+        selector: { type: "ids", message_ids: [message] }, content: { attachments },
+      }));
+      await new Writer(ctx).apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } },
+        { accountId: account.id, authVersion: 1, ref: message, index: 0, ordinal: 0 }, "job", account);
+      const output = written.shift()!;
+      const parsed = await parseMime(output);
+      assert.equal(parsed.subject, "Outer");
+      assert.equal(parsed.attachments.length, attachments.length);
+      if (attachments.length) {
+        const boundary = /boundary="([^"]+)"/.exec(output.toString("latin1"))![1];
+        const child = wireParts(output, boundary, 2)![0];
+        if (part !== undefined) assert.deepEqual(child, Buffer.from(part));
+        else assert.deepEqual(envelope(child).body, Buffer.from(body));
+        assert.equal(parsed.attachments[0].filename, "new.bin");
+        assert.deepEqual(Buffer.from(parsed.attachments[0].content as ArrayBuffer), binaryAttachment);
+      } else assert.deepEqual(envelope(output).body, Buffer.from(body));
+      return output;
+    };
+    const onlyHeader = "Content-Type: text/plain";
+    const noBody = Buffer.from(["Subject: Outer", "Content-Type: multipart/mixed; boundary=z", "",
+      "--z", onlyHeader, "--z", emptyBinaryPart, "--z--"].join("\r\n"));
+    for (const [input, bodyText, part] of [[headerless, plain, "\r\n" + plain], [noBody, "", onlyHeader]] as const) {
+      await editFiles(input, [file], bodyText, part);
+      const cleared = await editFiles(input, [], bodyText);
+      await editFiles(cleared, [file], bodyText);
+    }
+    const mixed = "Subject: Original\r\nContent-Type: multipart/mixed; boundary=binary-part\r\n\r\n"
+      + "--binary-part\r\nContent-Type: text/plain\r\n\r\nOld";
+    for (const [input, sample] of [[singleBinaryMessage("Subject: Original"), binaryAttachment],
+      [binaryMessage(mixed), binaryAttachment], [binaryMessage(mixed, binaryWithCR), binaryWithCR],
+      [binaryMessage(mixed, binaryWithCR, " \t"), binaryWithCR]] as const) {
+      original = input;
+      for (const content of [{ subject: "Edited" }, { body: { type: "text" as const, content: "New\nbody" } }]) {
+        const { operation } = writeRequest("message_update", { selector: { type: "ids", message_ids: [message] }, content });
+        await new Writer(ctx).apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } },
+          { accountId: account.id, authVersion: 1, ref: message, index: 0, ordinal: 0 }, "job", account);
+        const raw = written.shift()!;
+        assert.ok(raw.includes("X-Original: keep"));
+        assert.ok(raw.includes(Buffer.concat([sample, Buffer.from("\r\n--")])) || raw.subarray(-sample.length).equals(sample));
+        const parsed = await parseMime(raw);
+        assert.deepEqual(Buffer.from(parsed.attachments[0].content as ArrayBuffer), sample);
+        if (content.body) assert.equal(parsed.text?.trim(), content.body.content);
+      }
+    }
     if (provider === "imap") {
+      original = Buffer.from(body);
       const review = await imap.message(refs.parse(message, "message"), { format: "text" });
       assert.deepEqual(review.reply_to, replyTo);
       const before = smtpDrafts.length;
       await assert.rejects(imap.write({ action: "message_send", message: refs.parse(message, "message") },
         async () => { throw new MailcpError("PERMISSION_DENIED", "Revoked"); }), { code: "PERMISSION_DENIED" });
       assert.equal(smtpDrafts.length, before);
-      await imap.write({ action: "message_send", message: refs.parse(message, "message") });
-      const sent = await parseMime(await mime(smtpDrafts.pop()!));
+      assert.equal(written.length, 0);
+      const success = await imap.write({ action: "message_send", message: refs.parse(message, "message") });
+      assert.equal(success.resulting_ref, "removed");
+      assert.equal(smtpDrafts.splice(before).length, 1);
+      const sent = await parseMime(written.shift()!);
+      assert.equal(sent.messageId, "<sent@example.test>");
       assert.deepEqual(sent.replyTo, replyTo);
+      assert.equal(sent.text?.trim(), textAlternative);
       assert.match(sent.html!, /cid:logo@test/);
       assert.equal(sent.attachments.find(file => file.filename === "logo.png")?.contentId, "<logo@test>");
+      const ref = refs.parse(message, "message");
+      await assert.rejects(imap.write({ action: "message_send", message: ref, content: { from: author } }),
+        { code: "PERMISSION_DENIED" });
+      assert.equal(smtpDrafts.length, before);
+      const alias = { address: "support@example.test", name: "Help desk" };
+      account.settings.aliases = [alias.address];
+      account.settings.senderName = "Default";
+      const content = { from: alias, subject: "Revised", body: { type: "text" as const, content: "Revised body" },
+        to: [], cc: [], bcc: [{ address: "new@example.test" }] };
+      const { operation } = writeRequest("message_send", inputs.message_send.parse({ message_ids: [message], content }));
+      ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
+      ctx.beginRead = async () => {};
+      const writer = new Writer(ctx);
+      const targets = await writer.targets(operation);
+      const { preview } = await writer.preview(operation, targets, 1);
+      assert.equal(preview.effects[0].senderName, alias.name);
+      assert.equal(preview.effects[0].account, alias.address);
+      assert.deepEqual(preview.effects[0].to, []);
+      assert.deepEqual(preview.effects[0].bcc, ["new@example.test"]);
+      assert.equal(preview.effects[0].body_preview, "Revised body");
+      const empty = writeRequest("message_send", { message_ids: [message], content: { ...content,
+        subject: "", body: { type: "text", content: "" } } }).operation;
+      const emptyPreview = await writer.preview(empty, await writer.targets(empty), 1);
+      const page = await confirmationPreview(ctx, { operation: empty, preview: emptyPreview.preview });
+      const details = page.entries[0].fields;
+      for (const label of ["to", "cc"]) {
+        assert.deepEqual(details.find(entry => entry.label === label)?.values, [{ detail: "clear" }]);
+      }
+      assert.deepEqual(details.find(entry => entry.label === "bcc")?.values, ["new@example.test"]);
+      assert.deepEqual(details.filter(entry => entry.label === "action").flatMap(entry => entry.values),
+        [{ detail: "clearSubject" }, { detail: "clearBody" }]);
+      await imap.write({ action: "message_send", message: ref, content });
+      const [outgoing] = smtpDrafts.splice(before);
+      assert.deepEqual(outgoing.from, alias);
+      assert.deepEqual(outgoing.body, content.body);
+      assert.deepEqual(outgoing.to, []);
+      assert.deepEqual(outgoing.bcc, content.bcc);
+      const copy = await parseMime(written.shift()!);
+      assert.deepEqual(copy.from, alias);
+      assert.equal(copy.subject, content.subject);
+      assert.equal(copy.bcc?.[0].address, content.bcc[0].address);
+      assert.equal(copy.text?.trim(), content.body.content);
+      assert.equal(copy.html, undefined);
+      assert.equal(copy.attachments.length, 2);
       let cleanup = 0;
       client.messageDelete = async () => { cleanup++; throw new Error("Lost delete response"); };
       const delivered: MutationResult = await imap.write({ action: "message_send", message: refs.parse(message, "message") });
@@ -231,6 +404,18 @@ test("draft edits preserve omitted attachments and explicitly clear an empty lis
       assert.equal(delivered.resulting_ref, "unresolved");
       assert.equal(delivered.warnings?.at(-1)?.code, "DRAFT_CLEANUP_UNCONFIRMED");
       assert.equal(smtpDrafts.splice(before).length, 1);
+      const append = client.append;
+      // The only copy the server has is already marked \Deleted. An
+      // unfiltered search would return it and incorrectly permit cleanup.
+      client.search = async (query?: { deleted?: boolean }) => query?.deleted === false ? [] : [12];
+      client.append = async () => { throw new Error("Lost APPEND response"); };
+      const uncertain: MutationResult = await imap.write({ action: "message_send", message: refs.parse(message, "message") });
+      assert.equal(uncertain.accepted, true);
+      assert.equal(uncertain.retainsSource, true);
+      assert.deepEqual(uncertain.warnings?.map(w => w.code), ["SENT_COPY_UNCONFIRMED", "DRAFT_RETAINED"]);
+      assert.equal(cleanup, 1);
+      assert.equal(smtpDrafts.splice(before).length, 1);
+      client.append = append;
       client.capabilities.clear();
       const retained: MutationResult = await imap.write({ action: "message_send", message: refs.parse(message, "message") });
       assert.equal(cleanup, 1);
@@ -240,11 +425,1335 @@ test("draft edits preserve omitted attachments and explicitly clear an empty lis
   }
 });
 
+function alternativeMessage(text: string, html: string) {
+  return Buffer.from(["Subject: Original", "MIME-Version: 1.0", "Content-Type: multipart/alternative; boundary=parts", "",
+    "--parts", "Content-Type: text/plain", "", text, "--parts", "Content-Type: text/html", "", html, "--parts--", ""].join("\r\n"));
+}
+
+const numberedBody = {
+  html: '<ol start="7"><li>Verify 10<sup>4</sup> units</li><li value="10">H<sub>2</sub>O</li></ol>',
+};
+const wrappedCode = {
+  html: '<div style="white-space:pre-wrap">if ready:\n    submit()\n    archive()</div>',
+  text: "if ready:\n    submit()\n    archive()",
+};
+const structuredBodies = [numberedBody, wrappedCode, { html: "<table><tr><td>Qty</td><td>12</td></tr></table>" }];
+const revisedDates = '<p><s style="text-decoration:none">Monday</s> <del style="text-decoration-line:underline">Tuesday</del> <s>Old</s></p>';
+
+function checkBodyReview(page: string, delivered: string, sample: typeof structuredBodies[number]) {
+  assert.match(page, /<iframe[^>]*sandbox=""[^>]*srcdoc=/s);
+  assert.match(page, /&lt;s&gt;Old&lt;\/s&gt;/);
+  assert.doesNotMatch(page, /<s style=/);
+  assert.equal(delivered.trim(), sample.html + revisedDates);
+}
+
+test("Gmail and IMAP read and forward the populated alternative when the preferred part is empty", async () => {
+  for (const provider of ["gmail", "imap"] as const) {
+    const account = { id: crypto.randomUUID(), address: "owner@example.test", provider, settings: accountSettings(),
+      config: provider === "gmail" ? { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] } : imapTagConfig } as AccountRecord;
+    const id = provider === "gmail" ? refs.id(account.id, "message", "mail") : refs.id(account.id, "message", "INBOX", "1", "7");
+    const message = refs.parse(id, "message");
+    const drafts: Buffer[] = [];
+    let raw = alternativeMessage("", "<p>Visible &amp; safe</p><script>hidden</script>");
+    const gmail = new Gmail({ account, refs }, "fixture");
+    Object.defineProperty(gmail, "api", { value: {
+      messages: { get: async () => ({ data: { id: "mail", labelIds: ["INBOX"], raw: raw.toString("base64url") } }) },
+      drafts: { create: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
+        drafts.push(Buffer.from(requestBody.message.raw, "base64url"));
+        return { data: { message: { id: "forward" } } };
+      } },
+    } });
+    const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture" });
+    const client = {
+      capabilities: new Set(),
+      mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      fetchOne: async () => ({ uid: 7, flags: new Set(), envelope: { subject: "Original" }, source: raw }),
+      list: async () => [{ path: "Drafts", name: "Drafts", flags: new Set(["\\Drafts"]) }],
+      append: async (path: string, bytes: Buffer) => {
+        assert.equal(path, "Drafts");
+        drafts.push(bytes);
+        return { uid: 8, uidValidity: 1n };
+      },
+    };
+    Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    const adapter = provider === "gmail" ? gmail : imap;
+    const read = async (format: "text" | "html") => (await adapter.message(message, { format })).body;
+    assert.deepEqual(await read("text"), { type: "text", content: "Visible & safe" }, provider);
+    assert.deepEqual(await read("html"), { type: "html", content: "<p>Visible &amp; safe</p>" }, provider);
+    for (const type of ["text", "html"] as const) {
+      await adapter.write({ action: "message_forward", mode: "draft", message,
+        draft: { from: { address: account.address }, body: { type, content: "My note" } } });
+      const forwarded = (await parseMime(drafts.shift()!))[type]!;
+      assert.match(forwarded, type === "text" ? /My note.*> Visible & safe/s : /My note.*<blockquote>.*Visible &amp; safe/s);
+      assert.doesNotMatch(forwarded, /hidden/);
+    }
+    raw = alternativeMessage("Plain only", "");
+    assert.deepEqual(await read("html"), { type: "text", content: "Plain only" }, provider);
+    raw = alternativeMessage("\u200b", "<h2>Ticket eXb32</h2>");
+    assert.equal((await read("text"))?.content, "Ticket eXb32", provider);
+    await adapter.write({ action: "message_forward", mode: "draft", message,
+      draft: { from: { address: account.address }, body: { type: "text", content: "Details" } } });
+    assert.match((await parseMime(drafts.shift()!)).text!, /> Ticket eXb32/);
+  }
+});
+
+test("Outlook approvals show strike-through and filtered image changes in the saved or overridden Graph draft body", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  const view = pageView("zh-CN", new URL("/confirm/test", adminSite), { csrf: "test", identity_display_name: null });
+  const account = { id: crypto.randomUUID(), provider: "outlook", address: "owner@example.test", status: "active", auth_version: 1,
+    settings: accountSettings(), config: { kind: "oauth", services: ["mail"], scopes: ["Mail.ReadWrite", "Mail.Send"] } } as AccountRecord;
+  const id = refs.id(account.id, "message", "draft");
+  let saved = "<p><del>Monday</del> Tuesday</p>";
+  const photo = { id: "file", name: "plan.png", isInline: true, contentType: "image/png", contentId: "plan@test", contentBytes: "AQID" };
+  let inline = false;
+  const sent: string[] = [];
+  const patched: string[] = [];
+  const outlook = new Outlook({ account, refs }, { data: async (method: string, path: string, _query: unknown,
+    data: { message: { body: { contentType: string; content: string } }; body: { contentType: string; content: string } }) => {
+    if (method === "patch") {
+      assert.equal(data.body.contentType, "html");
+      patched.push(data.body.content);
+      return;
+    }
+    if (method === "post") {
+      assert.equal(path, "/me/sendMail");
+      assert.equal(data.message.body.contentType, "html");
+      sent.push(data.message.body.content);
+      return;
+    }
+    if (path.endsWith("/attachments")) return { value: inline ? [photo] : [] };
+    if (path.endsWith("/attachments/file")) return photo;
+    return { id: "draft", isDraft: true, changeKey: "v1", subject: "Fixture", from: { emailAddress: { address: account.address } },
+      toRecipients: [{ emailAddress: { address: "guest@example.test" } }], body: { contentType: "html", content: saved } };
+  } } as unknown as Graph);
+  ctx.beginRead = async () => {};
+  ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
+  ctx.mail = async (_, call) => call(outlook);
+  const writer = new Writer(ctx);
+  for (const html of [undefined, "<p><s>Wednesday</s> Thursday</p><script>hidden</script>", "<p>Monday Tuesday</p>"]) {
+    const body = html ? { type: "html" as const, content: html } : undefined;
+    const { operation } = writeRequest("message_send", { message_ids: [id], ...(body && { content: { body } }) });
+    const { preview } = await writer.preview(operation, await writer.targets(operation), 1);
+    const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
+    assert.doesNotMatch(page, /hidden-script|<del>|<s>|<script>hidden/);
+    await outlook.write({ action: "message_send", message: refs.parse(id, "message"), content: body && { body } });
+    if (html === undefined) {
+      assert.match(page, /&lt;del&gt;Monday&lt;\/del&gt; Tuesday/);
+      assert.equal(sent.shift(), saved);
+    } else if (html.includes("Wednesday")) {
+      assert.match(page, /&lt;s&gt;Wednesday&lt;\/s&gt; Thursday/);
+      assert.equal(sent.shift(), "<p><s>Wednesday</s> Thursday</p>");
+    } else {
+      assert.match(page, /Monday Tuesday/);
+      assert.doesNotMatch(page, /&lt;del&gt;Monday/);
+      assert.equal(sent.shift(), html);
+    }
+  }
+  for (const sample of structuredBodies) for (const override of [false, true]) {
+    const html = sample.html + revisedDates;
+    saved = override ? "<p>Replaced</p>" : html;
+    const content = override ? { body: { type: "html" as const, content: html } } : undefined;
+    const { operation } = writeRequest("message_send", { message_ids: [id], content });
+    const { preview } = await writer.preview(operation, await writer.targets(operation), 1);
+    const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
+    await outlook.write({ action: "message_send", message: refs.parse(id, "message"), content });
+    checkBodyReview(page, sent.shift()!, sample);
+  }
+  inline = true;
+  saved = '<img src="cid:plan@test" alt=" ">';
+  for (const alt of ["", "Schedule"]) {
+    const content = { body: { type: "html" as const, content: '<img src="cid:plan@test" alt="' + alt + '">' } };
+    const { operation } = writeRequest("message_send", { message_ids: [id], content });
+    const { preview } = await writer.preview(operation, await writer.targets(operation), 1);
+    const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
+    assert.equal(page.includes("清空正文"), !alt);
+    assert.equal(page.includes("替换正文"), !!alt);
+    await outlook.write({ action: "message_send", message: refs.parse(id, "message"), content });
+    assert.equal(sent.shift(), alt);
+    const update = writeRequest("message_update", { selector: { type: "ids", message_ids: [id] }, content }).operation;
+    const targets = await writer.targets(update);
+    const edit = await writer.preview(update, targets, 1);
+    const editPage = String(await confirmationPage(view, await confirmationPreview(ctx, { operation: update, preview: edit.preview })));
+    assert.equal(editPage.includes("清空正文"), !alt);
+    assert.equal(editPage.includes("替换正文"), !!alt);
+    await writer.apply({ operation: update, snapshots: edit.snapshots, permissionRevision: 1, accountVersions: { [account.id]: 1 } },
+      targets[0], "edit", account);
+    assert.equal(patched.shift(), alt);
+  }
+  for (const override of [false, true]) {
+    const content = override ? { body: { type: "html" as const, content: "<p>New</p>" } } : undefined;
+    const { operation } = writeRequest("message_send", { message_ids: [id], content });
+    const { preview } = await writer.preview(operation, await writer.targets(operation), 1);
+    const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
+    await outlook.write({ action: "message_send", message: refs.parse(id, "message"), content });
+    assert.equal(page.includes("[inline image]"), !override);
+    assert.doesNotMatch(page, /<img src="cid:/);
+    assert.equal(sent.shift(), override ? "<p>New</p>" : saved);
+  }
+});
+
+test("Outlook reviewed forwards keep note indentation and table revisions in the frozen MIME even with an empty source", async () => {
+  const account = { id: crypto.randomUUID(), provider: "outlook", address: "owner@example.test", status: "active", auth_version: 1,
+    settings: accountSettings(), config: { kind: "oauth", services: ["mail"], scopes: ["Mail.ReadWrite", "Mail.Send"] } } as AccountRecord;
+  const message_id = refs.id(account.id, "message", "source");
+  const note = '<p><del>Old</del> New</p>';
+  const quoted = '<table><tr><th colspan="2">Schedule</th></tr>'
+    + '<tr><td><s>Monday</s></td><td><s style="text-decoration:none">Tuesday</s></td></tr></table>';
+  let content = quoted + '<img src="cid:absent@test" alt="Missing photo">';
+  const image = { id: "picture", name: "picture.png", contentId: "photo@test", isInline: true, contentType: "image/png", contentBytes: "AQID" };
+  let includeImage = false;
+  const graph = { data: async (method: string, path: string) => {
+    assert.equal(method, "get");
+    if (path.endsWith("/attachments")) return { value: includeImage ? [image] : [] };
+    if (path.endsWith("/attachments/picture")) return image;
+    return { id: "source", parentFolderId: "inbox", subject: "Original schedule", changeKey: "rev",
+      from: { emailAddress: { address: "author@example.test" } }, body: { contentType: "html", content } };
+  } } as unknown as Graph;
+  const outlook = new Outlook({ account, refs }, graph);
+  let stored = "";
+  const TEMP = { async put(_key: string, sealed: string) {
+    stored = sealed;
+    return { size: sealed.length, uploaded: new Date() };
+  } } as unknown as R2Bucket;
+  const ctx = new Context({ ...base.bindings, TEMP } as unknown as ResourceEnv, {
+    userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map(), folderRules: new Map(),
+  });
+  ctx.prepareSearchCredentials = async () => {};
+  ctx.accounts.ambiguousMailboxes = async () => new Map();
+  ctx.mail = async (_, call) => call(outlook);
+  const writer = new Writer(ctx);
+  writer.submissionAccounts = async () => [account];
+  const target = { accountId: account.id, authVersion: 1, ref: message_id, ordinal: 0, index: 0 };
+  const view = pageView("zh-CN", new URL("/confirm/test", adminSite), { csrf: "test", identity_display_name: null });
+  const review = async (plainNote?: string) => {
+    const { operation } = writeRequest("message_forward", { items: [{ message_id, action: "send", subject: "Revised",
+      to: [{ address: "guest@example.test" }], body: plainNote === undefined
+        ? { type: "html", content: note } : { type: "text", content: plainNote } }] });
+    const files: Record<number, { id: string; storedAt: number; size: number }> = {};
+    const { preview } = await writer.preview(operation, [target], 1, undefined,
+      { deferFolderCopyChecks: false, reviewForward: true, forwardJob: { id: "job", files } });
+    const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
+    const raw = await ctx.accounts.vault.open<string>(stored, "forward-mime", "owner", "client", "job", "0", files[0].id);
+    return { page, sent: await parseMime(Buffer.from(raw, "base64")) };
+  };
+  const first = await review();
+  assert.match(first.page, /Old.*New.*Schedule.*Monday.*Tuesday/s);
+  assert.doesNotMatch(first.page, /Missing photo|<del>/);
+  assert.match(first.sent.text!, /Old New.*Schedule.*Monday.*Tuesday/s);
+  assert.ok(first.sent.html!.includes(note) && first.sent.html!.includes(quoted));
+  assert.doesNotMatch(first.sent.text! + first.sent.html!, /Missing photo/);
+  for (content of [quoted, "<p><br></p>"]) {
+    for (const plain of [wrappedCode.text, "if ready:\n\tsubmit()\narchive()"]) {
+      const { page, sent } = await review(plain);
+      assert.ok(page.includes(plain));
+      assert.ok(sent.text!.startsWith(plain));
+      assert.ok(sent.html!.includes("if ready:") && sent.html!.includes("archive()"));
+      assert.equal(sent.html!.includes(quoted), content === quoted);
+    }
+    const literal = await review("value < threshold & <b>literal</b>");
+    assert.ok(literal.sent.html!.includes("value &lt; threshold &amp; &lt;b&gt;literal&lt;/b&gt;"));
+  }
+  for (const sample of structuredBodies) {
+    content = sample.html;
+    const result = await review();
+    assert.ok(result.page.includes("Forwarded message"));
+    assert.ok(result.sent.html!.includes(sample.html));
+  }
+  for (content of ["<p><br></p>", " \t\u200b ", '<img src="cid:absent@test" alt="Missing photo">', "<p>&nbsp;</p>", ""]) {
+    const empty = await review();
+    assert.equal(empty.sent.subject, "Revised");
+    assert.match(empty.page, /Old New/);
+    for (const part of [empty.page, empty.sent.text!, empty.sent.html!]) {
+      assert.doesNotMatch(part, /Original schedule|author@example\.test|Missing photo|Forwarded message/);
+    }
+    assert.equal(empty.sent.text?.trim(), "Old New");
+    assert.equal(empty.sent.html?.trim(), note);
+  }
+  includeImage = true;
+  content = '<img src="cid:photo@test">';
+  const photo = await review();
+  for (const part of [photo.page, photo.sent.text!, photo.sent.html!]) {
+    assert.match(part, /author@example\.test/);
+    assert.match(part, /Original schedule/);
+  }
+  assert.match(photo.page, /\[inline image\]/);
+  assert.match(photo.sent.text!, /\[inline image\]/);
+  assert.match(photo.sent.html!, /cid:photo@test/);
+  assert.deepEqual(Buffer.from(photo.sent.attachments[0].content as ArrayBuffer), Buffer.of(1, 2, 3));
+});
+
+test("Gmail and IMAP review both distinct draft bodies as safe text and bind approval to the HTML version", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.beginRead = async () => {};
+  const view = pageView("zh-CN", new URL("/confirm/test", adminSite), { csrf: "test", identity_display_name: null });
+  const from = { address: "owner@example.test" }, to = [{ address: "guest@example.test" }];
+  const source = (html: string, summary?: string, text = "Meeting") => Buffer.from([
+    "From: owner@example.test", "To: Guest <guest@example.test>", "Cc: copy@example.test", "Bcc: private@example.test",
+    "Subject: Old", "MIME-Version: 1.0",
+    'Content-Type: multipart/alternative; boundary="test"', "", "--test", "Content-Type: text/plain", "", text,
+    "--test", "Content-Type: text/html", "", html,
+    ...summary ? ["--test", "Content-Type: text/calendar; method=REQUEST; charset=utf-8", "",
+      "BEGIN:VCALENDAR", "METHOD:REQUEST", "BEGIN:VEVENT", "SUMMARY:" + summary, "DTSTART:20270115T090000Z",
+      "END:VEVENT", "END:VCALENDAR"] : [],
+    "--test--", "",
+  ].join("\r\n"));
+  for (const provider of ["gmail", "imap"] as const) {
+    const account = { id: crypto.randomUUID(), provider, address: from.address, status: "active", auth_version: 1,
+      settings: accountSettings(), config: provider === "gmail"
+        ? { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] }
+        : { ...imapTagConfig, smtp: imapTagConfig.imap, smtpVersion: 1 } } as AccountRecord;
+    const id = provider === "gmail" ? refs.id(account.id, "message", "draft") : refs.id(account.id, "message", "Drafts", "1", "7");
+    let raw: Buffer = source("<p>Meeting in room 101</p>");
+    const sendAllowlist = { recipients: ["example.test"] };
+    account.settings.policy!.actions.send = sendAllowlist;
+    const gmail = new Gmail({ account, refs, sendAllowlist }, "fixture");
+    const sent: Buffer[] = [];
+    Object.defineProperty(gmail, "api", { value: {
+      messages: {
+        get: async () => ({ data: { id: "draft", labelIds: ["DRAFT"], raw: raw.toString("base64url") } }),
+        send: async ({ requestBody }: { requestBody: { raw: string } }) => {
+          sent.push(Buffer.from(requestBody.raw, "base64url"));
+          return { data: { id: "sent" } };
+        },
+      },
+      drafts: {
+        list: async () => ({ data: { drafts: [{ id: "d", message: { id: "draft" } }] } }),
+        get: async () => ({ data: { message: { id: "draft", raw: raw.toString("base64url") } } }),
+      },
+    } });
+    const imap = new Imap({ account, refs, sendAllowlist }, { kind: "imap", auth_type: "password", imap: "fixture",
+      smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 });
+    const client = {
+      capabilities: new Set(), list: async () => [{ path: "Sent", name: "Sent", flags: new Set() }],
+      mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      fetchOne: async () => ({ uid: 7, flags: new Set(["\\Draft"]), envelope: { from: [from], to, subject: "Old" }, source: raw }),
+      search: async () => [1],
+    };
+    Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
+    ctx.mail = async (_account, call) => call(provider === "gmail" ? gmail : imap);
+    const writer = new Writer(ctx);
+    const review = async (body?: { type: "text" | "html"; content: string }) => {
+      const { operation } = writeRequest("message_send", { message_ids: [id], content: { subject: "Edited", ...(body && { body }) } });
+      const targets = await writer.targets(operation);
+      const { preview, snapshots, draftSenderNames } = await writer.preview(operation, targets, 1);
+      const model = await confirmationPreview(ctx, { operation, preview });
+      assert.equal(model.entries.length, 1);
+      return { page: String(await confirmationPage(view, model)), snapshots, draftSenderNames, operation, target: targets[0] };
+    };
+    const first = await review();
+    assert.match(first.page, /纯文本正文.*Meeting.*HTML 正文.*Meeting in room 101/s);
+    assert.match(first.page, /Guest &lt;guest@example.test&gt;.*copy@example.test.*private@example.test/s);
+    raw = source("<p>Meeting in <strong>room 102</strong> &lt;guest&gt;</p><script>hidden-script</script>");
+    const next = await review();
+    assert.match(next.page, /纯文本正文.*Meeting.*HTML 正文.*room 102.*&amp;lt;guest&amp;gt;/s);
+    assert.doesNotMatch(next.page, /room 101|<guest>|hidden-script|<strong>room 102/);
+    assert.notDeepEqual(next.snapshots, first.snapshots);
+    const before = smtpDrafts.length;
+    await assert.rejects(writer.apply({ operation: first.operation, snapshots: first.snapshots, permissionRevision: 1,
+      senderNames: { [account.id]: null }, draftSenderNames: first.draftSenderNames,
+      smtpVersions: { 0: 1 }, accountVersions: { [account.id]: 1 } }, first.target, "job", account),
+      { code: "CONFLICT", message: "The approved source changed. Request a new preview." });
+    assert.equal(sent.length + smtpDrafts.length, before);
+    await (provider === "gmail" ? gmail : imap).write({ action: "message_send", message: refs.parse(id, "message"),
+      content: { subject: "Edited" } });
+    const delivered = await parseMime(provider === "gmail" ? sent[0] : await mime(smtpDrafts.splice(before)[0]));
+    assert.equal(delivered.text?.trim(), "Meeting");
+    assert.match(delivered.html!, /room 102/);
+    assert.equal(delivered.to?.[0].name, "Guest");
+    assert.equal(delivered.cc?.[0].address, "copy@example.test");
+    assert.equal(delivered.bcc?.[0].address, "private@example.test");
+    const replaced = await review({ type: "text", content: "Rescheduled" });
+    assert.match(replaced.page, /Rescheduled/);
+    assert.doesNotMatch(replaced.page, /room 102|HTML 正文/);
+    raw = source("<p>   Meeting </p>");
+    assert.match((await review()).page, /HTML 正文/);
+    raw = source("<p><del>Meeting</del></p>");
+    assert.match((await review()).page, /纯文本正文.*Meeting.*HTML 正文.*&lt;del&gt;Meeting/s);
+    raw = source("<p>" + "x".repeat(4001) + "tail</p>");
+    assert.match((await review()).page, /x{1000}.*预览已截断/s);
+    raw = source("<p>Meeting</p>", "Room <101>");
+    const invitation = await review();
+    assert.match(invitation.page, /日历.*REQUEST.*Room &lt;101&gt;.*20270115T090000Z/s);
+    assert.doesNotMatch(invitation.page, /Room <101>/);
+    // The calendar survives a text override and can differ beyond the displayed excerpt.
+    const override = { type: "text" as const, content: "Revised note" };
+    assert.match((await review(override)).page, /Revised note.*日历.*Room &lt;101&gt;/s);
+    raw = source("<p>Meeting</p>", "x".repeat(1100) + "101");
+    const long = await review(override);
+    assert.doesNotMatch(long.page, /x{1001}/);
+    raw = source("<p>Meeting</p>", "x".repeat(1100) + "102");
+    assert.notDeepEqual((await review(override)).snapshots, long.snapshots);
+    await assert.rejects(writer.apply({ operation: long.operation, snapshots: long.snapshots, permissionRevision: 1,
+      senderNames: { [account.id]: null }, draftSenderNames: long.draftSenderNames,
+      smtpVersions: { 0: 1 }, accountVersions: { [account.id]: 1 } }, long.target, "job", account), { code: "CONFLICT" });
+    assert.equal(sent.length + smtpDrafts.length, provider === "gmail" ? before + 1 : before);
+    // The same safe text can represent different HTML. Neither draft has files.
+    raw = source("<p>Meeting in room 104</p>", undefined, "");
+    const plainStyle = await review();
+    const replacedStyle = await review(override);
+    raw = source("<p>Meeting in <strong>room 104</strong></p>", undefined, "");
+    assert.notDeepEqual((await review()).snapshots, plainStyle.snapshots, provider);
+    if (provider === "imap") assert.deepEqual((await review(override)).snapshots, replacedStyle.snapshots);
+    await assert.rejects(writer.apply({ operation: plainStyle.operation, snapshots: plainStyle.snapshots, permissionRevision: 1,
+      senderNames: { [account.id]: null }, draftSenderNames: plainStyle.draftSenderNames,
+      smtpVersions: { 0: 1 }, accountVersions: { [account.id]: 1 } }, plainStyle.target, "job", account), { code: "CONFLICT" });
+    assert.equal(sent.length + smtpDrafts.length, provider === "gmail" ? before + 1 : before);
+    raw = source("");
+    assert.match((await review()).page, /纯文本正文.*Meeting.*HTML 正文.*（空）/s);
+    raw = source("", "Room 102");
+    assert.match((await review()).page, /纯文本正文.*Meeting.*HTML 正文.*（空）.*日历.*Room 102/s);
+    raw = source("<p>Meeting in room 103</p>", undefined, "");
+    assert.match((await review()).page, /纯文本正文.*（空）.*HTML 正文.*Meeting in room 103/s);
+    const adapter = provider === "gmail" ? gmail : imap;
+    const message = refs.parse(id, "message");
+    assert.equal((await adapter.message(message, { format: "text" })).body?.content, "Meeting in room 103");
+    await adapter.write({ action: "message_send", message, content: { subject: "Edited" } });
+    const emptyPlain = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+    assert.equal(emptyPlain.text, "");
+    assert.match(emptyPlain.html!, /Meeting in room 103/);
+    raw = source("<p>Meeting in room 104</p>", undefined, "  \t");
+    assert.match((await review()).page, /纯文本正文.*（空）.*HTML 正文.*Meeting in room 104/s);
+    raw = source("<h2>Ticket eXb32</h2>", undefined, "\u200b");
+    assert.match((await review()).page, /纯文本正文.*（空）.*HTML 正文.*Ticket eXb32/s);
+    await adapter.write({ action: "message_send", message, content: { subject: "Edited" } });
+    const invisible = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+    assert.equal(invisible.text?.trim(), "\u200b");
+    assert.match(invisible.html!, /<h2>Ticket eXb32<\/h2>/);
+    for (const empty of ["<blockquote><br></blockquote>", "<ul><li> </li></ul>", "<ol><li>&nbsp;</li></ol>",
+      "<table><tr><td></td><td>&nbsp;</td></tr></table>"]) {
+      raw = source(empty);
+      assert.deepEqual((await adapter.message(message, { format: "html" })).body, { type: "text", content: "Meeting" });
+      assert.match((await review()).page, /纯文本正文.*Meeting.*HTML 正文.*（空）/s);
+      await adapter.write({ action: "message_send", message, content: { subject: "Edited" } });
+      const copy = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+      assert.equal(copy.text?.trim(), "Meeting");
+      assert.match(copy.html!, /<(?:blockquote|ul|ol|table)>/);
+    }
+    for (const sample of structuredBodies) for (const override of [false, true]) {
+      const html = sample.html + revisedDates;
+      raw = source(override ? "<p>Replaced</p>" : html);
+      const body = override ? { type: "html" as const, content: html } : undefined;
+      const { page } = await review(body);
+      await adapter.write({ action: "message_send", message, content: { subject: "Edited", ...(body && { body }) } });
+      const delivery = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+      checkBodyReview(page, delivery.html!, sample);
+      assert.equal(delivery.text?.trim(), body ? undefined : "Meeting");
+    }
+    // Unchanged MIME bodies retain their original markup.
+    for (const [sample, plain] of [[numberedBody, "Verify 104 units H2O"], [wrappedCode, "if ready:\n    submit()\narchive()"]] as const) {
+      raw = source(sample.html, undefined, plain);
+      const { operation } = writeRequest("message_send", { message_ids: [id] });
+      const { preview } = await writer.preview(operation, await writer.targets(operation), 1);
+      const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
+      assert.ok(page.includes(plain) && page.includes("<iframe"));
+      await adapter.write({ action: "message_send", message });
+      const unchanged = provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]);
+      if (provider === "gmail") assert.deepEqual(unchanged, raw);
+      const delivered = await parseMime(unchanged);
+      assert.equal(delivered.html?.trim(), sample.html);
+      assert.equal(delivered.text?.trimEnd(), plain);
+    }
+    const photo = { name: "plan.png", mimeType: "image/png", contentId: "plan@test", data: Buffer.of(1, 2, 3) };
+    for (const textAlternative of [undefined, "Original summary"]) {
+      const content = wrappedCode.html + '<img src="cid:plan@test" />';
+      raw = await mime({ from, to, textAlternative, body: { type: "html", content }, attachments: [photo] });
+      const { page } = await review();
+      assert.ok(page.includes(wrappedCode.text));
+      assert.match(page, /\[inline image\]/);
+      if (textAlternative) assert.match(page, /Original summary.*HTML 正文.*\[inline image\]/s);
+      assert.doesNotMatch(page, /<img src="cid:/);
+      const replaced = await review({ type: "html", content: '<img src="cid:absent@test">' });
+      assert.doesNotMatch(replaced.page, /\[inline image\]/);
+      await adapter.write({ action: "message_send", message, content: { subject: "Edited" } });
+      const sentImage = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+      assert.equal(sentImage.text, textAlternative);
+      assert.equal(sentImage.html?.trim(), content);
+      assert.deepEqual(Buffer.from(sentImage.attachments[0].content as ArrayBuffer), photo.data);
+    }
+    for (const valid of [false, true]) for (const alt of ["", "Schedule"]) {
+      const body = { type: "html" as const, content: '<img src="cid:' + (valid ? "plan@test" : "missing") + '" alt="' + alt + '">' };
+      const { page } = await review(body);
+      assert.equal(page.includes("清空正文"), !valid);
+      assert.equal(page.includes("替换正文"), valid);
+      assert.equal(page.includes("Schedule"), valid && !!alt);
+      assert.equal(page.includes("[inline image]"), valid && !alt);
+      await adapter.write({ action: "message_send", message, content: { subject: "Edited", body } });
+      const delivered = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+      if (valid) assert.match(delivered.html!, /cid:plan@test/);
+      else assert.equal(delivered.html, "");
+      assert.deepEqual(Buffer.from(delivered.attachments[0].content as ArrayBuffer), photo.data);
+    }
+    for (const override of [false, true]) {
+      const html = '<p style="text-decoration:line-through">Monday</p><p><span style="text-decoration-line:LINE-THROUGH">Tuesday</span> Wednesday</p>'
+        + '<h4 style="TEXT-DECORATION:LINE-THROUGH">Ref eXb32</h4><h4>Next</h4>'
+        + '<small style="text-decoration:line-through">Old</small> <span style="text-decoration:line-through;text-decoration:none">Current</span>'
+        + '<img src="cid:pic@test" alt="Photo"><img src="cid:absent@test" alt="Absent"><script>hidden-script</script>';
+      raw = Buffer.from(["MIME-Version: 1.0", "Content-Type: multipart/related; boundary=outer",
+        "From: owner@example.test", "To: guest@example.test", "", "--outer", "Content-Type: text/html", "",
+        override ? "<p>Replaced</p>" : html, "--outer", "Content-Type: image/png; name=photo.png",
+        "Content-Disposition: inline; filename=photo.png", "Content-ID: <pic@test>", "Content-Transfer-Encoding: base64",
+        "", "AQID", "--outer--", ""].join("\r\n"));
+      const body = override ? { type: "html" as const, content: html } : undefined;
+      const { page } = await review(body);
+      assert.match(page, /<iframe.*line-through.*Monday.*Tuesday.*Photo/is);
+      assert.doesNotMatch(page, /Replaced|hidden-script|<img src="cid:/);
+      if (override) assert.doesNotMatch(page, /Absent/);
+      await adapter.write({ action: "message_send", message, content: { subject: "Edited", ...(body && { body }) } });
+      const delivery = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+      assert.match(delivery.html!, /<p style="text-decoration:line-through">Monday/);
+      assert.match(delivery.html!, /<span style="text-decoration-line:line-through">Tuesday/i);
+      assert.match(delivery.html!, /<h4 style="text-decoration:line-through">Ref eXb32/i);
+      assert.match(delivery.html!, /<small style="text-decoration:line-through">Old/);
+      assert.match(delivery.html!, /<span style="text-decoration:line-through;text-decoration:none">Current/);
+      assert.match(delivery.html!, /cid:pic@test/);
+      if (override) assert.doesNotMatch(delivery.html!, /absent@test|hidden-script/);
+      else assert.equal(delivery.html?.trimEnd(), html);
+      assert.equal(delivery.attachments[0].contentId, "<pic@test>");
+      assert.deepEqual(Buffer.from(delivery.attachments[0].content as ArrayBuffer), Buffer.from([1, 2, 3]));
+    }
+    raw = source("<p>Meeting</p>");
+    if (provider === "gmail") {
+      account.settings.aliases = ["agent@example.test"];
+      raw = Buffer.concat([Buffer.from("Sender: Team <agent@example.test>\r\n"), source("<p>Meeting</p>")]);
+      const { operation } = writeRequest("message_send", { message_ids: [id] });
+      const { preview } = await writer.preview(operation, await writer.targets(operation), 1);
+      const model = await confirmationPreview(ctx, { operation, preview });
+      const page = String(await confirmationPage(view, model));
+      assert.match(page, /发件人.*owner@example.test.*代发地址（Sender）.*Team &lt;agent@example.test&gt;/s);
+      await gmail.write({ action: "message_send", message: refs.parse(id, "message") });
+      assert.deepEqual(sent.at(-1), raw);
+      assert.match((await review()).page, /代发地址.*agent@example.test/s);
+      await gmail.write({ action: "message_send", message: refs.parse(id, "message"), content: { subject: "Edited" } });
+      assert.equal((await parseMime(sent.at(-1)!)).sender?.address, "agent@example.test");
+    }
+    // Bcc exists only in the MIME. It must participate in both checks until explicitly cleared.
+    sendAllowlist.recipients = ["guest@example.test", "copy@example.test"];
+    const submissions = sent.length + smtpDrafts.length;
+    await assert.rejects(review(), { code: "PERMISSION_DENIED" });
+    await assert.rejects(adapter.write({ action: "message_send", message }), { code: "PERMISSION_DENIED" });
+    assert.equal(sent.length + smtpDrafts.length, submissions);
+    await adapter.write({ action: "message_send", message, content: { bcc: [] } });
+    const cleared = await parseMime(provider === "gmail" ? sent.at(-1)! : await mime(smtpDrafts.splice(before)[0]));
+    assert.equal(cleared.bcc?.length ?? 0, 0);
+    assert.equal(cleared.cc?.[0].address, "copy@example.test");
+  }
+});
+
+test("Gmail and IMAP retain empty calendar alternatives and list only independent files during approval", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.beginRead = async () => {};
+  const view = pageView("zh-CN", new URL("/confirm/test", adminSite), { csrf: "test", identity_display_name: null });
+  for (const provider of ["gmail", "imap"] as const) {
+    const account = { id: crypto.randomUUID(), provider, address: "owner@example.test", status: "active", auth_version: 1,
+      settings: accountSettings(), config: provider === "gmail"
+        ? { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] }
+        : { ...imapTagConfig, smtp: imapTagConfig.imap, smtpVersion: 1 } } as AccountRecord;
+    const id = provider === "gmail" ? refs.id(account.id, "message", "draft") : refs.id(account.id, "message", "Drafts", "1", "7");
+    let raw: Buffer;
+    let invitationName: string | undefined;
+    const delivered: Buffer[] = [];
+    const gmail = new Gmail({ account, refs }, "fixture");
+    Object.defineProperty(gmail, "api", { value: {
+      messages: {
+        get: async () => ({ data: { id: "draft", labelIds: ["DRAFT"] } }),
+        send: async ({ requestBody }: { requestBody: { raw: string } }) => {
+          delivered.push(Buffer.from(requestBody.raw, "base64url"));
+          return { data: { id: "sent" } };
+        },
+      },
+      drafts: {
+        list: async () => ({ data: { drafts: [{ id: "d", message: { id: "draft" } }] } }),
+        get: async () => ({ data: { message: { id: "draft", raw: raw.toString("base64url") } } }),
+        update: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
+          raw = Buffer.from(requestBody.message.raw, "base64url");
+          return { data: { message: { id: "draft" } } };
+        },
+      },
+    } });
+    const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture",
+      smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 });
+    const client = {
+      capabilities: new Set(["UIDPLUS"]), mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      fetchOne: async (uid: string) => ({ uid: Number(uid), flags: new Set(["\\Draft"]), envelope: {}, source: raw,
+        bodyStructure: { type: "multipart/mixed", childNodes: [
+          { type: "multipart/alternative", childNodes: [{ part: "1.1", type: "text/plain" },
+            { part: "1.2", type: "text/calendar", parameters: { name: invitationName } }] },
+          { part: "2", type: "text/calendar", disposition: "attachment", parameters: { name: "invite.ics" } },
+          { part: "3", type: "text/plain", disposition: "attachment", parameters: { name: "note.txt" } },
+        ] } }),
+      list: async () => [{ path: "Sent", name: "Sent", flags: new Set(["\\Sent"]) }],
+      search: async () => [],
+      append: async (path: string, value: Buffer) => {
+        if (path === "Sent") delivered.push(value);
+        else raw = value;
+        return { uid: 8, uidValidity: 1n };
+      },
+      messageDelete: async () => true,
+    };
+    Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    const adapter = provider === "gmail" ? gmail : imap;
+    ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
+    ctx.mail = async (_account, call) => call(adapter);
+    const writer = new Writer(ctx);
+    const content = { subject: "Delivery" };
+    const review = async (invitation = true) => {
+      const { operation } = writeRequest("message_send", { message_ids: [id], content });
+      const { preview, snapshots } = await writer.preview(operation, await writer.targets(operation), 1);
+      const model = await confirmationPreview(ctx, { operation, preview });
+      const page = String(await confirmationPage(view, model));
+      if (invitation) assert.match(page, /日历.*REQUEST.*Room 101/s);
+      else assert.doesNotMatch(page, /日历邀请/);
+      assert.deepEqual(preview.effects[0].attachments, ["invite.ics", "note.txt"], provider);
+      assert.equal(new Set(preview.effects[0].draftFiles).size, 2);
+      assert.equal(page.match(/invite\.ics/g)?.length, 1);
+      assert.doesNotMatch(page, /SUMMARY:Attached event/);
+      return snapshots;
+    };
+    for (const type of ["text", "html"] as const) {
+      invitationName = type === "html" ? "invite.ics" : undefined;
+      raw = Buffer.from(["From: owner@example.test", "To: guest@example.test", "Subject: Original", "MIME-Version: 1.0",
+        "Content-Type: multipart/mixed; boundary=outer", "", "--outer", "Content-Type: multipart/alternative; boundary=inner", "",
+        "--inner", "Content-Type: text/plain", "", "Old body", "--inner",
+        "Content-Type: text/calendar; method=REQUEST" + (invitationName ? "; name=invite.ics" : ""), "",
+        "BEGIN:VCALENDAR", "METHOD:REQUEST", "SUMMARY:Room 101", "END:VCALENDAR", "--inner--",
+        "--outer", "Content-Type: text/calendar; method=PUBLISH", "Content-Disposition: attachment; filename=invite.ics", "",
+        "BEGIN:VCALENDAR", "METHOD:PUBLISH", "SUMMARY:Attached event", "END:VCALENDAR",
+        "--outer", "Content-Type: text/plain", "Content-Disposition: attachment; filename=note.txt", "", "Keep", "--outer--", ""].join("\r\n"));
+      await review();
+      for (const draft of [{ body: { type, content: "" } }, { subject: "Later" }]) {
+        await adapter.write({ action: "message_update", message: refs.parse(id, "message"), draft });
+        const parsed = await parseMime(raw);
+        assert.equal(parsed.calendarAlternatives?.size, 1, provider);
+        assert.equal([...parsed.calendarAlternatives!][0].method, "REQUEST");
+        assert.equal(parsed.attachments.length, 3);
+        assert.equal(parsed[type], "");
+        assert.equal(parsed[type === "text" ? "html" : "text"], undefined);
+        assert.equal(parsed.attachments.find(file => file.method === "PUBLISH")?.filename, "invite.ics");
+        assert.equal(Buffer.from(parsed.attachments.find(file => file.filename === "note.txt")!.content as ArrayBuffer).toString().trim(), "Keep");
+        assert.doesNotMatch(raw.toString(), /Old body/);
+        assert.match(raw.toString(), type === "text" ? /Content-Type: text\/plain; charset=utf-8/ : /Content-Type: text\/html/);
+        await review();
+      }
+      const before = smtpDrafts.length;
+      await adapter.write({ action: "message_send", message: refs.parse(id, "message"), content });
+      assert.equal(delivered.length, 1);
+      if (provider === "imap") {
+        assert.equal(smtpDrafts.length, before + 1);
+        delivered.push(await mime(smtpDrafts.splice(before)[0]));
+      }
+      for (const bytes of delivered.splice(0)) {
+        const sent = await parseMime(bytes);
+        assert.equal(sent.subject, content.subject);
+        assert.equal(sent.from?.address, account.address);
+        assert.equal(sent[type], "");
+        assert.equal(sent.calendarAlternatives?.size, 1);
+        const calendar = [...sent.calendarAlternatives!][0];
+        assert.match(Buffer.from(calendar.content as ArrayBuffer).toString(), /SUMMARY:Room 101/);
+        const files = sent.attachments.filter(file => file !== calendar);
+        assert.deepEqual(files.map(file => file.filename), ["invite.ics", "note.txt"]);
+        assert.match(Buffer.from(files[0].content as ArrayBuffer).toString(), /SUMMARY:Attached event/);
+        assert.equal(Buffer.from(files[1].content as ArrayBuffer).toString().trim(), "Keep");
+      }
+    }
+    // A standalone file can change without changing its filename, length or MIME structure.
+    const standalone = (room: string) => Buffer.from(["From: owner@example.test", "To: guest@example.test",
+      "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=outer", "", "--outer", "Content-Type: text/plain", "", "Note",
+      "--outer", "Content-Type: text/calendar; method=PUBLISH", "Content-Disposition: attachment; filename=invite.ics", "",
+      "BEGIN:VCALENDAR", "METHOD:PUBLISH", "SUMMARY:Attached event " + room, "END:VCALENDAR",
+      "--outer", "Content-Type: text/plain", "Content-Disposition: attachment; filename=note.txt", "", "Keep", "--outer--", ""].join("\r\n"));
+    invitationName = undefined;
+    raw = standalone("101");
+    const first = await review(false);
+    const expectedDraftRevision = createHash("sha256").update(raw).digest("hex");
+    raw = standalone("102");
+    assert.notDeepEqual(await review(false), first, provider);
+    if (provider === "imap") {
+      const before = smtpDrafts.length;
+      await assert.rejects(imap.write({ action: "message_send", message: refs.parse(id, "message"), content, expectedDraftRevision }),
+        { code: "CONFLICT" });
+      assert.equal(smtpDrafts.length, before);
+      assert.equal(delivered.length, 0);
+    }
+  }
+});
+
+test("IMAP never delivers a short FETCH or removes a draft before checking the replacement", async () => {
+  const account = { id: crypto.randomUUID(), provider: "imap", address: "sender@example.test", settings: accountSettings(),
+    config: { ...imapTagConfig, smtp: imapTagConfig.imap, smtpVersion: 1 } } as AccountRecord;
+  const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture",
+    smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 });
+  const message = refs.parse(refs.id(account.id, "message", "Drafts", "1", "7"), "message");
+  const raw = Buffer.from("Subject: Test\r\n\r\nThis body continues");
+  let short = true, copySize = 0, appends = 0, removes = 0;
+  let draftFlag = true;
+  const client = {
+    capabilities: new Set(["UIDPLUS"]),
+    mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+    fetchOne: async (id: string) => id === "8"
+      ? { uid: 8, flags: new Set(draftFlag ? ["\\Draft"] : []), size: copySize }
+      : { uid: 7, flags: new Set(["\\Draft"]), size: raw.length, source: short ? raw.subarray(0, -6) : raw,
+        envelope: { subject: "Test", to: [{ address: "to@example.test" }] } },
+    append: async (_path: string, bytes: Buffer) => {
+      appends++;
+      copySize = bytes.length - Number(appends === 1);
+      return { uid: 8, uidValidity: 1n };
+    },
+    messageDelete: async () => { removes++; return true; },
+  };
+  Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+  const edit = () => imap.write({ action: "message_update", message, draft: { subject: "Updated" } });
+  const before = smtpDrafts.length;
+  await assert.rejects(edit(), { code: "UPSTREAM_UNAVAILABLE" });
+  await assert.rejects(imap.write({ action: "message_send", message }), { code: "UPSTREAM_UNAVAILABLE" });
+  assert.deepEqual([appends, removes, smtpDrafts.length], [0, 0, before]);
+  short = false;
+  await assert.rejects(edit(), { code: "PARTIAL_FAILURE" });
+  draftFlag = false;
+  await assert.rejects(edit(), { code: "PARTIAL_FAILURE" });
+  assert.deepEqual([appends, removes], [2, 0]);
+  draftFlag = true;
+  await edit();
+  assert.deepEqual([appends, removes], [3, 1]);
+});
+
 function mockReviewContext(access: ConstructorParameters<typeof Context>[1]) {
   const ctx = new Context(base.bindings as unknown as ResourceEnv, access);
   ctx.accounts.ambiguousMailboxes = async () => new Map();
   return ctx;
 }
+
+test("MIME submissions bind both embedded and referenced files, enforce send policy and use Graph MIME directly", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  const account = { id: crypto.randomUUID(), provider: "outlook", address: "owner@example.test", status: "active", auth_version: 1,
+    settings: accountSettings({ aliases: ["alias@example.test"] }),
+    config: { kind: "oauth", services: ["mail"], scopes: ["Mail.ReadWrite", "Mail.Send"] } } as AccountRecord;
+  const sendAllowlist = { recipients: ["example.test"] };
+  account.settings.policy!.actions.send = sendAllowlist;
+  const from = "Alias <alias@example.test>";
+  const source = ["From: " + from, "To: reader@example.test", "Subject: Original", "X-Tag: original",
+    "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=part", "", "--part", "Content-Type: text/html", "",
+    '<a href="http://example.test/detail">Review</a>', "--part", "Content-Type: application/octet-stream",
+    "Content-Disposition: attachment; filename=same.bin", "Content-Transfer-Encoding: base64", "", "AQID", "--part--", ""].join("\r\n");
+  const captured: [string, Buffer][] = [];
+  const outlook = new Outlook({ account, refs, sendAllowlist }, { data: async (method: string, path: string, _query: unknown,
+    data: string, headers: Record<string, string>) => {
+    assert.equal(method, "post");
+    assert.equal(headers["Content-Type"], "text/plain");
+    captured.push([path, Buffer.from(data, "base64")]);
+    return { id: "new" };
+  }, batchGet: async () => [{ id: "file", name: "same.bin", contentType: "application/octet-stream", contentBytes: data.toString("base64") }] } as unknown as Graph);
+  let data = Buffer.from("abc");
+  outlook.attachment = async () => ({ name: "same.bin", mimeType: "application/octet-stream", data });
+  ctx.beginRead = async () => {};
+  ctx.accounts.requireMany = async (_, requests) => requests.map(() => account);
+  ctx.mail = async (_, call) => call(outlook);
+  const writer = new Writer(ctx);
+  const existing = { source: "existing", message_id: refs.id(account.id, "message", "source"),
+    attachment_id: refs.id(account.id, "attachment", "source", "file") };
+  const create = (action: string, content: string, files = false) => writeRequest("message_create",
+    inputs.message_create.parse({ items: [{ account_id: account.id, action, mime: { content }, attachments: files ? [existing] : undefined }] })).operation;
+  const prepare = async (operation: ReturnType<typeof create>) => {
+    writer.validate(operation);
+    const targets = await writer.targets(operation);
+    const { snapshots, preview } = await writer.preview(operation, targets, 1);
+    const review = await confirmationPreview(ctx, { operation, preview });
+    return { review, apply: () => writer.apply({ operation, snapshots, accountVersions: { [account.id]: 1 }, permissionRevision: 1 },
+      targets[0], "job", account) };
+  };
+  const first = await prepare(create("draft", source, true));
+  const second = await prepare(create("draft", source.replace("AQID", "AQIE"), true));
+  const attachments = (item: typeof first) => item.review.entries[0].fields.find(field => field.label === "attachments")?.values;
+  assert.notDeepEqual(attachments(first), attachments(second));
+  assert.match(first.review.entries[0].htmlMarkup!, /http:\/\/example.test\/detail/);
+  assert.doesNotMatch(first.review.entries[0].htmlMarkup!, /href=/);
+  data = Buffer.from("xyz");
+  await assert.rejects(first.apply(), { code: "CONFLICT" });
+  assert.equal(captured.length, 0);
+  data = Buffer.from("abc");
+  await first.apply();
+  assert.equal(captured[0][0], "/me/messages");
+  assert.equal((await parseMime(captured[0][1])).attachments.length, 2);
+  const send = create("send", source);
+  await (await prepare(send)).apply();
+  assert.deepEqual(captured[1], ["/me/sendMail", Buffer.from(source)]);
+  await assert.rejects(writer.targets(create("send", source.replace(from, "other@example.test"))), { code: "PERMISSION_DENIED" });
+  await assert.rejects(writer.targets(create("send", source.replace("Subject:", "Bcc: outside@example.org\r\nSubject:"))), { code: "PERMISSION_DENIED" });
+  const edit = writeRequest("message_update", { selector: { type: "ids", message_ids: [existing.message_id] }, content: { mime: { content: source } } }).operation;
+  await assert.rejects(writer.targets(edit), { code: "UNSUPPORTED_OPERATION" });
+  assert.equal(captured.length, 2);
+  data = Buffer.alloc(2_100_000, 0xff);
+  await (await prepare(create("draft", source, true))).apply();
+  const padding = 3_000_000 - captured[2][1].length;
+  assert.ok(padding > 0);
+  const padded = (length: number) => source.replace("Review", "x".repeat(length) + "Review");
+  await (await prepare(create("send", padded(padding), true))).apply();
+  assert.equal(captured[3][1].toString("base64").length, 4_000_000);
+  for (const action of ["draft", "send"]) {
+    await assert.rejects(prepare(create(action, padded(padding + 1), true)), { code: "PAYLOAD_TOO_LARGE" });
+  }
+  assert.equal(captured.length, 4);
+});
+
+test("structured writes bind the actual referenced bytes and keep reply and forward source checks", async () => {
+  const account = { id: crypto.randomUUID(), provider: "gmail", address: "owner@example.test", status: "active", auth_version: 1,
+    settings: accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: [] }, folders: {} } }),
+    config: { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] } } as AccountRecord;
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.accounts.requireMany = async (_, requests) => requests.map(() => account);
+  ctx.beginRead = async () => {};
+  const gmail = new Gmail({ account, refs }, "fixture");
+  const message_id = refs.id(account.id, "message", "original");
+  const attachments = [{ source: "existing" as const, message_id, attachment_id: refs.id(account.id, "attachment", "original", "0") }];
+  const body = { type: "text" as const, content: "Note" };
+  const to = [{ address: "guest@example.test" }];
+  let version = "initial", data = "AAA", writes = 0;
+  const source = { id: message_id, account_id: account.id, folder_ids: [], to, cc: [], subject: "Source", body,
+    internet_message_id: "<original@example.test>", is_draft: true, from: to[0] };
+  Object.defineProperty(gmail, "api", { value: { messages: {
+    get: async () => ({ data: { id: "original", payload: { filename: "same.bin", body: { data: Buffer.from(data).toString("base64url") } } } }),
+  } } });
+  gmail.message = async () => ({ ...source, subject: version });
+  ctx.mail = async (_, call) => call(gmail);
+  Object.defineProperty(gmail, "write", { value: async () => { writes++; return { accepted: true }; } });
+  const operations = [
+    ...(["send", "draft", "insert"] as const).map(action => writeRequest("message_create",
+      { items: [{ account_id: account.id, action, to, subject: "Test", body, attachments }] }).operation),
+    writeRequest("message_update", { selector: { type: "ids", message_ids: [message_id] }, content: { attachments } }).operation,
+    ...(["message_reply", "message_forward"] as const).map(tool => writeRequest(tool,
+      { items: [{ action: "send", message_id, to, body, attachments }] }).operation),
+  ];
+  const writer = new Writer(ctx);
+  for (const operation of operations) {
+    const [target] = await writer.targets(operation);
+    const { snapshots, preview } = await writer.preview(operation, [target], 1);
+    assert.ok(preview.effects[0].attachments![0].includes(createHash("sha256").update(data).digest("hex").slice(0, 16)));
+    const plan = { operation, snapshots, accountVersions: { [account.id]: 1 }, permissionRevision: 1,
+      senderNames: { [account.id]: null }, draftFrom: { [account.id]: { address: account.address } } };
+    const dispatch = () => writer.apply(plan, target, "job", account);
+    const before = writes;
+    data = "BBB";
+    await assert.rejects(dispatch(), { code: "CONFLICT" });
+    data = "AAA";
+    if (operation.tool === "message_reply" || operation.tool === "message_forward") {
+      version = "changed";
+      await assert.rejects(dispatch(), { code: "CONFLICT" });
+      version = "initial";
+    }
+    assert.equal(writes, before);
+    await dispatch();
+    assert.equal(writes, before + 1);
+  }
+});
+
+test("Gmail and IMAP insert the reviewed addresses without sending or applying the account's sender name", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.beginRead = async () => {};
+  const from = { name: "原作者", address: "author@example.org" };
+  const to = [{ name: "Reader", address: "reader@example.org" }];
+  const cc = [{ address: "copy@example.org" }], bcc = [{ address: "private@example.org" }];
+  const before = smtpDrafts.length;
+  for (const provider of ["gmail", "imap"] as const) {
+    const account = { id: crypto.randomUUID(), provider, address: "owner@example.test", status: "active", auth_version: 1,
+      settings: accountSettings({ senderName: "Account name", policy: { scopes: fixtureScopes, folders: {},
+        actions: { confirm: [], send: { recipients: [] } } } }),
+      config: provider === "gmail" ? { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] }
+        : { ...imapTagConfig, smtp: imapTagConfig.imap, smtpVersion: 1 } } as AccountRecord;
+    ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
+    const stored: Buffer[] = [];
+    const storedHeaders = async (requested: string[]) => {
+      const selected = requested.map(name => name.toLowerCase());
+      return (await parseMime(stored[0])).headers.filter(header => selected.includes(header.key));
+    };
+    const gmail = new Gmail({ account, refs }, "fixture");
+    Object.defineProperty(gmail, "api", { value: { drafts: {
+      create: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
+        stored.push(Buffer.from(requestBody.message.raw, "base64url"));
+        return { data: { message: { id: "draft" } } };
+      },
+    }, messages: {
+      get: async ({ metadataHeaders }: { metadataHeaders: string[] }) => ({ data: {
+        id: "inserted", labelIds: ["INBOX"],
+        payload: { headers: (await storedHeaders(metadataHeaders)).map(({ key, value }) => ({ name: key, value })) },
+      } }),
+      insert: async ({ requestBody }: { requestBody: { raw: string } }) => {
+        stored.push(Buffer.from(requestBody.raw, "base64url"));
+        return { data: { id: "inserted" } };
+      },
+    } } });
+    const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture" });
+    const client = {
+      capabilities: new Set(),
+      list: async () => [{ path: "Drafts", name: "Drafts", flags: new Set(["\\Drafts"]) }],
+      mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      fetchOne: async (_id: string, query: { headers?: string[] }) => query.headers
+        ? { headers: Buffer.from((await storedHeaders(query.headers)).map(({ key, value }) => key + ": " + value + "\r\n").join("") + "\r\n") }
+        : { uid: 8, flags: new Set<string>() },
+      append: async (path: string, raw: Buffer, flags: string[]) => {
+        assert.equal(path, flags.includes("\\Draft") ? "Drafts" : "INBOX");
+        stored.push(raw);
+        return { uid: 8, uidValidity: 1n };
+      },
+    };
+    Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    ctx.mail = async (_account, call) => call(provider === "gmail" ? gmail : imap);
+    const item = { account_id: account.id, action: "insert" as const, subject: "Local", body: { type: "text" as const, content: "Body" } };
+    const { operation } = writeRequest("message_create", inputs.message_create.parse({ items: [
+      { ...item, from, to, cc, bcc }, item, { ...item, to: [], bcc },
+    ] }));
+    const writer = new Writer(ctx);
+    writer.validate(operation);
+    const targets = await writer.targets(operation);
+    const { preview } = await writer.preview(operation, targets, targets.length);
+    const review = await confirmationPreview(ctx, { operation, preview });
+    const fields = Object.fromEntries(review.entries[0].fields.map(field => [field.label, field.values]));
+    assert.deepEqual(fields.account, [account.address]);
+    assert.deepEqual(fields.from, ["原作者 <author@example.org>"]);
+    assert.deepEqual(fields.to, ["Reader <reader@example.org>"]);
+    assert.deepEqual(fields.cc, [cc[0].address]);
+    assert.deepEqual(fields.bcc, [bcc[0].address]);
+    assert.equal(stored.length, 0);
+    for (const target of targets) {
+      await writer.apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, target, "job", account);
+    }
+    const [custom, defaults, blind] = await Promise.all(stored.map(raw => parseMime(raw)));
+    assert.deepEqual(custom.from, from);
+    assert.deepEqual(custom.to, to);
+    assert.equal(custom.cc?.[0].address, cc[0].address);
+    assert.equal(custom.bcc?.[0].address, bcc[0].address);
+    assert.match(stored[0].toString(), /X-Email-MCP-Origin: ai/i);
+    const id = provider === "gmail" ? refs.id(account.id, "message", "inserted") : refs.id(account.id, "message", "INBOX", "1", "8");
+    const metadata = await (provider === "gmail" ? gmail : imap).message(refs.parse(id, "message"), { format: "metadata", headers: true });
+    assert.equal(metadata.headers?.["x-email-mcp-origin"], "ai");
+    assert.match(metadata.headers?.bcc ?? "", /private@example.org/);
+    assert.equal(defaults.from?.address, "assistant@ai.invalid");
+    assert.equal(defaults.to?.[0].address, account.address);
+    assert.equal(blind.to?.length ?? 0, 0);
+    assert.equal(blind.bcc?.[0].address, bcc[0].address);
+    account.settings.policy!.folders.write = { mode: "except", folders: [{ id: refs.id(account.id, "folder", "INBOX"), name: "Inbox" }] };
+    await assert.rejects(writer.apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } },
+      targets[0], "job", account), { code: "PERMISSION_DENIED" });
+    assert.equal(stored.length, 3);
+    delete account.settings.policy!.folders.write;
+    await assert.rejects(writer.targets(writeRequest("message_create", { items: [{ ...item, action: "send", from, to }] }).operation),
+      { code: "PERMISSION_DENIED" });
+    const create = writeRequest("message_create", { items: [{ ...item, action: "draft", from, to, cc, bcc }] }).operation;
+    const [target] = await writer.targets(create);
+    const draft = (await writer.preview(create, [target], 1)).preview.effects[0];
+    assert.equal(draft.account, from.address);
+    assert.equal(draft.senderName, from.name);
+    await writer.apply({ operation: create, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, target, "job", account);
+    assert.deepEqual((await parseMime(stored[3])).from, from);
+    const eml = "From: Original <other@external.test>\r\nSubject: MIME\r\nX-Tag: example\r\n\r\nOriginal body";
+    for (const action of ["draft", "insert"] as const) {
+      const raw = writeRequest("message_create", inputs.message_create.parse({ items: [{ account_id: account.id, action,
+        mime: { encoding: "base64", content: Buffer.from(eml).toString("base64") } }] })).operation;
+      const [entry] = await writer.targets(raw);
+      const approved = await writer.preview(raw, [entry], 1);
+      assert.deepEqual(approved.preview.effects[0].authors, ["Original <other@external.test>"]);
+      await writer.apply({ operation: raw, snapshots: approved.snapshots, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, entry, "job", account);
+      if (action === "draft") assert.equal(stored.at(-1)!.toString(), eml);
+      else assert.match(stored.at(-1)!.toString(), /X-Email-MCP-Origin: ai/i);
+      assert.ok(stored.at(-1)!.includes("X-Tag: example"));
+    }
+  }
+  assert.equal(smtpDrafts.length, before);
+});
+
+test("Gmail and IMAP edit approvals match the inline images in each saved draft or received replacement", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.beginRead = async () => {};
+  const view = pageView("zh-CN", new URL("/confirm/test", adminSite), { csrf: "test", identity_display_name: null });
+  const source = (id: string, byte = 1) => mime({
+    from: { address: "author@example.test" }, subject: "Original",
+    body: { type: "html", content: '<img src="cid:' + id + '">' },
+    attachments: [{ contentId: id, name: "original.png", mimeType: "image/png", data: Buffer.of(byte, 2, 3) }],
+  });
+  const first = await source("pic@test"), other = await source("other@test");
+  for (const provider of ["gmail", "imap"] as const) for (const received of [false, true]) {
+    const account = { id: crypto.randomUUID(), provider, address: "owner@example.test", auth_version: 1, status: "active",
+      settings: accountSettings(), config: provider === "gmail"
+        ? { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] } : imapTagConfig } as AccountRecord;
+    const folder = received ? "INBOX" : "Drafts";
+    const ids = ["1", "2", "3", "4", "5", "6"];
+    const messages = ids.map(id => provider === "gmail" ? refs.id(account.id, "message", id)
+      : refs.id(account.id, "message", folder, "1", id));
+    let original = first;
+    const raw = (id: string) => id === "6" ? other : original;
+    const written: Buffer[] = [];
+    let removed = 0;
+    const gmail = new Gmail({ account, refs }, "fixture");
+    Object.defineProperty(gmail, "api", { value: {
+      messages: {
+        get: async ({ id }: { id: string }) => ({ data: { id, labelIds: [received ? "INBOX" : "DRAFT"], raw: raw(id).toString("base64url") } }),
+        insert: async ({ requestBody }: { requestBody: { raw: string } }) => {
+          written.push(Buffer.from(requestBody.raw, "base64url"));
+          return { data: { id: "new" } };
+        },
+        trash: async ({ id }: { id: string }) => { removed++; return { data: { id, labelIds: ["TRASH"] } }; },
+      },
+      drafts: {
+        list: async () => ({ data: { drafts: ids.map(id => ({ id, message: { id } })) } }),
+        get: async ({ id }: { id: string }) => ({ data: { message: { id, raw: raw(id).toString("base64url") } } }),
+        update: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
+          written.push(Buffer.from(requestBody.message.raw, "base64url"));
+          return { data: { message: { id: "edited" } } };
+        },
+      },
+    } });
+    const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture" });
+    const client = {
+      capabilities: new Set(["MOVE", "UIDPLUS"]), enabled: new Set(),
+      list: async () => [{ path: folder, name: folder, flags: new Set() },
+        { path: "Trash", name: "Trash", flags: new Set(["\\Trash"]) }],
+      mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      fetchOne: async (id: string) => ({ uid: Number(id), flags: new Set(received ? [] : ["\\Draft"]),
+        envelope: { subject: "Original" }, source: raw(id) }),
+      append: async (_path: string, bytes: Buffer) => { written.push(bytes); return { uid: 8, uidValidity: 1n }; },
+      messageMove: async () => { removed++; return {}; },
+      messageDelete: async () => { removed++; return true; },
+    };
+    Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
+    ctx.require = async () => account;
+    ctx.mail = async (_account, call) => call(provider === "gmail" ? gmail : imap);
+    const writer = new Writer(ctx);
+    const review = async (html: string, message_ids = [messages[0]], clear = false) => {
+      const { operation } = writeRequest("message_update", inputs.message_update.parse({
+        selector: { type: "ids", message_ids }, replace_received: received,
+        content: { body: { type: "html", content: html }, ...(clear ? { attachments: [] } : {}) },
+      }));
+      const targets = await writer.targets(operation);
+      const { preview, snapshots } = await writer.preview(operation, targets, targets.length);
+      const page = async (n = 1) => String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview }, undefined, n)));
+      const apply = (approved = snapshots) => writer.apply({ operation, snapshots: approved, permissionRevision: 1, accountVersions: { [account.id]: 1 } },
+        targets[0], "job", account);
+      return { page, apply };
+    };
+    const batch = await review('<img src="cid:pic@test">', [messages[0], ...messages]);
+    assert.equal((await batch.page()).match(/<iframe /g)?.length, 5);
+    assert.doesNotMatch(await batch.page(2), /\[inline image\]/);
+    assert.match(await batch.page(2), /清空正文/);
+    await assert.rejects(batch.apply({}), { code: "CONFLICT" });
+    original = other;
+    await assert.rejects(batch.apply(), { code: "CONFLICT" });
+    original = await source("pic@test", 9);
+    await assert.rejects(batch.apply(), { code: "CONFLICT" });
+    assert.equal(written.length + removed, 0);
+    original = first;
+    for (const valid of [true, false]) for (const alt of ["", "Schedule"]) {
+      const edit = await review('<img src="cid:' + (valid ? "pic%40test" : "missing") + '" alt="' + alt + '">');
+      const html = await edit.page();
+      assert.doesNotMatch(html, /cid:|original\.png/);
+      if (valid) assert.match(html, alt ? /Schedule/ : /\[inline image\]/);
+      else {
+        assert.match(html, /清空正文/);
+        assert.doesNotMatch(html, /Schedule|\[inline image\]/);
+      }
+      await edit.apply();
+      const saved = await parseMime(written.shift()!);
+      if (valid) assert.match(saved.html!, /<img src="cid:pic%40test"/);
+      else assert.equal(saved.html, "");
+      assert.equal(saved.html!.includes("Schedule"), valid && !!alt);
+      assert.deepEqual(Buffer.from(saved.attachments[0].content as ArrayBuffer), Buffer.of(1, 2, 3));
+    }
+    for (const alt of ["", "Schedule"]) {
+      const clear = await review('<img src="cid:pic@test" alt="' + alt + '">', undefined, true);
+      const page = await clear.page();
+      assert.equal(page.includes("Schedule"), !!alt);
+      assert.equal(page.includes("清空正文"), !alt);
+      assert.equal(page.includes("替换正文"), !!alt);
+      await clear.apply();
+      const cleared = await parseMime(written.shift()!);
+      assert.equal(cleared.html?.trimEnd(), alt);
+      assert.equal(cleared.attachments.length, 0);
+    }
+    const unrelated = await review('<img src="cid:missing"><p>Only this text</p>');
+    original = other;
+    await unrelated.apply();
+    const retained = await parseMime(written.shift()!);
+    assert.equal(retained.html?.trimEnd(), "<p>Only this text</p>");
+    assert.match(retained.attachments[0].contentId!, /other@test/);
+    for (const inline of [false, true]) {
+      const html = numberedBody.html + '<ol reversed><li>Start</li><li>End</li></ol>' + wrappedCode.html
+        + (inline ? '<img src="cid:pic@test" />' : "");
+      original = inline ? await mime({ from: { address: "author@example.test" }, body: { type: "html", content: html },
+        textAlternative: "Independent", attachments: [{ name: "original.png", mimeType: "image/png", contentId: "pic@test", data: Buffer.of(1, 2, 3) }] })
+        : alternativeMessage("Independent", html);
+      const { operation } = writeRequest("message_update", { selector: { type: "ids", message_ids: [messages[0]] },
+        replace_received: received, content: { subject: "Only subject" } });
+      const targets = await writer.targets(operation);
+      const { snapshots } = await writer.preview(operation, targets, 1);
+      await writer.apply({ operation, snapshots, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, targets[0], "job", account);
+      const saved = await parseMime(written.shift()!);
+      assert.equal(saved.subject, "Only subject");
+      assert.equal(saved.text?.trim(), "Independent");
+      assert.equal(saved.html?.trim(), html);
+      assert.equal(saved.attachments.length, Number(inline));
+      if (inline) assert.deepEqual(Buffer.from(saved.attachments[0].content as ArrayBuffer), Buffer.of(1, 2, 3));
+    }
+  }
+});
+
+test("Gmail and IMAP replace received content only after checking the source, new ID and Trash permissions", async () => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.beginRead = async () => {};
+  const invite = ["BEGIN:VCALENDAR", "VERSION:2.0", "METHOD:REQUEST", "BEGIN:VEVENT", "UID:team@example.test",
+    "DTSTART:20270112T100000Z", "SUMMARY:Team meeting", "END:VEVENT", "END:VCALENDAR"];
+  const body = Buffer.from(["Subject: Original", "To: to@example.test", "Cc: cc@example.test", "Bcc: bcc@example.test",
+    "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=outer", "",
+    "--outer", "Content-Type: multipart/alternative; boundary=body", "",
+    "--body", "Content-Type: text/plain; charset=utf-8", "", "Original body",
+    "--body", "Content-Type: text/html; charset=utf-8", "", "<p>Original HTML</p>",
+    "--body", "Content-Type: text/calendar; charset=utf-8; method=REQUEST", "", ...invite, "--body--",
+    "--outer", "Content-Type: text/plain", "Content-Disposition: attachment; filename=keep.txt", "", "keep",
+    "--outer--", ""].join("\r\n"));
+  const original = Buffer.concat([Buffer.from('From: "Doe, Alex" <author@example.org>,\r\n'
+    + ' =?UTF-8?B?5p2O5Zub?= <other@example.org>\r\nSender: Editor <sender@example.org>\r\n'), body]);
+  const content = { from: { name: "Editor", address: "updated@example.org" }, to: [{ address: "to@example.org" }],
+    cc: [{ address: "cc@example.org" }], bcc: [{ address: "bcc@example.org" }], subject: "Edited",
+    body: { type: "text" as const, content: "New body" } };
+  for (const provider of ["gmail", "imap"] as const) {
+    const account = { id: crypto.randomUUID(), provider, address: "owner@example.test", auth_version: 1, status: "active",
+      settings: accountSettings(), config: provider === "gmail"
+        ? { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] } : imapTagConfig } as AccountRecord;
+    const message = provider === "gmail" ? refs.id(account.id, "message", "old") : refs.id(account.id, "message", "INBOX", "1", "7");
+    const calls: string[] = [];
+    const stored: Buffer[] = [];
+    let sent = false, missingId = false, changed = false;
+    let sourceFlags = ["\\Flagged", "MyTag"];
+    let permanentFlags: Set<string> | undefined;
+    let emptyExamine = false;
+    const checks: string[] = [];
+    const gmail = new Gmail({ account, refs }, "fixture");
+    const labels = ["INBOX", "STARRED", "UNREAD", "Label_1"];
+    Object.defineProperty(gmail, "api", { value: { messages: {
+      get: async ({ id, format }: { id: string; format: string }) => ({ data: { id,
+        labelIds: sent || (changed && id === "old" && calls.includes("insert")) ? ["SENT"] : labels,
+        raw: format === "raw" ? original.toString("base64url") : undefined } }),
+      insert: async ({ requestBody }: { requestBody: { raw: string; labelIds: string[] } }) => {
+        assert.deepEqual(requestBody.labelIds, labels);
+        stored.push(Buffer.from(requestBody.raw, "base64url"));
+        calls.push("insert");
+        return { data: { id: missingId ? undefined : "new" } };
+      },
+      trash: async ({ id }: { id: string }) => {
+        calls.push("trash:" + id);
+        return { data: { id, labelIds: ["TRASH"] } };
+      },
+    } } });
+    const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture" });
+    const client = {
+      capabilities: new Set(["MOVE", "UIDPLUS"]),
+      list: async () => [{ path: "INBOX", name: "INBOX", flags: new Set(sent ? ["\\Sent"] : []) },
+        { path: "Deleted", name: "Deleted", flags: new Set(["\\Trash"]) }],
+      mailboxOpen: async (path: string, { readOnly }: { readOnly: boolean }) => ({ path, uidValidity: 1n, readOnly,
+        permanentFlags: readOnly && emptyExamine ? new Set<string>() : permanentFlags }),
+      fetchOne: async (id: string) => ({ uid: Number(id), flags: new Set(sourceFlags),
+        modseq: changed && calls.includes("insert") ? 2n : 1n, envelope: { subject: "Original" }, source: original }),
+      append: async (path: string, raw: Buffer, flags: string[]) => {
+        assert.equal(path, "INBOX");
+        assert.deepEqual(flags, sourceFlags);
+        stored.push(raw);
+        calls.push("insert");
+        return { uid: missingId ? undefined : 8, uidValidity: 1n };
+      },
+      messageMove: async (id: string, path: string) => { calls.push(path + ":" + id); return {}; },
+    };
+    Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    ctx.accounts.requireMany = async (_access, requests) => {
+      for (const request of requests) assert.deepEqual(new Set(request.scopes), new Set(["mail.read", "mail.draft.edit", "mail.insert", "mail.move"]));
+      return requests.map(() => account);
+    };
+    ctx.require = async () => account;
+    ctx.mail = async (_account, call) => call(provider === "gmail" ? gmail : imap);
+    const writer = new Writer(ctx);
+    const { operation } = writeRequest("message_update", inputs.message_update.parse({
+      selector: { type: "ids", message_ids: [message] }, content, replace_received: true,
+    }));
+    writer.validate(operation);
+    const targets = await writer.targets(operation);
+    const apply = () => writer.apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, targets[0], "job", account);
+    const { preview } = await writer.preview(operation, targets, 1);
+    const page = await confirmationPreview(ctx, { operation, preview });
+    assert.ok(page.entries[0].fields.some(field => field.label === "from" && field.values.includes("Editor <updated@example.org>")));
+    assert.equal(calls.length, 0);
+    sent = true;
+    await assert.rejects(apply(), { code: "INVALID_ARGUMENT" });
+    sent = false;
+    account.settings.policy!.folders.write = { mode: "only", folders: [{ id: refs.id(account.id, "folder", "INBOX"), name: "Inbox" }] };
+    await assert.rejects(apply(), { code: "PERMISSION_DENIED" });
+    delete account.settings.policy!.folders.write;
+    if (provider === "imap") {
+      const expectRejected = async (code: string) => {
+        await assert.rejects(writer.preview(operation, targets, 1), { code });
+        await assert.rejects(apply(), { code });
+      };
+      sourceFlags = ["\\deLeted"];
+      permanentFlags = new Set();
+      await expectRejected("INVALID_ARGUMENT");
+      sourceFlags = ["\\Seen"];
+      await writer.preview(operation, targets, 1);
+      await assert.rejects(apply(), { code: "UNSUPPORTED_OPERATION" });
+      sourceFlags = ["\\Flagged", "MyTag"];
+      permanentFlags = new Set(["\\Flagged"]);
+      await expectRejected("UNSUPPORTED_OPERATION");
+      permanentFlags = new Set(["\\*"]);
+      await expectRejected("UNSUPPORTED_OPERATION");
+      permanentFlags = new Set(["\\flagged", "mytag"]);
+      await writer.preview(operation, targets, 1);
+      emptyExamine = true;
+      sourceFlags = ["\\Seen", "\\Flagged", "MyTag"];
+      permanentFlags.add("\\Seen");
+      await writer.preview(operation, targets, 1);
+    }
+    assert.equal(calls.length, 0);
+    missingId = true;
+    await assert.rejects(apply(), { code: "PARTIAL_FAILURE" });
+    assert.deepEqual(calls.splice(0), ["insert"]);
+    missingId = false;
+    changed = true;
+    await assert.rejects(apply(), { code: "PARTIAL_FAILURE" });
+    assert.deepEqual(calls.splice(0), ["insert"]);
+    changed = false;
+    const resolve = ctx.resolveFolderChecks.bind(ctx);
+    ctx.resolveFolderChecks = async (account, directory, rules, options) => {
+      if (rules.some(rule => rule.permission === "move")) {
+        assert.deepEqual(options, { refreshNames: true, refreshRoles: true });
+        checks.push(calls.length ? "after insert" : "before insert");
+      }
+      return resolve(account, directory, rules, options);
+    };
+    const result = await apply();
+    ctx.resolveFolderChecks = resolve;
+    assert.deepEqual(checks, ["before insert", "before insert", "after insert"]);
+    assert.equal(result.previous_id, message);
+    assert.equal(result.resulting_ref, "resolved");
+    assert.notEqual(result.id, message);
+    assert.deepEqual(calls, ["insert", provider === "gmail" ? "trash:old" : "Deleted:7"]);
+    const updated = await parseMime(stored.at(-1)!);
+    assert.deepEqual(updated.from, content.from);
+    assert.equal(updated.sender, undefined);
+    assert.deepEqual(parseAddresses(updated.headers.find(header => header.key === "from")?.value), [content.from]);
+    for (const field of ["to", "cc", "bcc"] as const) assert.equal(updated[field]?.[0].address, content[field][0].address);
+    assert.equal(updated.subject, "Edited");
+    assert.equal(updated.text?.trim(), "New body");
+    assert.ok(updated.attachments.some(file => file.filename === "keep.txt"));
+    assert.match(stored.at(-1)!.toString(), /X-Email-MCP-Origin: ai/i);
+    calls.length = 0;
+    const edit = writeRequest("message_update", { selector: { type: "ids", message_ids: [message] },
+      replace_received: true, content: { subject: "Subject only" } }).operation;
+    await writer.apply({ operation: edit, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, targets[0], "job", account);
+    assert.deepEqual(calls, ["insert", provider === "gmail" ? "trash:old" : "Deleted:7"]);
+    const retained = await parseMime(stored.at(-1)!);
+    assert.equal(retained.subject, "Subject only");
+    assert.deepEqual(parseAddresses(retained.headers.find(header => header.key === "from")?.value), [
+      { name: "Doe, Alex", address: "author@example.org" }, { name: "李四", address: "other@example.org" },
+    ]);
+    assert.deepEqual(retained.sender, { name: "Editor", address: "sender@example.org" });
+    for (const field of ["to", "cc", "bcc"] as const) assert.equal(retained[field]?.[0].address, field + "@example.test");
+    assert.equal(retained.text?.trim(), "Original body");
+    assert.equal(retained.html?.trim(), "<p>Original HTML</p>");
+    assert.equal(retained.attachments.length, 2);
+    const calendar = retained.attachments.find(file => file.mimeType === "text/calendar")!;
+    assert.equal(calendar.method, "REQUEST", provider);
+    assert.equal(calendar.disposition, null);
+    assert.equal(Buffer.from(calendar.content as ArrayBuffer).toString().trim(), invite.join("\n"));
+    const other = retained.attachments.find(file => file.filename === "keep.txt")!;
+    assert.equal(Buffer.from(other.content as ArrayBuffer).toString().trim(), "keep");
+    const wire = stored.at(-1)!.toString();
+    const boundary = /Content-Type: multipart\/alternative;\s*boundary="?([^"\s]+)"?/i.exec(wire)?.[1];
+    assert.ok(boundary);
+    assert.match(wire.split("--" + boundary + "--")[0], /Content-Type: text\/calendar;[^\r\n]*method=REQUEST/i);
+    assert.equal(wire.match(/Content-Type: text\/calendar/gi)?.length, 1);
+    calls.length = 0;
+    const replacement = writeRequest("message_update", inputs.message_update.parse({ selector: { type: "ids", message_ids: [message] },
+      replace_received: true, content: { mime: { content: "From: editor@example.test\r\nX-Tag: replaced\r\nSubject: Complete\r\n\r\nReplacement" } } })).operation;
+    const approval = await writer.preview(replacement, await writer.targets(replacement), 1);
+    assert.equal((await confirmationPreview(ctx, { operation: replacement, preview: approval.preview })).entries[0].body?.trimEnd(), "Replacement");
+    await writer.apply({ operation: replacement, snapshots: approval.snapshots, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, targets[0], "job", account);
+    assert.deepEqual(calls, ["insert", provider === "gmail" ? "trash:old" : "Deleted:7"]);
+    assert.ok(stored.at(-1)!.includes("X-Tag: replaced"));
+    assert.equal((await parseMime(stored.at(-1)!)).subject, "Complete");
+  }
+});
+
+test("SMTP files new mail, replies and forwards in Sent once and keeps delivery successful on filing errors", async () => {
+  const account = { id: crypto.randomUUID(), provider: "imap", address: "owner@example.test", settings: accountSettings(),
+    config: { ...imapTagConfig, smtp: imapTagConfig.imap, smtpVersion: 1 } } as AccountRecord;
+  const imap = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture",
+    smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 });
+  const source = { id: refs.id(account.id, "message", "INBOX", "1", "7"), account_id: account.id, folder_ids: [],
+    subject: "Original", body: { type: "text" as const, content: "Old body" }, to: [], cc: [], is_draft: false,
+    internet_message_id: "<source@example.test>", references: ["<thread@example.test>"] };
+  const message = refs.parse(source.id, "message");
+  const draft = { from: { address: account.address }, to: [{ address: "to@example.test" }], bcc: [{ address: "secret@example.test" }],
+    subject: "New", body: { type: "text" as const, content: "New body" } };
+  const create = { action: "message_create", mode: "send", draft } as const;
+  const before = smtpDrafts.length;
+  const saved: { path: string; raw: Buffer; flags: string[] }[] = [];
+  const queries: unknown[] = [];
+  let outcome: "append" | "exists" | "denied" | "missing" | "lost" = "append";
+  const client = {
+    capabilities: new Set(),
+    list: async () => outcome === "missing" ? [] : [
+      { path: "Sent", name: "Sent", flags: new Set() },
+      { path: "Mail/Outgoing", name: "Outgoing", flags: new Set(["\\Sent"]) },
+    ],
+    mailboxOpen: async (path: string, options: unknown) => { queries.push([path, options]); },
+    search: async (query: unknown) => {
+      queries.push(query);
+      if (outcome === "denied") throw new Error("No SEARCH permission");
+      return outcome === "exists" ? [3] : [];
+    },
+    append: async (path: string, raw: Buffer, flags: string[]) => {
+      saved.push({ path, raw, flags });
+      return outcome === "lost" ? false : { uid: 9, uidValidity: 1n };
+    },
+  };
+  Object.defineProperty(imap, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+  for (const action of ["message_create", "message_reply", "message_forward"] as const) {
+    const result: MutationResult = await imap.write(action === "message_create" ? create : { action, message, mode: "send", source, draft });
+    assert.equal(result.accepted, true);
+    assert.equal(result.warnings, undefined);
+    assert.equal(smtpDrafts.splice(before).length, 1);
+    assert.deepEqual(queries.splice(0), [["Mail/Outgoing", { readOnly: true }], { deleted: false, header: { "Message-ID": "<sent@example.test>" } }]);
+    assert.equal(saved.length, 1);
+    const copy = saved.pop()!;
+    assert.equal(copy.path, "Mail/Outgoing");
+    assert.deepEqual(copy.flags, ["\\Seen"]);
+    const parsed = await parseMime(copy.raw);
+    assert.equal(parsed.messageId, "<sent@example.test>");
+    assert.equal(parsed.bcc?.[0].address, "secret@example.test");
+    assert.match(parsed.text!, /New body/);
+    if (action !== "message_create") assert.match(parsed.text!, /Old body/);
+    if (action === "message_reply") {
+      assert.equal(parsed.inReplyTo, source.internet_message_id);
+      assert.equal(parsed.references, "<thread@example.test> <source@example.test>");
+    }
+  }
+  const raw = Buffer.from("From: owner@example.test\r\nTo: to@example.test\r\nBcc: secret@example.test\r\nX-Tag: raw\r\n\r\nRaw body");
+  await imap.write({ ...create, draft: { ...draft, raw } });
+  assert.deepEqual(smtpDrafts.splice(before)[0].raw, raw);
+  const rawCopy = saved.pop()!.raw;
+  assert.ok(rawCopy.includes("X-Tag: raw"));
+  assert.equal((await parseMime(rawCopy)).messageId, "<sent@example.test>");
+  outcome = "exists";
+  const existing: MutationResult = await imap.write(create);
+  assert.equal(existing.warnings, undefined);
+  assert.equal(saved.length, 0);
+  outcome = "denied";
+  const appendOnly: MutationResult = await imap.write(create);
+  assert.equal(appendOnly.warnings, undefined);
+  assert.equal(saved.length, 1);
+  for (outcome of ["missing", "lost"] as const) {
+    const result: MutationResult = await imap.write(create);
+    assert.equal(result.accepted, true);
+    assert.equal(result.warnings?.[0].code, "SENT_COPY_UNCONFIRMED");
+  }
+  assert.equal(saved.length, 2);
+  assert.equal(smtpDrafts.splice(before).length, 4);
+});
 
 test("approval pages distinguish each delivery mode, state change and read format", async () => {
   const ctx = mockReviewContext({
@@ -582,10 +2091,11 @@ test("compose, reply and forward approvals display the exact sender used for del
         assert.equal(preview.effects[0].body_truncated, true);
         const page = String(await confirmationPage(view, await confirmationPreview(ctx, { operation, preview })));
         actual = undefined;
-        await writer.apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 }, senderNames: { [account.id]: senderName } },
-          targets[0], "job", account);
-        assert.deepEqual(actual, { address: "team@example.test", name: senderName ?? name });
-        assert.ok(page.includes((senderName ?? name) + " &lt;team@example.test&gt;"));
+        const plan = { operation, permissionRevision: 1, accountVersions: { [account.id]: 1 }, senderNames: { [account.id]: senderName } };
+        if (senderName) await assert.rejects(writer.apply(plan, targets[0], "job", account), { code: "CONFLICT" });
+        await writer.apply({ ...plan, senderNamePriority: "request" }, targets[0], "job", account);
+        assert.deepEqual(actual, { address: "team@example.test", name });
+        assert.ok(page.includes(name + " &lt;team@example.test&gt;"));
       }
     }
   }
@@ -1039,7 +2549,7 @@ test("display and SMTP saves preserve unrelated mailbox authorization", async ()
   }
 });
 
-test("queued draft names use Graph batches and read-only IMAP envelopes in input order", async () => {
+test("queued draft names use Graph batches and read-only IMAP From headers in input order", async () => {
   const account = { id: crypto.randomUUID(), provider: "outlook", address: "user@example.test", settings: accountSettings() } as AccountRecord;
   const route = (path: string) => {
     const id = path.split("?")[0].split("/").at(-1)!;
@@ -1069,6 +2579,7 @@ test("queued draft names use Graph batches and read-only IMAP envelopes in input
     { kind: "imap", auth_type: "password", imap: "fixture" });
   let folder = "";
   let opens = 0;
+  const fullHeaders: number[][] = [];
   const client = {
     async mailboxOpen(path: string, options: unknown) {
       assert.deepEqual(options, { readOnly: true });
@@ -1078,18 +2589,29 @@ test("queued draft names use Graph batches and read-only IMAP envelopes in input
       if (path === "Private") throw Object.assign(new Error("Denied"), { responseStatus: "NO", serverResponseCode: "NOPERM" });
       return { uidValidity: 1n };
     },
-    async fetchAll(ids: number[], query: unknown, options: unknown) {
-      assert.deepEqual(query, { uid: true, envelope: true });
+    async fetchAll(ids: number[], query: { headers: true | string[] }, options: unknown) {
       assert.deepEqual(options, { uid: true });
+      if (query.headers === true) {
+        assert.deepEqual(query, { uid: true, headers: true });
+        fullHeaders.push(ids);
+        return ids.toReversed().map(uid => ({ uid, headers: uid === 9 ? Buffer.from("From: Team <user@example.test>\r\n\r\n") : undefined }));
+      }
+      assert.deepEqual(query, { uid: true, envelope: true, headers: ["From"] });
       if (folder === "Missing") throw new MailcpError("NOT_FOUND", "Folder removed");
-      return ids.toReversed().map(uid => ({ uid, envelope: { from: [{ address: account.address, name: folder + uid }] } }));
+      return ids.toReversed().map(uid => ({ uid, envelope: { from: [{ address: account.address, name: uid >= 9 ? undefined : folder + uid }] },
+        headers: uid === 7 ? Buffer.from("From: =?UTF-8?B?5p2O5Zub?=\r\n <user@example.test>\r\n\r\n")
+          : uid === 8 ? Buffer.from("From: user@example.test\r\n\r\n") : undefined }));
     },
   };
   Object.defineProperty(imap, "use", { value: (call: (v: typeof client) => unknown) => call(client) });
   const ref = (folder: string, uid: string) => refs.parse(refs.id(account.id, "message", folder, "1", uid), "message");
-  assert.deepEqual(await imap.draftSenderNames([ref("Drafts", "1"), ref("Other", "1"), ref("Drafts", "7")]),
-    ["Drafts1", "Other1", "Drafts7"]);
+  assert.deepEqual(await imap.draftSenderNames([ref("Drafts", "1"), ref("Other", "1"), ref("Drafts", "7"), ref("Drafts", "8")]),
+    ["Drafts1", "Other1", "李四", null]);
   assert.equal(opens, 2);
+  assert.deepEqual(fullHeaders.splice(0), [[1], [1]]);
+  assert.deepEqual(await imap.draftSenderNames([ref("Drafts", "9"), ref("Drafts", "8"), ref("Drafts", "10"), ref("Drafts", "7")]),
+    ["Team", null, { envelope: null }, "李四"]);
+  assert.deepEqual(fullHeaders, [[9, 10]]);
   assert.deepEqual(await imap.draftSenderNames([
     ref("Drafts", "1"), ref("Recreated", "1"), ref("Private", "1"), ref("Missing", "1"), ref("Other", "1"),
   ]), ["Drafts1", undefined, undefined, undefined, "Other1"]);
@@ -1175,6 +2697,64 @@ async function draftDeliveryFixture(mf: Miniflare, extraScopes: Scope[] = []) {
   } };
 }
 
+test("legacy sender-name approvals block changed names until expiry, matching names remain valid", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, outlook, context, scheduled, rename } = await draftDeliveryFixture(mf);
+  await rename(outlook, "Mailbox");
+  const ctx = await context();
+  const store = new JobStore(ctx);
+  const createLegacy = async (requested: string) => {
+    const { operation } = writeRequest("message_create", { items: [{
+      account_id: outlook, action: "send", from: { address: "outlook@example.test", name: requested },
+      to: [{ address: "recipient@example.test" }], subject: "Fixture", body: { type: "text", content: "Fixture" },
+    }] });
+    const targets = await new Writer(ctx).targets(operation);
+    const plan = { operation, accountVersions: { [outlook]: targets[0].authVersion },
+      permissionRevision: ctx.access.permissionRevision, senderNames: { [outlook]: "Mailbox" } };
+    return (await store.create({ action: operation.tool, payload: { kind: "write", plan }, targets,
+      review: { effects: [{ account: "outlook@example.test", senderName: "Mailbox" }] } })).row;
+  };
+  const old = await createLegacy("Different");
+  assert.equal(old.approval_expires_at! - old.created_at, 7 * 86_400_000);
+  await assert.rejects(store.approve(old), { code: "CONFLICT" });
+  assert.equal((await store.get(old.id)).awaiting_approval, 1);
+  assert.deepEqual(scheduled, []);
+  await db.prepare("UPDATE jobs SET approval_expires_at=? WHERE id=?").bind(Date.now() - 1, old.id).run();
+  const expired = await store.get(old.id);
+  assert.equal(expired.approval_review, "expired");
+  assert.equal(expired.sealed, null);
+  const same = await createLegacy("Mailbox");
+  assert.equal(await store.approve(same), true);
+  assert.deepEqual(scheduled, [same.id]);
+});
+
+test("send-only job details keep delivery warnings without exposing draft data", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, context, submit, run } = await draftDeliveryFixture(mf);
+  const draft = refs.id(imap, "message", "Drafts", "1", "7");
+  const mail: InstanceType<typeof Context>["mail"] = async (_, call) => call({
+    async draftSenderNames() { return [null]; },
+    async write() {
+      return { accepted: true, previous_id: draft, resulting_ref: "unresolved", warnings: [
+        { code: "PARTIAL_FAILURE", message: "SMTP rejected 2 recipient(s).", account_id: imap },
+        { code: "DRAFT_CLEANUP_UNCONFIRMED", message: "Details about hidden@example.org", message_id: draft },
+        { code: "OTHER", message: "hidden@example.org" },
+      ] };
+    },
+  } as unknown as MailProvider);
+  const job = await submit(await context(mail), [imap], "async");
+  const [item] = (await run(mail, job.id)).items;
+  assert.equal(item.result?.accepted, true);
+  assert.deepEqual(item.result?.warnings, [
+    { code: "PARTIAL_FAILURE", message: "SMTP rejected 2 recipient(s)." },
+    { code: "DRAFT_CLEANUP_UNCONFIRMED", message: "Removal of the original draft could not be confirmed." },
+  ]);
+  assert.equal(item.target_ref, undefined);
+  assert.equal(item.result?.previous_id, undefined);
+});
+
 test("existing draft delivery requires upstream draft access without adding a client read grant", async t => {
   const mf = new Miniflare(convertV4MiniflareOptions(base));
   t.after(() => mf.dispose());
@@ -1228,7 +2808,8 @@ test("approval shows the recipient names and addresses sent to Graph on draft cr
   });
   ctx.accounts.requireMany = async (_access, requests) => requests.map(() => account);
   ctx.require = async () => account;
-  let payload: Record<string, { emailAddress: { name?: string; address: string } }[]> = {};
+  let payload: { from?: { emailAddress: { name?: string; address: string } } } &
+    Record<string, { emailAddress: { name?: string; address: string } }[]> = {};
   const graph = { async data(method: string, _path: string, _query: unknown, body: typeof payload) {
     if (method !== "get") payload = body;
     return { id: "draft", isDraft: true, subject: "Subject", parentFolderId: "folder" };
@@ -1240,7 +2821,7 @@ test("approval shows the recipient names and addresses sent to Graph on draft cr
   for (const edit of [false, true]) {
     const pages: string[] = [];
     for (const name of ["Team One", "Team Two"]) {
-      const content = { to: [{ address: "to@example.test", name }, { address: "plain@example.test" }],
+      const content = { from: { address: "author@example.org", name }, to: [{ address: "to@example.test", name }, { address: "plain@example.test" }],
         cc: [{ address: "cc@example.test", name: name + " CC" }], bcc: [{ address: "bcc@example.test", name: name + " BCC" }] };
       const { operation } = edit
         ? writeRequest("message_update", { selector: { type: "ids", message_ids: [refs.id(account.id, "message", "draft")] }, content })
@@ -1252,6 +2833,8 @@ test("approval shows the recipient names and addresses sent to Graph on draft cr
       pages.push(html);
       payload = {};
       await writer.apply({ operation, permissionRevision: 1, accountVersions: { [account.id]: 1 } }, targets[0], "job", account);
+      assert.deepEqual(payload.from, { emailAddress: content.from });
+      assert.ok(html.includes(name + " &lt;author@example.org&gt;"));
       for (const field of ["to", "cc", "bcc"] as const) {
         const people = payload[field + "Recipients"].map(item => item.emailAddress);
         assert.deepEqual(people.map(p => p.address), content[field].map(p => p.address));
@@ -2816,7 +4399,8 @@ async function imapWriteFixture(t: TestContext) {
   t.mock.method(ImapFlow.prototype, "close", () => {});
   t.mock.method(ImapFlow.prototype, "list", async () => {
     lists++;
-    return [{ path: "INBOX", name: "INBOX", flags: new Set() }, { path: "Drafts", name: "Drafts", flags: new Set(["\\Drafts"]) }];
+    return [{ path: "INBOX", name: "INBOX", flags: new Set() }, { path: "Drafts", name: "Drafts", flags: new Set(["\\Drafts"]) },
+      { path: "Sent", name: "Sent", flags: new Set(["\\Sent"]) }];
   });
   t.mock.method(ImapFlow.prototype, "mailboxOpen", async (path: string) => ({ path, uidValidity: 1n }));
   t.mock.method(ImapFlow.prototype, "fetchOne", async (uid: string) => ({
@@ -2904,10 +4488,13 @@ test("IMAP draft budgets use known folder IDs but reserve checks for the server-
     assert.equal(fixture.lists, 0);
     const send = writeRequest("message_forward", { items: items.slice(0, 3).map(item => ({ ...item, action: "send" })) });
     const before = smtpDrafts.length;
-    assert.equal((await submit(send.operation, "auto")).status, "completed");
+    const sent = await submit(send.operation, "auto");
+    assert.equal(sent.status, "completed");
+    assert.ok("items" in sent && sent.items?.every(item => item.result?.accepted && item.result.warnings?.[0].code === "SENT_COPY_UNCONFIRMED"));
+    assert.equal(fixture.writes, 0); // Only INBOX and Drafts are writable.
     assert.equal(smtpDrafts.splice(before).length, 3);
     assert.equal(fixture.calls, 27); // SMTP is stubbed separately from IMAP and DNS.
-    assert.equal(fixture.lists, 0);
+    assert.equal(fixture.lists, 3); // Each SMTP acceptance looks up Sent on its existing IMAP connection.
   }
 });
 
@@ -4463,8 +6050,8 @@ test("IMAP jobs preserve partial draft and flag changes when the second command 
   const client = {
     capabilities: new Set(["UIDPLUS"]), enabled: new Set(),
     async mailboxOpen(path: string) { return { path, uidValidity: 1n }; },
-    async fetchOne() {
-      return { uid: 7, flags: new Set(["\\Draft", "\\Flagged"]), envelope: { subject: "Original" },
+    async fetchOne(id: string) {
+      return { uid: Number(id), flags: new Set(["\\Draft", "\\Flagged"]), envelope: { subject: "Original" },
         source: Buffer.from("Subject: Original\r\n\r\nBody") };
     },
     async fetchAll(ids: number[]) { return ids.filter(uid => uid !== 10).map(uid => ({ uid, flags: new Set(["\\Flagged"]) })); },
@@ -4517,6 +6104,60 @@ test("IMAP jobs preserve partial draft and flag changes when the second command 
   const [unconfirmed] = await execute(edit, ["append"]);
   assert.equal(unconfirmed.error_code, "UNKNOWN_OUTCOME");
   assert.equal(unconfirmed.result, undefined);
+});
+
+test("IMAP jobs replace received mail without replaying a partial APPEND and validate the final draft sender", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, context, run } = await draftDeliveryFixture(mf, ["mail.read", "mail.draft.edit", "mail.insert", "mail.move"]);
+  const commands: string[] = [];
+  const author = { address: "author@example.org", name: "Author" };
+  const raw = await mime({ from: author, subject: "Original", body: { type: "text", content: "Original body" } });
+  let stale = true;
+  const client = {
+    capabilities: new Set(["MOVE", "UIDPLUS"]), enabled: new Set(),
+    list: async () => ["INBOX", "Trash", "Sent"].map(path => ({ path, name: path, flags: new Set<string>() })),
+    mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+    fetchOne: async (id: string) => ({ uid: Number(id), flags: new Set(id === "9" ? ["\\Draft"] : stale && id === "8" ? ["\\Seen"] : []),
+      envelope: { from: [author], subject: "Original", to: [{ address: "old@example.org" }] }, source: raw }),
+    fetchAll: async (ids: number[]) => ids.map(uid => ({ uid, flags: new Set<string>() })),
+    append: async (path: string) => { commands.push("append " + path); return { uid: 8, uidValidity: 1n }; },
+    messageMove: async (_id: string, path: string) => { commands.push("move " + path); return {}; },
+    messageDelete: async () => { commands.push("delete"); return true; },
+    search: async () => [],
+  };
+  const proto = Imap.prototype as unknown as { use: (call: (client: unknown) => unknown) => unknown };
+  t.mock.method(proto, "use", (call: (client: unknown) => unknown) => call(client));
+  const jobs = new Jobs(await context());
+  const execute = async (request: ReturnType<typeof writeRequest>) => {
+    const start = await jobs.submit(request.operation, { execution: "async" });
+    assert.ok("job_id" in start && typeof start.job_id === "string");
+    const { items } = await run(undefined, start.job_id);
+    assert.equal((await jobs.jobRetry({ job_id: start.job_id, options: { dry_run: true } })).retryable, 0);
+    return items[0];
+  };
+  const message = refs.id(imap, "message", "INBOX", "1", "7");
+  const replace = writeRequest("message_update", { selector: { type: "ids", message_ids: [message] },
+    replace_received: true, content: { subject: "Replacement" } });
+  assert.equal((await execute(replace)).error_code, "PARTIAL_FAILURE");
+  assert.deepEqual(commands.splice(0), ["append INBOX"]);
+  stale = false;
+  const result = await execute(replace);
+  assert.equal(result.resulting_ref, refs.id(imap, "message", "INBOX", "1", "8"));
+  assert.deepEqual(commands.splice(0), ["append INBOX", "move Trash"]);
+  const message_ids = [refs.id(imap, "message", "Drafts", "1", "9")];
+  const before = smtpDrafts.length;
+  assert.equal((await execute(writeRequest("message_send", { message_ids }))).error_code, "PERMISSION_DENIED");
+  assert.equal(smtpDrafts.length, before);
+  const content = { from: { address: "imap@example.test", name: "Custom" }, to: [{ address: "new@example.org" }],
+    body: { type: "text" as const, content: "New body" } };
+  const sent = await execute(writeRequest("message_send", { message_ids, content }));
+  assert.equal(sent.result?.accepted, true);
+  const [outgoing] = smtpDrafts.splice(before);
+  assert.deepEqual(outgoing.from, content.from);
+  assert.deepEqual(outgoing.to, content.to);
+  assert.deepEqual(outgoing.body, content.body);
+  assert.deepEqual(commands.splice(0), ["append Sent", "delete"]);
 });
 
 test("IMAP UIDPLUS moves retain the COPYUID receipt when source cleanup fails", async t => {
@@ -5225,6 +6866,242 @@ async function composePreviewFixture(mf: Miniflare, restricted = true) {
   const access = await storage.access({ userId, grantId, version: 1 }, undefined, ["mcp"]);
   return { ids, env, access, db, OAUTH_KV };
 }
+
+test("Outlook EML appends respect the encoded size before approval, including staged previews", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { ids: [, id], env, access, OAUTH_KV } = await composePreviewFixture(mf, false);
+  const ctx = new Context(env, access);
+  const store = new JobStore(ctx);
+  const upload = async (name: string, body: string | Uint8Array<ArrayBuffer>) => {
+    const response = await uploadFile(ctx, new Request(resource + "/files?account_id=" + id + "&name=" + name,
+      { method: "POST", headers: { "content-type": "application/octet-stream" }, body }));
+    return (await response.json() as { file_id: string }).file_id;
+  };
+  const mime = { file_id: await upload("mail.eml", "From: outlook@example.test\r\nTo: recipient@example.test\r\nSubject: Original\r\n\r\nHello") };
+  const item = async (size: number) => ({ account_id: id, action: "draft" as "draft" | "send", mime,
+    attachments: [{ source: "upload" as const, file_id: await upload("file.bin", new Uint8Array(size)) }] });
+  const small = await item(5), fits = await item(2_100_000), tooLarge = await item(2_200_000);
+  const batch = [fits, await item(2_100_000), await item(2_100_000), await item(2_100_000), tooLarge];
+  for (const dry_run of [true, false]) {
+    const submit = (items: (typeof small)[]) => new Jobs(new Context(env, access)).submit(
+      writeRequest("message_create", inputs.message_create.parse({ items })).operation, { execution: "async", dry_run });
+    for (const valid of [small, fits]) {
+      assert.equal((await submit([valid])).status, dry_run ? "completed" : "confirmation_required");
+    }
+    await assert.rejects(submit([tooLarge]), { code: "PAYLOAD_TOO_LARGE" });
+    await assert.rejects(submit([{ ...tooLarge, action: "send" }]), { code: "PAYLOAD_TOO_LARGE" });
+    const staged = await submit(batch);
+    assert.ok(staged.status === "accepted" && "job_id" in staged && typeof staged.job_id === "string");
+    let row = await store.get(staged.job_id);
+    for (let i = 0; i < 2; i++) {
+      assert.ok(row.workflow_id && !row.awaiting_approval);
+      await advance({ ...env, OAUTH_KV }, row.id, row.workflow_id);
+      row = await store.get(row.id);
+    }
+    assert.equal(row.awaiting_approval, 0);
+    assert.equal(row.state, "failed");
+    assert.match(row.result_json ?? "", /PAYLOAD_TOO_LARGE/);
+  }
+});
+
+test("uploaded EML and file batches preflight once, reuse distinct files and verify each dispatch", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { ids: [id, other], env, db, access, OAUTH_KV } = await composePreviewFixture(mf, false);
+  const ctx = new Context(env, access);
+  const store = new JobStore(ctx);
+  const upload = async (name: string, body: string) => (await (await uploadFile(ctx,
+    new Request(resource + "/files?account_id=" + id + "&name=" + name, { method: "POST", body }))).json() as { file_id: string }).file_id;
+  const eml = await upload("message.eml", "From: Example <author@example.test>\r\nSubject: Original\r\n\r\nContent");
+  const files: { source: "upload"; file_id: string }[] = [];
+  for (let i = 0; i < 60; i++) files.push({ source: "upload" as const, file_id: await upload(i + ".txt", String(i)) });
+  let reads = 0;
+  const bounded = () => {
+    const budget = new SearchBudget(db, 50);
+    reads = 0;
+    const TEMP = { get: async (key: string) => {
+      assert.ok(++reads <= 50);
+      return env.TEMP!.get(key);
+    } } as unknown as R2Bucket;
+    return { budget, bindings: { ...env, OAUTH_KV, DB: budget.db, TEMP } };
+  };
+  const draft = { account_id: id, action: "draft" as const, mime: { file_id: eml } };
+  const repeated = Array.from({ length: 51 }, () => draft);
+  const withFiles = (shared: boolean) => Array.from({ length: 6 }, (_, i) => ({
+    account_id: id, action: "draft" as const, subject: "Items", body: { type: "text" as const, content: "Hi" },
+    attachments: Array.from({ length: 10 }, (_, j) => files[shared ? (i + j) % 10 : 10 * i + j]),
+  }));
+  const mixed = withFiles(true);
+  mixed[0].attachments[0] = { source: "upload", file_id: eml };
+  for (const [items, expected] of [[repeated, 1], [withFiles(true), 10], [withFiles(false), 60], [[...mixed, draft], 11]] as const) {
+    const { operation } = writeRequest("message_create", inputs.message_create.parse({ items }));
+    const { budget, bindings } = bounded();
+    const result = await new Jobs(new Context(bindings, access)).submit(operation, { execution: "async" });
+    assert.ok("job_id" in result && typeof result.job_id === "string", JSON.stringify(result));
+    let row = await store.get(result.job_id);
+    t.diagnostic(items.length + " items, " + expected + " distinct uploads: submission D1=" + budget.used.d1 + ", R2=" + reads);
+    assert.ok(budget.used.d1 < 25);
+    let total = reads;
+    if (expected > 50) {
+      assert.equal(reads, 0);
+      for (let i = 0; i < 6 && row.workflow_id; i++) {
+        await advance(bounded().bindings, row.id, row.workflow_id);
+        total += reads;
+        row = await store.get(row.id);
+      }
+    }
+    assert.equal(row.awaiting_approval, 1, JSON.stringify(row.result_json));
+    assert.equal(total, expected);
+    const review = await store.approvalReview(row);
+    const effects = (review.preview as { effects: { subject: string; attachments?: string[] }[] }).effects;
+    assert.equal(effects.length, items.length);
+    if (expected === 1) assert.ok(effects.every(entry => entry.subject === "Original"));
+    else {
+      assert.ok(effects.slice(0, 6).every(entry => entry.attachments?.length === 10));
+      if (expected === 11) {
+        assert.match(effects[0].attachments![0], /^message\.eml · SHA-256 /);
+        assert.equal(effects[6].subject, "Original");
+      }
+    }
+  }
+  const { operation } = writeRequest("message_create", { items: [draft] });
+  const writer = new Writer(ctx);
+  const [target] = await writer.targets(operation);
+  const { snapshots } = await writer.preview(operation, [target], 1);
+  await assert.rejects(writer.targets(writeRequest("message_create", { items: [{ ...draft, account_id: other }] }).operation), { code: "CONFLICT" });
+  await db.prepare("UPDATE attachment_resources SET stored_at=? WHERE id=?").bind(Date.now() - 86_400_001, eml).run();
+  const account = await ctx.accounts.account(access.userId, id);
+  await assert.rejects(writer.apply({ operation, permissionRevision: 1, accountVersions: { [id]: account.auth_version }, snapshots },
+    target, "job", account), { code: "CONFLICT" });
+});
+
+test("approved new, reply and forward drafts retain the reviewed From across account name changes", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { ids: [gmail, outlook], env, db, access, OAUTH_KV } = await composePreviewFixture(mf, false);
+  const storage = new Accounts(env);
+  const imap = await storage.bind(access.userId, "imap", "fixture", "imap@example.test", imapTagConfig,
+    { kind: "imap", imap: "fixture", auth_type: "password" },
+    accountSettings({ policy: { scopes: fixtureScopes, folders: {}, actions: { confirm: ["write"] } } }), null);
+  await db.batch(["account.read", "mail.read", "mail.create"].map(scope => db.prepare(
+    "INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,?,1)",
+  ).bind(access.grantId, imap, access.userId, scope)));
+  const current = await storage.access(access, undefined, ["mcp"]);
+  const rename = async (id: string, senderName: string | null) => {
+    const account = await storage.account(access.userId, id);
+    await storage.update(account, null, { ...account.settings, senderName });
+  };
+  await rename(gmail, "Service A");
+  await rename(outlook, "Office A");
+  const context = () => new Context({ ...env, OAUTH_KV }, current);
+  const store = new JobStore(context());
+  const saved: string[] = [];
+  const record = (sender?: { name?: string; address?: string } | null) => {
+    saved.push((sender?.name || "") + "/" + sender?.address);
+  };
+  let failBeforeWrite = false;
+  const mail: InstanceType<typeof Context>["mail"] = async (account, run, write) => {
+    if (write && failBeforeWrite) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Fixture before draft creation.");
+    let provider: MailProvider;
+    if (account.provider === "gmail") {
+      provider = new Gmail({ account, refs }, "fixture");
+      Object.defineProperty(provider, "api", { value: { drafts: {
+        create: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
+          record((await parseMime(Buffer.from(requestBody.message.raw, "base64url"))).from);
+          return { data: { message: { id: "draft" } } };
+        },
+      } } });
+    } else if (account.provider === "outlook") {
+      type Payload = { from: { emailAddress: { name?: string; address: string } } };
+      provider = new Outlook({ account, refs }, { data: async (method: string, path: string, _query: unknown,
+        payload: Payload | { message: Payload }) => {
+        assert.equal(method, "post");
+        assert.match(path, /\/(?:messages|createReply|createForward)$/);
+        record(("message" in payload ? payload.message : payload).from.emailAddress);
+        return { id: "draft" };
+      } } as unknown as Graph);
+    } else {
+      provider = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture" });
+      const client = {
+        capabilities: new Set<string>(),
+        list: async () => [{ path: "Drafts", name: "Drafts", flags: new Set(["\\Drafts"]) }],
+        async append(path: string, raw: Buffer, flags: string[]) {
+          assert.equal(path, "Drafts");
+          assert.deepEqual(flags, ["\\Draft"]);
+          record((await parseMime(raw)).from);
+          return { uid: 2, uidValidity: 1n };
+        },
+      };
+      Object.defineProperty(provider, "use", { value: (call: (value: typeof client) => unknown) => call(client) });
+    }
+    provider.message = async ref => ({ id: refs.id(account.id, "message", ...ref.parts), account_id: account.id,
+      subject: "Original", is_draft: false, internet_message_id: "<original@example.test>", from: { address: "author@example.test" },
+      to: [], cc: [], folder_ids: [], attachments: [], body: { type: "text", content: "Original" } });
+    return run(provider);
+  };
+  t.mock.method(Context.prototype, "mail", mail);
+  const expected = ["Service A/gmail@example.test", "Office A/outlook@example.test", "/imap@example.test",
+    "Fixed/author@example.test", "/author@example.test"];
+  const items = [gmail, outlook, imap, gmail, outlook].map((account_id, i) => ({
+    account_id, action: "draft" as const, subject: "Draft " + i, body: { type: "text" as const, content: "Note" },
+    from: i === 3 ? { address: "author@example.test", name: "Fixed" } : i === 4 ? { address: "author@example.test" } : undefined,
+  }));
+  const related = items.map(({ account_id, ...item }, i) => ({ ...item, message_id: account_id === imap
+    ? refs.id(imap, "message", "INBOX", "1", "1") : refs.id(account_id, "message", "original" + i) }));
+  const pending = [];
+  for (const { operation } of [writeRequest("message_create", { items }),
+    writeRequest("message_reply", { items: related }), writeRequest("message_forward", { items: related })]) {
+    const job = await new Jobs(context()).submit(operation, {});
+    assert.ok(job.status === "confirmation_required" && "job_id" in job && typeof job.job_id === "string");
+    const row = await store.get(job.job_id);
+    const review = await store.approvalReview(row);
+    const effects = (review.preview as { effects: { account: string; senderName?: string }[] }).effects;
+    assert.deepEqual(effects.map(effect => (effect.senderName ?? "") + "/" + effect.account), expected);
+    pending.push(row);
+  }
+  assert.equal(items[0].from, undefined);
+  assert.equal(related[0].from, undefined);
+  assert.equal(saved.length, 0);
+  await rename(outlook, null);
+  for (const row of pending) assert.equal(await store.approve(row), true);
+  await rename(gmail, "Service B");
+  await rename(imap, "Added after approval");
+  for (const row of pending) {
+    const approved = await store.get(row.id);
+    for (let step = 0; step <= items.length; step++) {
+      if ((await advance({ ...env, OAUTH_KV }, row.id, approved.workflow_id!)).done) break;
+    }
+    assert.equal((await store.get(row.id)).state, "completed");
+    assert.deepEqual(saved.splice(0), expected);
+  }
+  const keyed = { ...items[0], idempotency_key: "draft-with-default" };
+  const submitDraft = async (item: typeof keyed) => {
+    const job = await new Jobs(context()).submit(writeRequest("message_create", { items: [item] }).operation, {});
+    assert.ok("job_id" in job && typeof job.job_id === "string");
+    assert.equal(await store.approve(await store.get(job.job_id)), true);
+    await advance({ ...env, OAUTH_KV }, job.job_id, (await store.get(job.job_id)).workflow_id!);
+    return store.get(job.job_id);
+  };
+  failBeforeWrite = true;
+  const retry = await submitDraft(keyed);
+  assert.equal(retry.state, "failed");
+  assert.equal(saved.length, 0);
+  failBeforeWrite = false;
+  await rename(gmail, "Service C");
+  await new Jobs(context()).jobRetry({ job_id: retry.id });
+  await advance({ ...env, OAUTH_KV }, retry.id, (await store.get(retry.id)).workflow_id!);
+  assert.equal((await store.get(retry.id)).state, "completed");
+  // The key describes the request. A renamed default is not a new request,
+  // but explicitly selecting the previous sender is a different instruction.
+  const replay = await submitDraft(keyed);
+  const changed = await submitDraft({ ...keyed, from: { name: "Service B", address: "gmail@example.test" } });
+  const outcome = (job: string) => db.prepare("SELECT status, error_code FROM job_items WHERE job_id=?").bind(job).first();
+  assert.deepEqual([await outcome(replay.id), await outcome(changed.id)], [
+    { status: "succeeded", error_code: null }, { status: "failed", error_code: "IDEMPOTENCY_CONFLICT" },
+  ]);
+  assert.deepEqual(saved, ["Service B/gmail@example.test"]);
+});
 
 test("an in-flight request cannot combine old approval rules with a newer mailbox authorization", async t => {
   const mf = new Miniflare(convertV4MiniflareOptions(base));
@@ -7366,6 +9243,83 @@ test("attachment text defers the next file and fits escaped text plus the accoun
   }
 });
 
+test("MIME reads page exact UTF-8 and arbitrary binary data, and reject a changed source", async t => {
+  const account = { id: crypto.randomUUID(), provider: "imap", status: "active", auth_version: 1,
+    settings: accountSettings(), config: imapTagConfig } as AccountRecord;
+  const id = refs.id(account.id, "message", "INBOX", "2", "8");
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  ctx.allowed = async () => [account];
+  ctx.prepareSearchCredentials = async () => {};
+  ctx.beginRead = async () => {};
+  const source = Buffer.from("X-Example: value\r\nSubject: 📩\r\n\r\nBody 📩");
+  let data = source;
+  ctx.mail = async (_, run) => run({ raw: async () => ({ name: "example.eml", mimeType: "message/rfc822", data }) } as unknown as MailProvider);
+  const reader = new Reader(ctx);
+  const request = inputs.message_get.parse({ message_ids: [id], format: "mime", budget: { max_chars_per_message: 11 } });
+  for (const encoding of ["utf8", "base64"] as const) {
+    if (encoding === "base64") data = Buffer.concat([source, Uint8Array.of(255, 0)]);
+    let cursor, content = "";
+    do {
+      const page = await reader.messageGet({ ...request, cursor });
+      const item = page.items[0] as { mime: { encoding: string; content: string }; body_offset: number };
+      assert.equal(item.body_offset, content.length);
+      assert.equal(item.mime.encoding, encoding);
+      content += item.mime.content;
+      cursor = page.next_cursor;
+    } while (cursor);
+    assert.deepEqual(Buffer.from(content, encoding), data);
+  }
+  const cursor = (await reader.messageGet(request)).next_cursor;
+  assert.ok(cursor);
+  data = source;
+  const changed = await reader.messageGet({ ...request, cursor });
+  assert.equal((changed.items[0] as { error: { code: string } }).error.code, "CONFLICT");
+  data = Buffer.concat([source, Buffer.alloc(1024 ** 2 - source.length, 0x41)]);
+  let calls = 0;
+  ctx.mail = async (_, run) => run({ raw: async () => {
+    calls++;
+    return { name: "large.eml", mimeType: "message/rfc822", data };
+  } } as unknown as MailProvider);
+  for (const job of [undefined, "approved"]) {
+    let next, all = "";
+    calls = 0;
+    do {
+      const page = await new Reader(ctx, job).messageGet({ message_ids: [id], format: "mime", cursor: next });
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 126 * 1024);
+      all += (page.items[0] as { mime: { content: string } }).mime.content;
+      next = page.next_cursor;
+    } while (next);
+    assert.deepEqual(Buffer.from(all), data);
+    t.diagnostic("1 MiB MIME full reads (" + (job ?? "direct") + "): " + calls);
+    assert.equal(calls, 9);
+  }
+  const long = refs.id(account.id, "message", "x".repeat(6040), "2", "8");
+  assert.ok(long.length > 8100 && long.length <= 8192);
+  for (const job of [undefined, "approved"]) {
+    for (const encoding of ["utf8", "base64"] as const) {
+      data = encoding === "utf8" ? Buffer.from('Subject: 邮件\r\n\r\n' + '中文📩"\r\n'.repeat(24_000))
+        : Buffer.concat([source, Buffer.alloc(220_000, 0xff)]);
+      const args = inputs.message_get.parse({ message_ids: [long], format: "mime" });
+      let next, all = "", pages = 0;
+      do {
+        const page = await new Reader(ctx, job).messageGet({ ...args, cursor: next });
+        assert.ok(++pages < 8 && page.items.length === 1);
+        assert.ok(Buffer.byteLength(JSON.stringify(page)) <= (job ? 126 : 128) * 1024);
+        const item = page.items[0] as { id: string; mime: { encoding: string; content: string }; body_offset: number };
+        assert.equal(item.id, long);
+        assert.equal(item.body_offset, all.length);
+        assert.equal(item.mime.encoding, encoding);
+        assert.ok(item.mime.content.length);
+        all += item.mime.content;
+        next = page.next_cursor;
+        assert.equal(page.has_more, !!next);
+      } while (next);
+      assert.ok(pages > 1);
+      assert.deepEqual(Buffer.from(all, encoding), data);
+    }
+  }
+});
+
 test("a message body can continue when headers and requested text together exceed the byte budget", async () => {
   const account = { id: crypto.randomUUID(), provider: "imap", status: "active", auth_version: 1,
     settings: accountSettings(), config: imapTagConfig } as AccountRecord;
@@ -7699,9 +9653,8 @@ test("compose previews share Gmail and Graph sources, preserve ordering and stag
         assert.equal(kind, "messages");
         if (!part) return { id: key, parentFolderId: folder(key) };
         assert.equal(part, "attachments");
-        assert.ok(path.endsWith("?$select=id,name"));
         catalogs++;
-        return { id: file, name: key + ".txt" };
+        return { id: file, name: key + ".txt", contentType: "text/plain", contentBytes: Buffer.from(key).toString("base64") };
       };
       if (request.method === "GET") return Response.json(get(url.pathname.replace("/v1.0", "")));
       assert.equal(url.pathname, "/v1.0/$batch");
@@ -7726,7 +9679,7 @@ test("compose previews share Gmail and Graph sources, preserve ordering and stag
     if (url.searchParams.get("format") === "metadata") return Response.json(metadata(key));
     assert.equal(url.searchParams.get("format"), "full");
     catalogs++;
-    return Response.json({ ...metadata(key), payload: { filename: key + ".txt", body: { attachmentId: "no-download" } } });
+    return Response.json({ ...metadata(key), payload: { filename: key + ".txt", mimeType: "text/plain", body: { data: Buffer.from(key).toString("base64url") } } });
   });
   const ctx = new Context(env, access);
   const store = new JobStore(ctx);
@@ -7738,15 +9691,15 @@ test("compose previews share Gmail and Graph sources, preserve ordering and stag
       attachments: keys.map(key => ({ source: "existing" as const, message_id: refs.id(id, "message", key),
         attachment_id: refs.id(id, "attachment", key, "0") })),
     }));
-    return { operation: writeRequest("message_create", { items }).operation, expected: groups.map(keys => keys.map(key => key + ".txt")) };
+    return { operation: writeRequest("message_create", { items }).operation, expected: groups.map(keys => keys.map(key => key + ".txt · SHA-256 " + createHash("sha256").update(key).digest("hex").slice(0, 16))) };
   }
   for (const id of ids) {
     for (const shared of [true, false]) for (const options of [{}, { execution: "async" as const }, { dry_run: true }]) {
-      const { operation, expected } = compose(id, 3, shared);
+      const { operation, expected } = compose(id, shared ? 3 : 1, shared);
       requests = catalogs = 0;
       const result = await new Jobs(new Context({ ...env, DB: new SearchBudget(db, 50).db }, access)).submit(operation, options);
-      assert.equal(catalogs, shared ? 10 : 30);
-      assert.equal(requests, id === ids[0] ? (shared ? 14 : 36) : (shared ? 5 : 8));
+      assert.equal(catalogs, 10);
+      assert.equal(requests, id === ids[0] ? 14 : 5);
       if (options.dry_run) assert.equal(result.status, "completed");
       else {
         assert.ok(result.status === "confirmation_required" && "job_id" in result && typeof result.job_id === "string");
@@ -7755,22 +9708,27 @@ test("compose previews share Gmail and Graph sources, preserve ordering and stag
       }
     }
     for (const dry_run of [false, true]) {
-      const count = id === ids[0] ? 5 : 16;
+      const count = id === ids[0] ? 3 : 6;
+      const segments = 3;
       const { operation, expected } = compose(id, count, false);
       requests = catalogs = 0;
       const job = await new Jobs(ctx).submit(operation, { dry_run });
       assert.ok(job.status === "accepted" && "job_id" in job && typeof job.job_id === "string");
       assert.equal(requests, 0);
       let row = await store.get(job.job_id);
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < segments; i++) {
         assert.ok(row.workflow_id && !row.awaiting_approval && !row.approval_review);
         requests = 0;
         const next = await advance({ ...env, DB: new SearchBudget(db, 50).db, OAUTH_KV }, row.id, row.workflow_id);
-        assert.equal(next.done, i === 1);
+        assert.equal(next.done, i === segments - 1);
         row = await store.get(row.id);
         if (i === 0) {
           if (dry_run) assert.ok(row.succeeded > 0 && row.succeeded < count);
-          else assert.equal(row.succeeded, 0);
+          else {
+            assert.equal(row.succeeded, 0);
+            const account = await ctx.accounts.account(access.userId, id);
+            await ctx.accounts.update(account, null, { ...account.settings, senderName: "Changed between segments" });
+          }
           assert.equal(row.approval_review, null);
           assert.equal(row.result_json, null);
         }
@@ -7785,15 +9743,19 @@ test("compose previews share Gmail and Graph sources, preserve ordering and stag
         assert.equal(row.awaiting_approval, 1);
         assert.equal(row.workflow_id, null);
         const review = await store.approvalReview(row);
-        assert.deepEqual((review.preview as { effects: { attachments: string[] }[] }).effects.map(item => item.attachments), expected);
-        assert.equal((await store.payload(row)).kind, "write");
+        const effects = (review.preview as { effects: { attachments: string[]; senderName?: string }[] }).effects;
+        assert.deepEqual(effects.map(item => item.attachments), expected);
+        assert.ok(effects.every(item => item.senderName === undefined));
+        const payload = await store.payload(row);
+        assert.ok(payload.kind === "write" && payload.plan.operation.tool === "message_create");
+        assert.ok(payload.plan.operation.args.items.every(item => item.from === undefined));
         assert.equal(await store.approve(row), true);
         assert.ok((await store.get(row.id)).workflow_id);
       }
     }
   }
   const { operation } = compose(ids[0], 5, false);
-  blocked = "m40";
+  blocked = "m10";
   requests = 0;
   await assert.rejects(new Jobs(ctx).submit(operation, { execution: "sync" }), { code: "INVALID_ARGUMENT" });
   assert.equal(requests, 0);
@@ -7817,8 +9779,8 @@ test("compose previews share Gmail and Graph sources, preserve ordering and stag
   await advance({ ...env, OAUTH_KV }, pending.id, pending.workflow_id!);
   const stopped = await store.get(pending.id);
   assert.equal(stopped.state, "cancelled");
-  assert.equal(stopped.succeeded, 3);
-  assert.equal(stopped.skipped, 2);
+  assert.equal(stopped.succeeded, 1);
+  assert.equal(stopped.skipped, 4);
   assert.equal((await store.model(stopped)).dry_run, true);
 });
 
@@ -8045,7 +10007,10 @@ test("Gmail and Outlook draft delivery stage complete reviews with all versions 
         row = await store.get(row.id);
         if (next.done) break;
       }
-      if (!extraPages) assert.deepEqual(calls, [36, 15]);
+      // Gmail lists drafts once per segment, then reads metadata and raw MIME
+      // per item. Graph still reads the draft, attachments and revision.
+      const listing = extraPages ? 4 : 1;
+      assert.deepEqual(calls, [12, 5].map(size => account === gmail ? listing + 2 * size : 3 * size));
       if (options.dry_run) {
         assert.equal(row.state, "completed");
         assert.equal(row.succeeded, keys.length);
@@ -8224,9 +10189,10 @@ test("IMAP attachment previews and draft writes share DNS and connections, prese
     return ids.map(uid => ({ uid, bodyStructure: { part: "1", type: "text/plain", disposition: "attachment",
       dispositionParameters: { filename: folder + "-" + uid } } })).reverse();
   });
+  t.mock.method(ImapFlow.prototype, "download", async (id: string) => ({ content: [Buffer.from(folder + "-" + id)] }));
   const groups = ["INBOX", "Work", "Archive"];
   let draftLookups = 0;
-  t.mock.method(ImapFlow.prototype, "list", async () => {
+  const folders = t.mock.method(ImapFlow.prototype, "list", async () => {
     draftLookups++;
     return [{ path: "Drafts", name: "Drafts", flags: new Set(["\\Drafts"]), delimiter: "/" }];
   });
@@ -8249,7 +10215,10 @@ test("IMAP attachment previews and draft writes share DNS and connections, prese
       const store = new JobStore(ctx);
       const review = await store.approvalReview(await store.get(result.job_id));
       assert.deepEqual((review.preview as { effects: { attachments: string[] }[] }).effects.map(item => item.attachments),
-        groups.map(path => Array.from({ length: 10 }, (_, i) => path + "-" + (i + 1))));
+        groups.map(path => Array.from({ length: 10 }, (_, i) => {
+          const name = path + "-" + (i + 1);
+          return name + " · SHA-256 " + createHash("sha256").update(name).digest("hex").slice(0, 16);
+        })));
     }
   }
   const stale = writeRequest("message_create", { items: [{ ...items[0], attachments: [source("INBOX", "1", "2")] }] }).operation;
@@ -8269,7 +10238,7 @@ test("IMAP attachment previews and draft writes share DNS and connections, prese
   } }));
   const written: Buffer[] = [];
   let downloads = 0, changed = false, roleChanged = false;
-  t.mock.method(ImapFlow.prototype, "list", async () => [...groups, "Drafts"].map(path => ({
+  folders.mock.mockImplementation(async () => [...groups, "Drafts"].map(path => ({
     path, name: changed && downloads && path === "Work" ? "Private" : path,
     flags: new Set(path === "Drafts" ? ["\\Drafts"] : path === (roleChanged && downloads ? "Work" : "Archive") ? ["\\Archive"] : []), delimiter: "/",
   })));
@@ -8887,6 +10856,144 @@ test("slow Graph scoped folder copies check the complete tree budget before crea
   assert.deepEqual(created, ["Source", "C0"]);
 });
 
+test("Gmail received replacements retry preparation only, never an uncertain or confirmed insert", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, env, access, ids: [gmail], OAUTH_KV } = await composePreviewFixture(mf, false);
+  const accounts = new Accounts(env);
+  await accounts.update(await accounts.account(access.userId, gmail), null, accountSettings());
+  await db.batch(["mail.draft.edit", "mail.move", "mail.insert"].map(scope => db.prepare(
+    "INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,?,1)",
+  ).bind(access.grantId, gmail, access.userId, scope)));
+  const current = await accounts.access(access, undefined, ["mcp"]);
+  const local = { ...env, OAUTH_KV };
+  const context = () => new Context(local, current);
+  const original = Buffer.from("From: author@example.org\r\nSubject: Original\r\n\r\nBody").toString("base64url");
+  const request = writeRequest("message_update", { selector: { type: "ids", message_ids: [refs.id(gmail, "message", "old")] },
+    replace_received: true, content: { subject: "Edited" } });
+  let failure = "", metadataReads = 0, inserts = 0, trash = 0;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    const id = url.pathname.split("/").at(-1)!;
+    const unavailable = () => Response.json({ error: { message: "Unavailable" } }, { status: 503 });
+    if (req.method === "POST") {
+      if (id === "trash") {
+        trash++;
+        return Response.json({ id: "old", labelIds: ["TRASH"] });
+      }
+      assert.equal(id, "messages");
+      inserts++;
+      return failure === "insert" ? unavailable() : Response.json({ id: "new" });
+    }
+    const raw = url.searchParams.get("format") === "raw";
+    const phase = raw ? "raw" : id === "new" ? "verify" : ++metadataReads === 1 ? "metadata" : "recheck";
+    return phase === failure ? unavailable() : Response.json({ id, labelIds: ["INBOX"], raw: raw ? original : undefined });
+  });
+  for (failure of ["metadata", "raw", "recheck", "insert", "verify"]) {
+    metadataReads = inserts = trash = 0;
+    const jobs = new Jobs(context());
+    const result = await jobs.submit(request.operation, { execution: "sync" });
+    assert.ok("job_id" in result && typeof result.job_id === "string");
+    const store = new JobStore(context());
+    const [item] = (await store.inspect(result.job_id)).items;
+    const written = failure === "insert" || failure === "verify";
+    assert.equal(inserts, Number(written), failure);
+    assert.equal(trash, 0);
+    assert.equal(item.status, written ? "unknown" : "failed");
+    assert.equal(item.error_code, failure === "insert" ? "UNKNOWN_OUTCOME" : failure === "verify" ? "PARTIAL_FAILURE" : "UPSTREAM_UNAVAILABLE");
+    assert.equal((await jobs.jobRetry({ job_id: result.job_id, options: { dry_run: true } })).retryable, written ? 0 : 1);
+    if (!written) {
+      failure = "";
+      await jobs.jobRetry({ job_id: result.job_id });
+      const retry = await store.get(result.job_id);
+      await advance(local, retry.id, retry.workflow_id!);
+      assert.equal((await store.get(retry.id)).state, "completed");
+      assert.deepEqual([inserts, trash], [1, 1]);
+    }
+  }
+});
+
+test("Gmail image edit approval shares draft listing pages and keeps each preview aligned across segments", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, env, access, ids: [gmail], OAUTH_KV } = await composePreviewFixture(mf, false);
+  const accounts = new Accounts(env);
+  await accounts.update(await accounts.account(access.userId, gmail), null, accountSettings({
+    policy: { scopes: ["account.read", "mail.draft.edit"], actions: { confirm: ["modify"] }, folders: {} },
+  }));
+  await db.prepare("INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,'mail.draft.edit',1)")
+    .bind(access.grantId, gmail, access.userId).run();
+  const current = await accounts.access(access, undefined, ["mcp"]);
+  const store = new JobStore(new Context(env, current));
+  const bounded = () => ({ ...env, DB: new SearchBudget(db, 50).db, OAUTH_KV });
+  const keys = Array.from({ length: 24 }, (_, i) => String(i + 1));
+  const originals = await Promise.all(["other", "pic"].map(async contentId => (await mime({
+    subject: "Private subject", body: { type: "html", content: '<img src="cid:' + contentId + '">' },
+    attachments: [{ name: "private.png", contentId, mimeType: "image/png", data: Buffer.of(1, 2) }],
+  })).toString("base64url")));
+  let requests = 0, pages = 0;
+  const reads: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.ok(++requests <= 50);
+    const request = new Request(input, init);
+    assert.equal(request.method, "GET");
+    const url = new URL(request.url);
+    const id = url.pathname.split("/").at(-1)!;
+    if (id === "drafts") {
+      pages++;
+      const page = Number(url.searchParams.get("pageToken")) + 1;
+      return Response.json(page < 10 ? { nextPageToken: String(page) }
+        : { drafts: keys.map(id => ({ id, message: { id } })) });
+    }
+    if (url.pathname.includes("/drafts/")) {
+      reads.push(id);
+      return Response.json({ message: { id, raw: originals[Number(id) % 2] } });
+    }
+    return Response.json({ id, labelIds: ["DRAFT"] });
+  });
+  for (const count of [6, 24]) {
+    requests = pages = reads.length = 0;
+    const ids = keys.slice(0, count);
+    const { operation } = writeRequest("message_update", {
+      selector: { type: "ids", message_ids: ids.map(key => refs.id(gmail, "message", key)) },
+      content: { body: { type: "html", content: '<img src="cid:pic" alt="Schedule">' } },
+    });
+    const job = await new Jobs(new Context(bounded(), current)).submit(operation, { execution: count === 6 ? "sync" : "auto" });
+    assert.ok("job_id" in job && typeof job.job_id === "string");
+    let row = await store.get(job.job_id);
+    if (count === 24) {
+      assert.equal(row.approval_review, null);
+      assert.equal(requests, 50);
+      const partial = await store.payload(row);
+      assert.ok(partial.kind === "compose_preview");
+      // A segment prepared before per-message image reviews had no effects.
+      // The remaining bodies must not be shown against the first message IDs.
+      requests = 0;
+      await assert.rejects(new Jobs(new Context(bounded(), current)).prepareComposeReview(row, {
+        ...partial, plan: { ...partial.plan, snapshots: {} }, effects: [],
+      }), { code: "CONFLICT" });
+      assert.equal((await store.get(row.id)).approval_review, null);
+      assert.equal(requests, 0);
+      await advance(bounded(), row.id, row.workflow_id!);
+      row = await store.get(row.id);
+    } else assert.equal(requests, 22);
+    assert.equal(pages, count === 6 ? 10 : 20);
+    assert.deepEqual(reads, ids);
+    assert.equal(row.awaiting_approval, 1);
+    const review = await store.approvalReview(row);
+    const effects = (review.preview as { effects: { body_preview: string }[] }).effects;
+    assert.deepEqual(effects.map(item => item.body_preview), ids.map(id => Number(id) % 2 ? "Schedule" : ""));
+    const payload = await store.payload(row);
+    assert.ok(payload.kind === "write");
+    assert.equal(Object.keys(payload.plan.snapshots!).length, count);
+    const page = await confirmationPreview(new Context(env, current), review, undefined, Math.ceil(count / 5));
+    assert.ok(page.entries.every(item => item.unavailable));
+    assert.deepEqual(page.entries.map(item => item.body), effects.slice(count - count % 5).map(item => item.body_preview));
+    assert.doesNotMatch(JSON.stringify(page), /Private subject|private\.png|cid:pic/);
+  }
+});
+
 test("Gmail draft reads can be retried, ambiguous deliveries cannot, and deep lookups fit the sync budget", async t => {
   const mf = new Miniflare(convertV4MiniflareOptions(base));
   t.after(() => mf.dispose());
@@ -9229,6 +11336,57 @@ test("Outlook and IMAP recheck the live draft name when the default changes duri
   }
 });
 
+test("IMAP sends an unchanged draft without approval when the envelope omits the MIME sender name", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, context, submit, run } = await draftDeliveryFixture(mf);
+  let name = "Service Team";
+  let envelopeName: string | undefined;
+  let headers: "normal" | "full" | "missing" | "empty" = "normal";
+  let lookups = 0;
+  let fallback = 0;
+  const mail: InstanceType<typeof Context>["mail"] = async (account, call) => {
+    const provider = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture",
+      smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 });
+    const envelope = { from: [{ address: account.address, name: envelopeName }], to: [{ address: "to@example.test" }] };
+    const header = "From: " + (name ? name + " " : "") + "<" + account.address + ">\r\n";
+    const client = {
+      capabilities: new Set(), list: async () => [{ path: "Sent", name: "Sent", flags: new Set() }],
+      mailboxOpen: async (path: string) => ({ path, uidValidity: 1n }),
+      fetchAll: async (_ids: number[], query: { headers?: string[] | boolean }) => {
+        if (query.headers === true) fallback++;
+        else lookups++;
+        const available = headers === "normal" || headers === "full" && query.headers === true;
+        return [{ uid: 7, envelope, headers: available ? Buffer.from(header + "\r\n")
+          : headers === "empty" ? Buffer.from("\r\n") : undefined }];
+      },
+      fetchOne: async () => ({ uid: 7, flags: new Set(["\\Draft"]), envelope,
+        source: Buffer.from(header + "To: to@example.test\r\nSubject: Test\r\n\r\nDraft") }),
+      search: async () => [8],
+    };
+    Object.defineProperty(provider, "use", { value: (fn: (c: typeof client) => unknown) => fn(client) });
+    return call(provider);
+  };
+  const before = smtpDrafts.length;
+  for ([headers, envelopeName] of [["normal", undefined], ["normal", "Service Team"], ["normal", "Other Team"],
+    ["missing", undefined], ["empty", undefined], ["full", "Other Team"], ["full", undefined]] as const) {
+    for (const mode of ["sync", "async"] as const) {
+      const job = await submit(await context(mail), [imap], mode);
+      if (mode === "async") assert.equal((await run(mail, job.id)).succeeded, 1);
+      else assert.equal(job.status, "completed");
+      assert.deepEqual(smtpDrafts.splice(before).map(item => item.from?.name), ["Service Team"]);
+    }
+  }
+  for ([headers, name] of [["normal", "Service Team"], ["normal", ""], ["full", "Service Team"], ["full", ""]] as const) {
+    const changed = await submit(await context(mail), [imap], "async");
+    name = "Updated Team";
+    assert.equal((await run(mail, changed.id)).items[0].error_code, "CONFLICT");
+  }
+  assert.equal(smtpDrafts.length, before);
+  assert.equal(lookups, 18);
+  assert.equal(fallback, 10);
+});
+
 test("queued draft names are checked against the actual outgoing sender on every attempt", async t => {
   const mf = new Miniflare(convertV4MiniflareOptions(base));
   t.after(() => mf.dispose());
@@ -9255,6 +11413,7 @@ test("queued draft names are checked against the actual outgoing sender on every
       smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 });
     const client = {
       capabilities: new Set(), enabled: new Set(),
+      list: async () => [],
       mailboxOpen: async () => ({ path: "Drafts", uidValidity: 1n }),
       fetchAll: async () => [{ uid: 7, envelope: { from: [from] } }],
       fetchOne: async () => ({ uid: 7, flags: new Set(["\\Draft"]), source: Buffer.from("Subject: Test\r\n\r\nDraft"),
@@ -9303,7 +11462,12 @@ test("queued draft names are checked against the actual outgoing sender on every
     for (const job of [queued, failed]) {
       const result = await run(mail, job.id);
       assert.equal(result.succeeded, 1, JSON.stringify(result.items));
-      if (id === imap) assert.equal(smtpDrafts.pop()?.from?.name, "Service Team");
+      if (id === imap) {
+        assert.equal(smtpDrafts.pop()?.from?.name, "Service Team");
+        assert.equal(result.items[0].target_ref, undefined);
+        assert.equal(result.items[0].result?.accepted, true);
+        assert.deepEqual(result.items[0].result?.warnings?.map(w => w.code), ["SENT_COPY_UNCONFIRMED", "DRAFT_RETAINED"]);
+      }
     }
     name = "Other Team";
     assert.equal((await run(mail, changed.id)).items[0].error_code, "CONFLICT");
@@ -9617,12 +11781,16 @@ test("downloads recheck session, grant and file lifetime after R2 opens the obje
   const session = refs.hash("session", token);
   const id = crypto.randomUUID();
   const now = Date.now();
+  const day = 86_400_000;
+  // The route runs in this process. Freeze its clock to exercise the last
+  // valid millisecond and the exact expiry without depending on I/O duration.
+  t.mock.method(Date, "now", () => now);
   await db.batch([
     db.prepare("INSERT INTO sessions VALUES(?,?,?,?)").bind(session, access.userId, crypto.randomUUID(), now + 60000),
     db.prepare(`INSERT INTO attachment_resources
       (id,user_id,account_id,grant_id,name,mime_type,size,purpose,stored_at,source_ref,account_version)
       VALUES(?,?,?,?,'saved','text/plain',6,'download',?,?,1)`)
-      .bind(id, access.userId, account, access.grantId, now, refs.id(account, "message", "m")),
+      .bind(id, access.userId, account, access.grantId, now - day + 1, refs.id(account, "message", "m")),
   ]);
   let opened = 0;
   let cancelled = 0;
@@ -9647,8 +11815,11 @@ test("downloads recheck session, grant and file lifetime after R2 opens the obje
   await db.prepare("DELETE FROM grant_accounts WHERE account_id=? AND scope='mail.read'").bind(other).run();
   assert.equal(await fetchFile(db.prepare("UPDATE grants SET permission_revision=permission_revision+1")), 200);
   assert.equal(await fetchFile(undefined, db.prepare("UPDATE grants SET permission_revision=permission_revision+1")), 200);
-  const expired = await fetchFile(db.prepare("UPDATE attachment_resources SET stored_at=?").bind(now - 86_400_000));
+  const expired = await fetchFile(db.prepare("UPDATE attachment_resources SET stored_at=?").bind(now - day));
   assert.equal(expired, 404);
+  assert.equal(await fetchFile(), 404);
+  assert.equal(opened, 4, "An expired registration must be rejected before opening R2");
+  assert.equal(cancelled, opened, "Expiry during the read must close the open stream");
   await db.prepare("UPDATE attachment_resources SET stored_at=?").bind(now).run();
   assert.equal(await fetchFile(db.prepare("DELETE FROM sessions WHERE id=?").bind(session)), 401);
   await db.prepare("INSERT INTO sessions VALUES(?,?,?,?)").bind(session, access.userId, crypto.randomUUID(), now + 60000).run();
@@ -12545,10 +14716,10 @@ test("Gmail body matches recheck current labels and folder permissions in ordina
   const account = { id, provider: "gmail", status: "active", auth_version: 1, settings: accountSettings(),
     config: { kind: "oauth", services: ["mail"], scopes: ["https://mail.google.com/"] } } as AccountRecord;
   const inbox = { id: refs.id(id, "folder", "INBOX"), name: "Inbox" };
-  const source = { id: "mail", threadId: "thread", labelIds: ["INBOX", "work"] };
-  const raw = Buffer.from("Subject: Original\r\n\r\nMatching body").toString("base64url");
+  const source = { id: "mail", threadId: "thread", labelIds: ["INBOX", "work"], snippet: "" };
+  let raw = alternativeMessage("", "<p>Matching body</p>").toString("base64url");
   const search = async (thread: boolean, current: string[], rule?: FolderRule, filter: Input<"message_list">["filter"] = {},
-    change?: "rename" | "omit", expectedReads = change === "omit" ? ["raw", "metadata"] : ["raw"]) => {
+    change?: "rename" | "omit", expectedReads = change === "omit" ? ["raw", "metadata"] : ["raw"], query = "matching body") => {
     const ctx = new Context(base.bindings as unknown as ResourceEnv, {
       userId: "fixture", grantId: "fixture", version: 1, permissionRevision: 1, scopes: new Map(),
       folderRules: new Map([[id, { read: rule }]]),
@@ -12573,7 +14744,7 @@ test("Gmail body matches recheck current labels and folder permissions in ordina
       labels: { list: async () => ({ data: { labels: [{ id: "work", name: reads.length && change === "rename" ? "Private" : "Work" }] } }) },
     } });
     ctx.mail = async (_, run) => run(gmail);
-    const result = await new Reader(ctx).mailPage({ query: "matching body",
+    const result = await new Reader(ctx).mailPage({ query,
       filter: { account_ids: [id], thread_id: thread ? refs.id(id, "thread", "thread") : undefined, ...filter } });
     assert.deepEqual(reads, expectedReads);
     assert.equal(result.has_more, false);
@@ -12598,6 +14769,50 @@ test("Gmail body matches recheck current labels and folder permissions in ordina
     const [kept] = await search(thread, ["INBOX", "STARRED"], allow);
     assert.equal(kept.is_starred, true);
     assert.deepEqual(kept.folder_ids, [inbox.id]);
+    raw = alternativeMessage("\u200b", "<p>Matching body</p>").toString("base64url");
+    assert.equal((await search(thread, ["INBOX"], allow)).length, 1);
+    for (const html of ["<tr><td>Matching<br>body</td></tr>", "<tr><th>Matching</th><td>body</td></tr>",
+      "<tr><td>Matching</td><td><table><tr><td>body</td></tr></table></td></tr>"]) {
+      raw = alternativeMessage("", "<table>" + html + "</table>").toString("base64url");
+      assert.equal((await search(thread, ["INBOX"], allow)).length, 1, html);
+      assert.equal((await search(thread, ["private"], allow)).length, 0);
+    }
+    const phrase = (query: string) => search(thread, ["INBOX"], allow, {}, undefined, ["raw"], query);
+    // Both MIME alternatives remain independently searchable.
+    raw = alternativeMessage("View this email in HTML", "<p>Booking <b>104</b> confirmed</p>").toString("base64url");
+    assert.equal((await phrase("Booking 104")).length, 1);
+    assert.equal((await search(thread, ["private"], allow, {}, undefined, ["raw"], "Booking 104")).length, 0);
+    source.snippet = "";
+    assert.equal((await phrase("Booking")).length, 1);
+    assert.equal((await phrase("View this email")).length, 1);
+    assert.equal((await phrase("HTML Booking")).length, 0);
+    raw = alternativeMessage("Booking 104", "<p>Booking 104</p>").toString("base64url");
+    assert.equal((await phrase("Booking 104")).length, 1);
+    raw = alternativeMessage("Other", "<p>Notice</p><style>Booking 104</style>").toString("base64url");
+    assert.equal((await phrase("Booking 104")).length, 0);
+    const variants = ["10⁴", "10^(4)", "10^4", "104", "A−12", "A-12"];
+    for (const text of variants) {
+      raw = alternativeMessage("See HTML", "<p>Price " + text + " units</p>").toString("base64url");
+      for (const needle of variants) assert.equal((await phrase("price " + needle + " units")).length, Number(text === needle));
+    }
+    raw = alternativeMessage("", "<p>Matching body</p>").toString("base64url");
+    source.snippet = "Matching body";
+    assert.equal((await search(thread, ["INBOX"], allow, {}, undefined, [])).length, 1);
+    source.snippet = "";
+    for (const tag of ["p", "h1", "h2", "h3", "h4", "h5", "h6"]) {
+      raw = alternativeMessage("", `<${tag}>Straße</${tag}>`).toString("base64url");
+      assert.equal((await phrase("Straße")).length, 1, tag);
+      assert.equal((await phrase("Strasse")).length, 0, tag);
+    }
+    const literal = () => phrase("matching ↵ body");
+    raw = alternativeMessage("", "<table><tr><td>Matching<br>body</td></tr></table>").toString("base64url");
+    assert.equal((await literal()).length, 0);
+    raw = alternativeMessage("", "<table><tr><td>Matching ↵ body</td></tr></table>").toString("base64url");
+    assert.equal((await literal()).length, 1);
+    raw = alternativeMessage("Matching ↵ body", "<p>Different</p>").toString("base64url");
+    assert.equal((await literal()).length, 1);
+    assert.equal((await search(thread, ["INBOX"], allow)).length, 0);
+    raw = alternativeMessage("", "<p>Matching body</p>").toString("base64url");
   }
 });
 
@@ -13096,14 +15311,16 @@ test("IMAP STORE matches permanent flags and message keywords regardless of casi
         const [tag, command, ...args] = chunk.toString().trim().split(" ");
         let reply = "";
         switch (command) {
-          case "CAPABILITY": reply = "* CAPABILITY IMAP4rev1 NAMESPACE CONDSTORE\r\n"; break;
+          case "CAPABILITY": reply = "* CAPABILITY IMAP4rev1 NAMESPACE CONDSTORE MOVE\r\n"; break;
           case "NAMESPACE": reply = '* NAMESPACE (("" "/")) NIL NIL\r\n'; break;
-          case "LIST": reply = '* LIST () "/" "INBOX"\r\n'; break;
+          case "LIST": reply = '* LIST () "/" "INBOX"\r\n* LIST (\\Trash) "/" "Trash"\r\n'; break;
           case "LSUB": reply = '* LSUB () "/" "INBOX"\r\n'; break;
+          case "EXAMINE":
           case "SELECT":
             reply = "* FLAGS (\\seen \\flagged \\answered $forwarded mytag secondtag)\r\n* 2 EXISTS\r\n"
               + "* OK [UIDVALIDITY 3] Valid\r\n* OK [UIDNEXT 9] Next\r\n"
-              + "* OK [PERMANENTFLAGS (\\seen \\flagged \\answered $forwarded mytag secondtag)] Flags\r\n";
+              + (command === "EXAMINE" ? "* OK [PERMANENTFLAGS ()] Read only\r\n"
+                : "* OK [PERMANENTFLAGS (\\seen \\flagged \\answered $forwarded mytag secondtag)] Flags\r\n");
             break;
           case "UID":
             if (args[0] === "FETCH") {
@@ -13161,6 +15378,10 @@ test("IMAP STORE matches permanent flags and message keywords regardless of casi
   Object.defineProperty(adapter, "use", { value: (call: (client: ImapFlow) => unknown) => call(client) });
   try {
     await client.connect();
+    resetFlags(["\\Seen", "\\Flagged"]);
+    await adapter.previewEdit({ action: "message_update", message: ref, checkReplacement: async () => {} });
+    assert.ok(client.mailbox && client.mailbox.permanentFlags?.size === 0);
+    assert.deepEqual(stores, []);
     resetFlags();
     await adapter.write({ action: "message_update", message: ref, flags: { is_read: true, is_starred: false } });
     const [result] = await adapter.setFlags([ref], { is_read: false, is_starred: true });
@@ -13875,7 +16096,7 @@ test("approved Gmail replies use the body checked against the preview without fe
       if (format === "raw") reads++;
       return { data: { id: "source", labelIds: ["INBOX"],
         payload: { headers: [{ name: "From", value: "author@example.test" }, { name: "Message-ID", value: "<id@example.test>" }] },
-        raw: Buffer.from("Subject: Test\r\n\r\n" + (reads <= 2 ? "Reviewed quotation" : "Unexpected quotation")).toString("base64url") } };
+        raw: alternativeMessage("\u200b", reads <= 2 ? "<h2>Reviewed quotation eXb32</h2>" : "<h2>Unexpected quotation</h2>").toString("base64url") } };
     } },
     drafts: { create: async ({ requestBody }: { requestBody: { message: { raw: string } } }) => {
       quote = (await parseMime(Buffer.from(requestBody.message.raw, "base64url"))).text ?? "";
@@ -13888,10 +16109,16 @@ test("approved Gmail replies use the body checked against the preview without fe
   const message_id = refs.id(id, "message", "source");
   const { operation } = writeRequest("message_reply", { items: [{ message_id, action: "draft", body: { type: "text", content: "Reply" } }] });
   const target = { accountId: id, authVersion: 1, ref: message_id, ordinal: 0, index: 0 };
-  const { snapshots } = await writer.preview(operation, [target], 1);
+  const { snapshots, preview } = await writer.preview(operation, [target], 1);
   assert.ok(snapshots[0]);
+  assert.match(preview.effects[0].quote_preview!, /> Reviewed quotation eXb32/);
+  // A legacy plan which did not record the reviewed sender cannot be replayed.
+  await assert.rejects(writer.apply({ operation, snapshots, accountVersions: { [id]: 1 }, permissionRevision: 1 }, target, "fixture", account),
+    { code: "CONFLICT", message: /no saved sender/ });
+  assert.ok(operation.tool === "message_reply");
+  operation.args.items[0].from = { address: account.address };
   await writer.apply({ operation, snapshots, accountVersions: { [id]: 1 }, permissionRevision: 1 }, target, "fixture", account);
-  assert.match(quote, /Reviewed quotation/);
+  assert.match(quote, /> Reviewed quotation eXb32/);
   assert.equal(reads, 2);
   await assert.rejects(writer.apply({ operation, snapshots, accountVersions: { [id]: 1 }, permissionRevision: 1 }, target, "fixture", account),
     { code: "CONFLICT" });
@@ -14717,9 +16944,11 @@ test("IMAP inserts into special-use mailboxes and manages folders without alteri
   const folderId = (name: string) => refs.id(account.id, "folder", name);
   const appends: string[] = [];
   const renames: string[][] = [];
+  let connections = 0, lists = 0;
   const client = {
     capabilities: new Set(),
     async list() {
+      lists++;
       return ([["INBOX", []], ["Trash", []], ["Outgoing copies", ["\\Sent"]], ["Project", []], ["Project/Child", []],
         ["Workspace", []], ["Archive", []], ["Server archive", ["\\Archive"]]] as const).map(([path, flags]) => {
         const parts = path.split("/");
@@ -14738,7 +16967,8 @@ test("IMAP inserts into special-use mailboxes and manages folders without alteri
       folderRules: rules ? new Map([[account.id, rules]]) : undefined,
     });
     const provider = new Imap({ account, refs }, { kind: "imap", imap: "fixture", auth_type: "password" });
-    Object.defineProperty(provider, "use", { value: (run: (client: unknown) => unknown) => run(client) });
+    Object.defineProperty(provider, "use", { value: (run: (client: unknown) => unknown) => { connections++; return run(client); } });
+    ctx.beginRead = async () => {};
     ctx.mail = async (_account, run) => run(provider);
     const service = new Writer(ctx);
     return (operation: ReturnType<typeof writeRequest>["operation"], ref?: string) =>
@@ -14760,6 +16990,18 @@ test("IMAP inserts into special-use mailboxes and manages folders without alteri
   const restricted = writer({ write: { mode: "except", folders: [], roles: ["sent"] } });
   await assert.rejects(restricted(insert({ folder_id: folderId("Outgoing copies") })), { code: "PERMISSION_DENIED" });
   await assert.rejects(restricted(insert({ folder_role: "sent" })), { code: "PERMISSION_DENIED" });
+  const allowed = writer({ write: { mode: "only", folders: [], roles: ["sent"] } });
+  for (const destination of [{ folder_id: folderId("Outgoing copies") }, { folder_role: "sent" as const }]) {
+    connections = lists = 0;
+    await allowed(insert(destination));
+    assert.deepEqual([connections, lists], [1, 1]);
+    assert.equal(appends.pop(), "Outgoing copies");
+  }
+  connections = lists = 0;
+  const byId = writer({ write: { mode: "only", folders: [{ id: folderId("Project"), name: "Project" }] } });
+  await byId(insert({ folder_id: folderId("Project") }));
+  assert.deepEqual([connections, lists], [1, 0]);
+  assert.equal(appends.pop(), "Project");
   const inbox = folderId("INBOX");
   await assert.rejects(apply(rename(inbox, "New name"), inbox), { code: "UNSUPPORTED_OPERATION" });
   const inboxRead = writer({ read: { mode: "only", folders: [], roles: ["inbox"] } });
@@ -15044,7 +17286,7 @@ test("a move to IMAP Trash checks APPEND permissions and verifies the copy on ev
 });
 
 test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workflow", { timeout: 110_000 }, async t => {
-  const sentMessages: string[] = [];
+  const sentMessages: Buffer[] = [];
   let sendGate: Promise<void> | undefined;
   const folderLabels = [{ id: "INBOX", name: "Inbox", type: "system" }, { id: "TRASH", name: "Trash", type: "system" },
     { id: "SPAM", name: "Spam", type: "system" },
@@ -15604,7 +17846,7 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
       for await (const chunk of request) chunks.push(chunk);
       const { raw } = JSON.parse(Buffer.concat(chunks).toString()) as { raw: string };
       await sendGate;
-      sentMessages.push(Buffer.from(raw, "base64url").toString());
+      sentMessages.push(Buffer.from(raw, "base64url"));
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify({ id: "sent-fixture" }));
     } },
@@ -16028,12 +18270,84 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
     assert.equal(receipt.status, 200);
     assert.match(await receipt.text(), /<h1>批准成功<\/h1>/);
     assert.equal(sentMessages.length, 1);
-    assert.match(sentMessages[0], /^To: explicit-fixture@mailcp\.test\r?$/m);
-    assert.match(sentMessages[0], /^Subject: Intent\r?$/m);
-    assert.match(sentMessages[0], /Reviewed text/);
+    assert.match(sentMessages[0].toString(), /^To: explicit-fixture@mailcp\.test\r?$/m);
+    assert.match(sentMessages[0].toString(), /^Subject: Intent\r?$/m);
+    assert.match(sentMessages[0].toString(), /Reviewed text/);
     assert.equal(sentMessages.length, 1);
+    const upload = async (name: string, data: string | Buffer<ArrayBuffer>, mime: string) => {
+      const response = await worker.fetch(resource + "/files?account_id=" + account + "&name=" + name, {
+        method: "POST", headers: { authorization: "Bearer " + token, "content-type": mime }, body: data,
+      });
+      const result = await response.json() as { file_id: string; sha256: string };
+      assert.equal(response.status, 200, JSON.stringify(result));
+      assert.equal(result.sha256, createHash("sha256").update(data).digest("hex"));
+      return result;
+    };
+    const template = ["From: Test <test@mailcp.test>", "To: explicit-fixture@mailcp.test", "Subject: MIME review",
+      "X-Reference: separate", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=binary-part", "",
+      "--binary-part", "Content-Type: text/html; charset=utf-8", "",
+      '<p><a href="https://example.test/path">Open</a><sup>4</sup></p>'].join("\r\n");
+    const eml = await upload("template.eml", binaryMessage(template), "message/rfc822");
+    const appendix = await upload("schedule.txt", "schedule", "text/plain");
+    const uploaded = { account_id: account, action: "send", mime: { file_id: eml.file_id },
+      attachments: [{ source: "upload", file_id: appendix.file_id }] };
+    const submitMime = async () => (await call("message_create", { items: [uploaded] })).structuredContent;
+    const pendingMime = await submitMime();
+    assert.equal(pendingMime?.status, "confirmation_required", JSON.stringify(pendingMime));
+    const mimeLink = (pendingMime?.confirmation_required as { url: string }).url;
+    const mimeMarkup = await (await worker.fetch(mimeLink, { headers: { cookie: session } })).text();
+    assert.match(mimeMarkup, /<iframe[^>]+sandbox=""[^>]+srcdoc=/s);
+    assert.match(mimeMarkup, /Append files to MIME/);
+    assert.ok(mimeMarkup.includes(appendix.sha256.slice(0, 16)));
+    assert.ok(mimeMarkup.includes("https://example.test/path"));
+    assert.doesNotMatch(mimeMarkup, /href="https:\/\/example\.test\/path/);
+    assert.equal((await approveJob(mimeLink)).status, 303);
+    assert.equal((await completedJob(pendingMime?.job_id)).structuredContent?.succeeded, 1);
+    const sentMime = await parseMime(sentMessages.pop()!);
+    assert.equal(sentMime.subject, "MIME review");
+    assert.match(sentMime.html!, /<sup>4<\/sup>/);
+    assert.equal(sentMime.attachments.length, 2);
+    const originalBytes = Buffer.from(sentMime.attachments[0].content as ArrayBuffer);
+    assert.deepEqual(originalBytes, binaryAttachment);
+    assert.ok(mimeMarkup.includes(createHash("sha256").update(originalBytes).digest("hex").slice(0, 16)));
+    assert.equal(Buffer.from(sentMime.attachments[1].content as ArrayBuffer).toString().trim(), "schedule");
+    const single = singleBinaryMessage("From: Test <test@mailcp.test>\r\nTo: explicit-fixture@mailcp.test\r\nSubject: Binary");
+    const empty = Buffer.from([template, "--binary-part \t", emptyBinaryPart, "--binary-part--"].join("\r\n"));
+    const emptyUpload = await upload("empty-file.eml", empty, "message/rfc822");
+    for (const [raw, sample, fileId] of [[single, binaryAttachment], [binaryMessage(template, binaryWithCR, "\t "), binaryWithCR],
+      [empty, Buffer.alloc(0)], [empty, Buffer.alloc(0), emptyUpload.file_id]] as const) {
+      const input = fileId ? { file_id: fileId } : { encoding: "base64", content: raw.toString("base64") };
+      const request = await call("message_create", { items: [{ account_id: account, action: "send", mime: input }] });
+      assert.equal(request.structuredContent?.status, "confirmation_required");
+      const link = (request.structuredContent?.confirmation_required as { url: string }).url;
+      const page = await (await worker.fetch(link, { headers: { cookie: session } })).text();
+      assert.ok(page.includes(createHash("sha256").update(sample).digest("hex").slice(0, 16)));
+      assert.equal((await approveJob(link)).status, 303);
+      assert.equal((await completedJob(request.structuredContent?.job_id)).structuredContent?.succeeded, 1);
+      assert.deepEqual(sentMessages.pop(), raw);
+    }
+    const noSeparator = "From: test@mailcp.test\r\nTo: explicit-fixture@mailcp.test\r\n" + emptyBinaryPart;
+    const incomplete = await upload("incomplete.eml", noSeparator, "message/rfc822");
+    for (const mime of [{ content: noSeparator }, { file_id: incomplete.file_id }, { content: "\r\nno headers" }]) {
+      const request = await call("message_create", { items: [{ account_id: account, action: "send", mime }] });
+      assert.equal(request.structuredContent?.code, "INVALID_ARGUMENT");
+    }
+    const beforeChange = await submitMime();
+    const bucketForUpload = await mf.getR2Bucket("TEMP", base.name) as unknown as R2Bucket;
+    await bucketForUpload.put("mailcp-downloads/" + appendix.file_id, "modified");
+    assert.equal((await approveJob((beforeChange?.confirmation_required as { url: string }).url)).status, 303);
+    assert.equal((await completedJob(beforeChange?.job_id)).structuredContent?.failed, 1);
+    assert.equal(sentMessages.length, 1);
+    assert.equal((await call("message_create", { items: [{ ...uploaded, attachments: [] }] })).isError, true);
+    const badFrom = binaryMessage(template.replace("test@mailcp.test", "other@example.test"), Buffer.from("test")).toString();
+    assert.equal((await call("message_create", { items: [{ account_id: account, action: "send",
+      mime: { content: badFrom } }] })).structuredContent?.code, "PERMISSION_DENIED");
     await db.prepare("DELETE FROM credentials WHERE account_id=?").bind(account).run();
 
+    // Independent MCP scenarios share a client. Don't depend on when the minute rolls over.
+    const resetClientLimits = () => db.prepare("DELETE FROM rate_windows WHERE key IN (?,?)")
+      .bind(`grant:${user}:${linked}`, `user:${user}`).run();
+    await resetClientLimits();
     const denyRequest = await call("message_create", sendArguments);
     const denyLink = (denyRequest.structuredContent?.confirmation_required as { url: string }).url;
     const denyKey = reviewKey(await (await worker.fetch(denyLink, { headers: { cookie: session } })).text());
@@ -17062,7 +19376,7 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
     } } as R2Bucket;
     await cleanDownloads(db, duringDeletion, cleanupAt, false);
     assert.equal(await bucket.head(retryKey), null);
-    await db.prepare("DELETE FROM rate_windows WHERE key=?").bind(`grant:${user}:${linked}`).run();
+    await resetClientLimits();
     const attachmentId = refs.id(outlook, "attachment", "outlook-draft", "review-file");
     const attachmentBatch = { items: [
       { message_id: refs.id(outlook, "message", "outlook-other"), attachment_id: attachmentId },
@@ -17198,9 +19512,13 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
     await cleanDownloads(db, bucket, Date.now(), false);
     assert.ok(await bucket.head(`mailcp-downloads/${normalFile.resource_id}`));
     assert.equal(await (await worker.fetch(normalFile.uri, { headers: { cookie: session } })).text(), "xyz");
-    await fileAge.bind(Date.now() - day, normalFile.resource_id).run();
+    // Use the fixture start as a known past deadline for workerd. Do not
+    // require Node's current millisecond to have elapsed in another runtime.
+    await fileAge.bind(now - day, normalFile.resource_id).run();
+    await cleanDownloads(db, bucket, now - 1, false);
+    assert.ok(await bucket.head(`mailcp-downloads/${normalFile.resource_id}`));
     assert.equal((await worker.fetch(normalFile.uri, { headers: { cookie: session } })).status, 404);
-    await cleanDownloads(db, bucket, Date.now(), false);
+    await cleanDownloads(db, bucket, now, false);
     assert.equal(await bucket.head(`mailcp-downloads/${normalFile.resource_id}`), null);
     await db.prepare("DELETE FROM accounts WHERE id=?").bind(outlook).run();
     await db.prepare("DELETE FROM credentials WHERE account_id=?").bind(account).run();
@@ -17516,6 +19834,11 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
     assert.equal(scheduledRace.length, 1);
     // Start the export and retention checks with a fresh mailbox read quota.
     await db.prepare("DELETE FROM rate_windows WHERE key=?").bind(`read:${user}:${account}`).run();
+    const inlineRead = (await call("message_get", { message_ids: [workMail], format: "mime" })).structuredContent;
+    assert.equal(inlineRead?.status, "confirmation_required");
+    assert.equal((await approveJob((inlineRead?.confirmation_required as { url: string }).url)).status, 303);
+    const inlineResult = (await completedJob(inlineRead?.job_id)).structuredContent?.result as { items: { mime: { content: string } }[] };
+    assert.equal(inlineResult.items[0].mime.content, searchFixtures.get("fixture-work") ?? original("fixture-work"));
     const rawRead = (await call("message_get", { message_ids: [workMail], format: "raw" })).structuredContent;
     assert.equal(rawRead?.status, "confirmation_required");
     const rawJob = rawRead?.job_id as string;
@@ -17551,9 +19874,11 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
     const rawResponse = await worker.fetch(rawFile.uri, { headers: { cookie: session } });
     assert.equal(rawResponse.status, 200);
     assert.match(await rawResponse.text(), /The Weekly Report is ready/);
-    await fileAge.bind(Date.now() - 7 * day, rawFile.resource_id).run();
+    await fileAge.bind(now - 7 * day, rawFile.resource_id).run();
+    await cleanDownloads(db, bucket, now - 1, false);
+    assert.ok(await bucket.head(`mailcp-job-downloads/${rawFile.resource_id}`));
     assert.equal((await worker.fetch(rawFile.uri, { headers: { cookie: session } })).status, 404);
-    await cleanDownloads(db, bucket, Date.now());
+    await cleanDownloads(db, bucket, now);
     assert.equal(await bucket.head(`mailcp-job-downloads/${rawFile.resource_id}`), null);
     const expiredJob = (await call("job_get", { job_id: rawJob })).structuredContent;
     assert.equal((expiredJob?.result as { items: { error: { code: string } }[] }).items[0].error.code, "NOT_FOUND");

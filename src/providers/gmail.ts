@@ -4,15 +4,16 @@ import type { Attachment, Folder, FolderRole, Message, Tag } from "../domain/mod
 import type { Ref } from "../domain/references.ts";
 import type { SharedFolderRole } from "../domain/scopes.ts";
 import {
-  type BeforeAppendMessage, type BeforeRemoveMessage, type BeforeSend, type CheckAttachmentSources, type Destination, type Draft, type DraftAttachmentSource, type DraftSnapshot,
+  type BeforeAppendMessage, type BeforeRemoveMessage, type BeforeSend, type CheckAppendFolder, type CheckAttachmentSources, type Destination, type Draft, type DraftAttachmentSource, type DraftSnapshot,
   type ClassificationChange, type DirectoryChange, type FolderQuery, type MailFlags, type MailImport, type MailMutation, type MailProvider, type MailQuery, type MailRead,
-  type MutationResult, type ProviderContext, type TagQuery, catalogPage, native, relatedSource,
+  type CheckReplacement, type MutationResult, type ProviderContext, type SendContent, type TagQuery, PartialMutation, catalogPage, native, relatedSource,
 } from "../domain/provider.ts";
-import { MailcpError, invalid, missing, searchPageLimit, unsupported, upstreamError } from "../domain/errors.ts";
+import { MailcpError, invalid, missing, preparationFailure, searchPageLimit, unsupported, upstreamError } from "../domain/errors.ts";
 import { nativeCapability, requireMessageChanges, requireMessageQuery, requireTagType } from "./capabilities.ts";
 import { gmailRoleLabels as roleLabels, gmailTrashLabel } from "./folder-roles.ts";
 import { gmailClient, gmailMetadataBatch } from "./google.ts";
-import { aiFrom, checkSize, editedDraft, maxMime, mime, parseAddresses, parseMime, presentBody, quoteMessage, recipientCheck, relatedDraft, requireReplyHeader } from "./mime.ts";
+import { checkSize, draftBodyReview, draftCalendarText, fileIdentity, mapMimeFiles, maxBinary, maxMime, messageHeaders, mime, mimeAddresses, parseAddresses, parseMime,
+  presentBody, quoteMessage, recipientCheck, relatedDraft, requireReplyHeader, reviewEditImages, storedEditMime } from "./mime.ts";
 import { requireRecipients } from "../domain/recipient-policy.ts";
 import type { SearchBudget } from "../storage/search-budget.ts";
 
@@ -21,10 +22,10 @@ const special = new Map(Object.entries(roleLabels).map(([role, label]) => [label
 const virtual = new Set(["@archive", "@all", "STARRED", "UNREAD"]);
 const protectedDestinations = new Set(["SENT", "DRAFT", "TRASH", ...virtual]);
 const categoryIds = new Set(["CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"]);
-const metadataHeaders = ["subject", "from", "to", "cc", "bcc", "reply-to", "date", "message-id", "in-reply-to", "references"];
+const metadataHeaders = messageHeaders.map(name => name.toLowerCase());
 export const metadataBatchSize = 20;
 export const gmailDraftPageLimit = 10;
-// One synchronous batch, one mailbox. Only the ID mapping is reusable.
+// One synchronous batch or preview segment, one mailbox. Only the ID mapping is reusable.
 export class GmailDraftIndex {
   readonly ids = new Map<string, string>();
   pages = 0;
@@ -36,6 +37,10 @@ type Part = gmail_v1.Schema$MessagePart;
 
 function phrase(value: string) {
   return `"${value}"`;
+}
+
+function normalizeSearchText(value: string) {
+  return value.toLowerCase().replace(/\s+/gu, " ");
 }
 
 function or(terms: string[]) { return terms.length === 1 ? terms[0] : `{${terms.join(" ")}}`; }
@@ -357,9 +362,8 @@ export class Gmail implements MailProvider {
 
   async matchContent(message: Message, query: MailQuery & { content: string }, canRead: (current: Message) => Promise<boolean>) {
     // Gmail's index can also match sender names and attachments.
-    const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
-    const needle = normalize(query.content);
-    const matches = (value: string | undefined) => value !== undefined && normalize(value).includes(needle);
+    const needle = normalizeSearchText(query.content);
+    const matches = (value: string | undefined) => value !== undefined && normalizeSearchText(value).includes(needle);
     if (matches(message.subject) || matches(message.snippet)) return message;
     const ref = this.ctx.refs.parse(message.id, "message");
     try {
@@ -368,7 +372,10 @@ export class Gmail implements MailProvider {
       const current = { ...message, ...this.labelFields(labels) };
       if (!await canRead(current)) return;
       const parsed = await parseMime(data);
-      if (matches(parsed.subject) || matches(presentBody(parsed.text, parsed.html, "text").content)) return current;
+      // MIME alternatives can contain different text. Match each on its own
+      // so a phrase cannot span the end of one and the start of the other.
+      if (matches(parsed.subject) || matches(parsed.text)
+        || (parsed.html !== undefined && matches(presentBody(undefined, parsed.html, "text").content))) return current;
     } catch (error) {
       if (upstreamError(error).code === "NOT_FOUND") return;
       throw error;
@@ -473,7 +480,9 @@ export class Gmail implements MailProvider {
   }
 
   async previewDraftInputs(sources: readonly DraftAttachmentSource[], checkFolders?: CheckAttachmentSources) {
-    return this.readDraftParts(sources, checkFolders, (_, part) => part.filename || "attachment");
+    return this.readDraftParts(sources, checkFolders, async (id, part, source) => fileIdentity({
+      name: part.filename || "attachment", mimeType: part.mimeType || "application/octet-stream", data: await this.partData(id, part, maxBinary),
+    }, source.keepData));
   }
 
   async messageMemberships(refs: readonly Ref<"message">[], omitDenied = false, includeLabels = false) {
@@ -500,7 +509,7 @@ export class Gmail implements MailProvider {
   }
 
   private async readDraftParts<T>(sources: readonly DraftAttachmentSource[], checkFolders: CheckAttachmentSources | undefined,
-    read: (id: string, part: Part) => T | Promise<T>) {
+    read: (id: string, part: Part, source: DraftAttachmentSource) => T | Promise<T>) {
     const groups = new Map<string, number[]>();
     for (const [index, { message, ref }] of sources.entries()) {
       const id = native(message);
@@ -523,7 +532,7 @@ export class Gmail implements MailProvider {
       for (const index of indices) {
         const part = byPath.get(sources[index].ref.parts[1]);
         if (!part || !isAttachment(part)) missing();
-        files[index] = await read(id, part);
+        files[index] = await read(id, part, sources[index]);
       }
     }
     await verify();
@@ -544,12 +553,13 @@ export class Gmail implements MailProvider {
     return index.ids.get(messageId)!;
   }
 
-  private async readDraft(ref: Ref<"message">) {
+  private async readDraft(ref: Ref<"message">, expectedFolderIds?: readonly string[]) {
     // Only the lookup and validation are safe to retry. Never wrap the send or update call here.
     try {
       const id = native(ref);
       const metadata = await this.get(id, "metadata");
-      if (!metadata.labelIds?.includes("DRAFT")) invalid("Select an existing draft.");
+      if (!metadata.labelIds?.includes("DRAFT") || metadata.labelIds.includes("SENT")) invalid("Select an existing draft.");
+      this.requireSourceFolders(metadata, expectedFolderIds);
       checkSize(metadata.sizeEstimate, maxMime);
       const draftId = await this.draftId(id, this.draftIndex);
       const source = (await this.api.drafts.get({ userId, id: draftId, format: "raw" })).data.message;
@@ -561,39 +571,112 @@ export class Gmail implements MailProvider {
     } catch (error) { throw searchPageLimit(error) ?? upstreamError(error); }
   }
 
-  async draftSnapshot(ref: Ref<"message">): Promise<DraftSnapshot> {
+  async draftSnapshot(ref: Ref<"message">, _expectedSenderName?: string | null, content?: SendContent): Promise<DraftSnapshot> {
     const { id, metadata, draftId, raw, parsed, threadId } = await this.readDraft(ref);
-    const addresses = (name: string) => parseAddresses(parsed.headers.filter(header => header.key === name).map(header => header.value).join(", "));
+    const addresses = (name: string) => mimeAddresses(parsed, name);
+    const singleSender = (name: "from" | "sender") => {
+      const headers = parsed.headers.filter(header => header.key === name);
+      if (!headers.length) return undefined;
+      const values = parseAddresses(headers[0].value);
+      if (headers.length !== 1 || values.length !== 1) {
+        throw new MailcpError("PERMISSION_DENIED", "The draft must have a single authorized sender.");
+      }
+      return values[0];
+    };
+    if (parsed.headers.some(header => header.key.startsWith("resent-"))) invalid("Resent headers require a new delivery envelope.");
+    const senderHeader = content?.from ? undefined : singleSender("sender");
+    if (senderHeader) senderAddress(this.ctx.account, senderHeader);
+    const { body, htmlMarkup } = draftBodyReview(parsed, { override: content?.body, raw: !content?.body });
     const message = {
-      ...this.mapMessage(metadata), subject: parsed.subject ?? "", from: addresses("from")[0],
+      ...this.mapMessage(metadata), subject: parsed.subject ?? "", from: content?.from ?? singleSender("from"),
       to: addresses("to"), cc: addresses("cc"), bcc: addresses("bcc"), reply_to: addresses("reply-to"),
-      body: presentBody(parsed.text, parsed.html, "text"),
-      attachments: parsed.attachments.map((item, index) => ({
+      ...content, body,
+      attachments: mapMimeFiles(parsed, (item, index) => ({
         id: this.id("attachment", id, String(index)), message_id: this.id("message", id),
         name: item.filename || "attachment", mime_type: item.mimeType, inline: item.disposition === "inline",
       })),
     };
-    senderAddress(this.ctx.account, message.from);
     recipientCheck(message);
     requireRecipients(this.ctx.account, this.ctx.sendAllowlist, message);
     const revision = this.ctx.refs.hash("gmail-draft", [draftId, threadId, raw]);
-    return { message, revision, send: async beforeSend => {
+    return { message, revision, htmlMarkup, calendarText: draftCalendarText(parsed), senderHeader, send: async beforeSend => {
+      const outgoing = content ? (await storedEditMime(message, parsed, content, "delivery")).toString("base64url") : raw;
       await beforeSend?.();
-      const sent = (await this.api.messages.send({ userId, requestBody: { raw, threadId } })).data;
+      const sent = (await this.api.messages.send({ userId, requestBody: { raw: outgoing, threadId } })).data;
       return { ...this.changed("message", sent.id || undefined, id), accepted: true, retainsSource: true,
         warnings: [{ code: "DRAFT_RETAINED", message: "The Gmail draft remains in the mailbox." }] };
     } };
   }
 
-  private async replaceDraft(ref: Ref<"message">, change: Draft, expectedFolderIds?: readonly string[]) {
-    const { id, draftId, metadata, parsed, threadId } = await this.readDraft(ref);
-    this.requireSourceFolders(metadata, expectedFolderIds);
+  private async replaceDraft(ref: Ref<"message">, change: Draft, expectedFolderIds?: readonly string[], revision?: string) {
+    const { id, draftId, metadata, parsed, threadId } = await this.readDraft(ref, expectedFolderIds);
     const current = this.mapMessage(metadata);
-    const full = editedDraft(current, parsed, change);
-    const bytes = await mime(full, { inReplyTo: current.in_reply_to, references: current.references });
+    const bytes = await storedEditMime(current, parsed, change, "draft", revision);
     const result = (await this.api.drafts.update({ userId, id: draftId, requestBody: { message: { raw: bytes.toString("base64url"), threadId } } })).data;
     const updated = result.message?.id;
     return this.changed("message", updated || undefined, id);
+  }
+
+  private async received(ref: Ref<"message">, check: CheckReplacement) {
+    const id = native(ref);
+    const source = await this.get(id, "metadata");
+    const labels = source.labelIds;
+    if (source.id !== id || !labels || labels.some(label => ["SENT", "DRAFT", "TRASH"].includes(label))) {
+      invalid("Select a received Gmail message outside Sent, Drafts and Trash.");
+    }
+    checkSize(source.sizeEstimate, maxMime);
+    const message = this.mapMessage(source);
+    await check(this, message, this.id("folder", "TRASH"));
+    return { id, labels, message };
+  }
+
+  async previewEdit(op: Extract<MailMutation, { action: "message_update" }>, html?: string) {
+    if (html === undefined) {
+      if (op.checkReplacement) await this.received(op.message, op.checkReplacement);
+      return;
+    }
+    const { parsed } = op.checkReplacement ? await this.receivedSource(op.message, op.checkReplacement)
+      : await this.readDraft(op.message, op.expectedFolderIds);
+    return reviewEditImages(parsed, html);
+  }
+
+  private async receivedSource(ref: Ref<"message">, check: CheckReplacement) {
+    const { id, labels, message } = await this.received(ref, check);
+    const sameLabels = (other?: string[] | null) => other?.length === labels.length && labels.every(label => other.includes(label));
+    const source = await this.rawMessage(ref, maxMime);
+    if (source.labelIds && !sameLabels(source.labelIds)) throw new MailcpError("STALE_REFERENCE", "The source labels changed.");
+    const parsed = await parseMime(source.data);
+    return { id, labels, message, sameLabels, parsed };
+  }
+
+  private async prepareReplacement(ref: Ref<"message">, change: Draft, check: CheckReplacement, revision?: string) {
+    const { id, labels, message, sameLabels, parsed } = await this.receivedSource(ref, check);
+    const bytes = await storedEditMime(message, parsed, change, "received", revision);
+    const requestBody = { labelIds: labels, raw: bytes.toString("base64url") };
+    const current = await this.received(ref, check);
+    if (!sameLabels(current.labels)) throw new MailcpError("STALE_REFERENCE", "The source labels changed.");
+    return { id, requestBody, sameLabels };
+  }
+
+  private async replaceReceived(ref: Ref<"message">, change: Draft, check: CheckReplacement, revision?: string) {
+    const { id, requestBody, sameLabels } = await this.prepareReplacement(ref, change, check, revision).catch(preparationFailure);
+    const { data } = await this.api.messages.insert({ userId, internalDateSource: "dateHeader", requestBody });
+    const next = data.id;
+    if (!next || next === id) throw new PartialMutation("The replacement is unconfirmed. The original was not moved.",
+      { previous_id: this.id("message", id), resulting_ref: "unresolved", retainsSource: true });
+    const result = this.changed("message", next, id);
+    // Never retry the insert if verification or moving the original fails.
+    try {
+      const stored = await this.get(next, "metadata");
+      if (stored.id !== next || !sameLabels(stored.labelIds)) throw new Error("The replacement labels differ.");
+      const current = await this.received(ref, check);
+      if (!sameLabels(current.labels)) throw new Error("The original labels changed.");
+      const moved = (await this.api.messages.trash({ userId, id })).data;
+      if (moved.id !== id || !moved.labelIds?.includes("TRASH")) throw new Error("Trash was not confirmed.");
+    } catch {
+      throw new PartialMutation("Gmail created the replacement. Check both messages before continuing.", result);
+    }
+    return result;
   }
 
   private changed(kind: "message" | "folder" | "tag", id?: string, previous?: string) {
@@ -618,14 +701,12 @@ export class Gmail implements MailProvider {
   }
 
   private async createMessage(mode: "draft" | "send" | "insert", draft: Draft, beforeSend?: BeforeSend,
-    destination?: Destination, isRead?: boolean, threadId?: string, source?: Message) {
+    options: { destination?: Destination; isRead?: boolean; checkAppendFolder?: CheckAppendFolder; threadId?: string; source?: Message } = {}) {
+    const { destination, isRead, threadId, source } = options;
     if (mode === "send") {
       recipientCheck(draft);
       requireRecipients(this.ctx.account, this.ctx.sendAllowlist, draft);
     }
-    const label = mode === "insert" ? gmailInsertLabel(destination) : undefined;
-    if (label && !["INBOX", "SPAM", "TRASH", "@archive"].includes(label)) await this.customLabel(label);
-    if (mode === "insert") draft = { ...draft, from: aiFrom, to: [{ address: this.ctx.account.address }], cc: undefined, bcc: undefined };
     const bytes = await mime(draft, {
       inReplyTo: source?.internet_message_id,
       references: source?.internet_message_id ? [...(source.references ?? []), source.internet_message_id] : source?.references,
@@ -641,7 +722,10 @@ export class Gmail implements MailProvider {
       const sent = (await this.api.messages.send({ userId, requestBody: { raw, threadId } })).data;
       return { ...this.changed("message", sent.id || undefined), accepted: true };
     }
-    const labelIds = [...(label && label !== "@archive" ? [label] : []), ...(isRead ? [] : ["UNREAD"])];
+    const label = gmailInsertLabel(destination);
+    if (!["INBOX", "SPAM", "TRASH", "@archive"].includes(label)) await this.customLabel(label).catch(preparationFailure);
+    await options.checkAppendFolder?.(this, this.id("folder", label)).catch(preparationFailure);
+    const labelIds = [...(label !== "@archive" ? [label] : []), ...(isRead ? [] : ["UNREAD"])];
     const inserted = (await this.api.messages.insert({ userId, requestBody: { raw, labelIds } })).data;
     return this.changed("message", inserted.id || undefined);
   }
@@ -771,7 +855,8 @@ export class Gmail implements MailProvider {
 
   private async updateMessage(op: Extract<MailMutation, { action: "message_update" }>) {
     const id = native(op.message);
-    if (op.draft) return this.replaceDraft(op.message, op.draft, op.expectedFolderIds);
+    if (op.draft && op.checkReplacement) return this.replaceReceived(op.message, op.draft, op.checkReplacement, op.expectedEditRevision);
+    if (op.draft) return this.replaceDraft(op.message, op.draft, op.expectedFolderIds, op.expectedEditRevision);
     const { add, remove } = this.flagLabels(op.flags);
     if (op.categories) requireGmailCategories(op.categories);
     const tagIds = op.labels ? await this.checkLabelChanges(op.labels) : new Set<string>();
@@ -831,9 +916,9 @@ export class Gmail implements MailProvider {
 
   async write(op: MailMutation, beforeSend?: BeforeSend): Promise<MutationResult> {
     switch (op.action) {
-      case "message_create": return this.createMessage(op.mode, op.draft, beforeSend, op.destination, op.isRead);
+      case "message_create": return this.createMessage(op.mode, op.draft, beforeSend, op);
       case "message_update": return this.updateMessage(op);
-      case "message_send": return (await this.draftSnapshot(op.message)).send(beforeSend);
+      case "message_send": return (await this.draftSnapshot(op.message, undefined, op.content)).send(beforeSend);
       case "message_reply":
       case "message_forward": {
         const source = await relatedSource(op, this, () => this.message(op.message, { format: "text" }));
@@ -841,7 +926,7 @@ export class Gmail implements MailProvider {
         if (reply) requireReplyHeader(source);
         const thread = reply && source.thread_id ? native(this.ctx.refs.parse(source.thread_id, "thread")) : undefined;
         const draft = quoteMessage(relatedDraft(source, op.draft, reply, op.replyAll === true, this.ctx.account.address), source, reply);
-        return this.createMessage(op.mode, draft, beforeSend, undefined, undefined, thread, reply ? source : undefined);
+        return this.createMessage(op.mode, draft, beforeSend, { threadId: thread, source: reply ? source : undefined });
       }
       case "message_copy": return unsupported("A Gmail label does not create an independent copy.");
       case "message_move": {

@@ -27,23 +27,34 @@ const color = z.string().min(1).max(40);
 const folderRole = z.enum(folderRoles);
 const tagType = z.enum(["label", "category"]);
 const importance = z.enum(["low", "normal", "high"]);
-const attachment = z.strictObject({ source: z.literal("existing"), message_id: ref, attachment_id: ref });
+const upload = z.strictObject({ file_id: z.uuid().describe("ID returned by an authenticated binary POST to the MCP endpoint plus /files?account_id=...&name=... (same grant and account, 24h).") });
+const attachment = z.union([
+  z.strictObject({ source: z.literal("existing"), message_id: ref, attachment_id: ref }),
+  upload.extend({ source: z.literal("upload") }),
+]);
 export const destination = z.union([
   z.strictObject({ folder_id: ref }),
   z.strictObject({ folder_role: folderRole }),
 ]);
 const messageContent = z.strictObject({
-  subject: subject.optional(), to: addresses.optional(), cc: addresses.optional(), bcc: addresses.optional(),
+  subject: subject.optional(), from: address.optional(), to: addresses.optional(), cc: addresses.optional(), bcc: addresses.optional(),
   body: body.optional(), attachments: z.array(attachment).max(10).optional(),
 });
-export const compose = messageContent.extend({
+const mime = z.union([upload, z.strictObject({
+  content: z.string().min(1), encoding: z.enum(["utf8", "base64"]).optional(),
+})]).describe("Complete RFC 5322 message including headers and body. Use instead of structured fields. If provided, nonempty attachment references append files without removing embedded parts.");
+const editable = messageContent.extend({ mime: mime.optional() })
+.refine(item => !item.mime || item.attachments?.length !== 0, "Omit attachments to keep all MIME parts or supply files to append.").refine(
+  item => !item.mime || ![item.from, item.to, item.cc, item.bcc, item.subject, item.body].some(value => value !== undefined),
+  "Use MIME or structured mail fields, not both.",
+);
+export const compose = editable.safeExtend({
   account_id: accountId, action: z.enum(["draft", "send", "insert"]),
-  destination: destination.optional(), from: address.optional(),
-  subject, body, is_read: z.boolean().optional(), idempotency_key: key.optional(),
-});
+  destination: destination.optional(),
+  is_read: z.boolean().optional(), idempotency_key: key.optional(),
+}).refine(item => item.mime || (item.subject !== undefined && item.body), "Provide subject and body, or a complete MIME message.");
 const reply = messageContent.extend({
   message_id: ref, action: z.enum(["draft", "send"]), body,
-  from: address.optional(),
   mode: z.enum(["single", "all"]).optional(),
 });
 const messageListFilter = z.strictObject({
@@ -82,7 +93,7 @@ export const confirmableReads = ["message_list", "message_search", "message_get"
 export type ConfirmableRead = typeof confirmableReads[number];
 export const defaultReadFormats = { message_get: "text", attachment_get: "resource" } as const;
 export const defaultSelectionTtl = 86_400;
-export const defaultReadLimits = { page: 20, totalChars: 20_000, charsPerMessage: 8_000, attachmentChars: 10_000 } as const;
+export const defaultReadLimits = { page: 20, totalChars: 20_000, charsPerMessage: 8_000, mimeChars: 120_000, attachmentChars: 10_000 } as const;
 const folderTransfer = z.strictObject({ folder_id: ref, parent_id: ref.nullable() });
 export const inputs = {
   account_list: z.strictObject(paging),
@@ -93,7 +104,7 @@ export const inputs = {
     filter: messageSearchScope.optional(), ...paging,
   }),
   message_get: z.strictObject({
-    message_ids: z.array(ref).min(1).max(20), format: z.enum(["metadata", "text", "html", "raw"]).optional(),
+    message_ids: z.array(ref).min(1).max(20), format: z.enum(["metadata", "text", "html", "raw", "mime"]).optional(),
     include_headers: z.boolean().optional(), include_quoted_text: z.boolean().optional(),
     include_attachment_metadata: z.boolean().optional(), budget: budget.optional(),
     cursor: cursor.optional(),
@@ -102,9 +113,10 @@ export const inputs = {
   message_update: z.strictObject({
     selector: mailSelector,
     set: z.strictObject({ is_read: z.boolean().optional(), is_starred: z.boolean().optional(), is_flagged: z.boolean().optional(), importance: importance.optional() }).optional(),
-    labels: classifications.optional(), categories: classifications.optional(), content: messageContent.optional(), options: batchOptions,
+    labels: classifications.optional(), categories: classifications.optional(), content: editable.optional(),
+    replace_received: z.boolean().optional(), options: batchOptions,
   }),
-  message_send: z.strictObject({ message_ids: ids, options: batchOptions }),
+  message_send: z.strictObject({ message_ids: ids, content: messageContent.omit({ attachments: true }).optional(), options: batchOptions }),
   message_reply: z.strictObject({ items: batch(reply), options: batchOptions }),
   message_forward: z.strictObject({ items: batch(reply.omit({ mode: true })), options: batchOptions }),
   message_move: z.strictObject({ selector: mailSelector, destination, source_folder_ids: ids.optional(), options: batchOptions }),

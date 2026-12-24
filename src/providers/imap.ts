@@ -1,4 +1,5 @@
 import { connect } from "cloudflare:sockets";
+import { createHash } from "node:crypto";
 import { ImapFlow, createSocketsTransport, type ImapFlowError } from "imapflow";
 import type {
   FetchMessageObject, ListResponse, MailboxObject, MessageAddressObject, MessageStructureObject, SearchObject,
@@ -8,15 +9,16 @@ import type { Address, Attachment, Folder, FolderRole, Message, Tag } from "../d
 import type { Ref } from "../domain/references.ts";
 import type { SharedFolderRole } from "../domain/scopes.ts";
 import {
-  type AppendPreview, type BeforeAppendMessage, type BeforeRemoveMessage, type BeforeSend, type CheckAttachmentSources, type Destination, type Draft, type DraftAttachmentSource,
-  type CheckDraftFolder, type DirectoryChange, type FolderDirectory, type FolderQuery, type FolderRelocation,
+  type AppendPreview, type BeforeAppendMessage, type BeforeRemoveMessage, type BeforeSend, type CheckAppendFolder, type CheckAttachmentSources, type CheckReplacement,
+  type Destination, type Draft, type DraftAttachmentSource, type DraftSenderName, type DirectoryChange, type FolderDirectory, type FolderQuery, type FolderRelocation,
   type MailFlags, type MailImport, type MailMutation, type MailProvider, type MailQuery, type MailRead, type ProviderContext,
   type ImapTagCatalog, type ImapTagFolder, type ImapTagPage, type ImapTagSources, type MutationResult,
   type TagQuery, PartialMutation, UnselectableFolderError, catalogPage, native, readConversationSource, relatedSource,
 } from "../domain/provider.ts";
-import { MailcpError, invalid, missing, searchPageLimit, unsupported, unsupportedFilter, upstreamError } from "../domain/errors.ts";
+import { MailcpError, invalid, missing, preparationFailure, unsupported, unsupportedFilter, upstreamError } from "../domain/errors.ts";
 import { mailServer, publicDestination } from "../security/hosts.ts";
-import { aiFrom, checkSize, editedDraft, maxMime, mime, parseMime, presentBody, quoteMessage, relatedDraft, replyAddresses, requireReplyHeader } from "./mime.ts";
+import { checkSize, draftBodyReview, draftCalendarText, fileIdentity, mapMimeFiles, maxBinary, maxMime, messageHeaders, mime, mimeFields, mimeFrom, parseMime, presentBody, quoteMessage,
+  relatedDraft, replyAddresses, requireReplyHeader, reviewEditImages, storedEditMime } from "./mime.ts";
 import { sendSmtp } from "./smtp.ts";
 import { requireMessageChanges, requireMessageQuery } from "./capabilities.ts";
 import { requireRecipients } from "../domain/recipient-policy.ts";
@@ -111,6 +113,13 @@ function protocolFlag(flags: ReadonlySet<string> | undefined, name: string) {
   for (const flag of flags) if (flag.toLowerCase() === expected) return flag;
 }
 
+function matchesReplacementFlags(current: ReadonlySet<string> | undefined, expected: string[]) {
+  if (!current) return false;
+  const flags = new Set([...current].map(flag => flag.toLowerCase()));
+  flags.delete("\\recent");
+  return flags.size === expected.length && expected.every(flag => flags.has(flag.toLowerCase()));
+}
+
 function tagNames(box: MailboxObject) {
   const names = new Map<string, string>();
   for (const value of [...box.flags, ...(box.permanentFlags ?? [])]) {
@@ -160,10 +169,16 @@ class PermanentFlags extends Set<string> {
   }
 }
 
-// Only attach this to reads before the first mutation. Once a command has
-// been issued, a lost reply must still go through the write error handler.
-function preparationFailure(error: unknown): never {
-  throw searchPageLimit(error) ?? upstreamError(error);
+function replacementFlags(box: MailboxObject, item: FetchMessageObject, phase: "preview" | "write") {
+  if (!item.flags || protocolFlag(item.flags, "\\Deleted")) invalid("The message is missing flags or is marked for deletion.");
+  const flags = [...item.flags].filter(flag => !/^\\Recent$/i.test(flag));
+  const permanent = box.permanentFlags;
+  // EXAMINE can report no writable flags even when SELECT permits them.
+  if (phase === "preview" && permanent?.size === 0) return flags;
+  if (permanent && flags.some(flag => !protocolFlag(permanent, flag) && (flag.startsWith("\\") || !permanent.has("\\*")))) {
+    unsupported("This mailbox cannot preserve all flags on the replacement.");
+  }
+  return flags;
 }
 
 function rev2Active(client: ImapFlow) {
@@ -395,19 +410,16 @@ export class Imap implements MailProvider {
   }
 
   // One fresh directory per authorization check, shared by all rules on the open connection.
-  private directory(client: ImapFlow, appendBoxes?: ImapFolder[]): FolderDirectory {
-    let current = appendBoxes && Promise.resolve(appendBoxes);
-    const folders = () => current ??= this.boxes(client);
+  private directory(client: ImapFlow, { forAppend = false, boxes }: { forAppend?: boolean; boxes?: ImapFolder[] } = {}): FolderDirectory {
+    let current = boxes && Promise.resolve(boxes);
+    const folders = () => current ??= this.boxes(client, { forAppend });
     return {
       folderIdsForRoles: async roles => this.matchFolderRoles(roles, await folders()),
       resolveRoleFolders: async roles => this.permissionRoles(roles, await folders()),
       folderNames: async refs => {
         // APPEND targets need not be selectable. Keep the full destination listing for name rules too.
-        if (appendBoxes) return this.matchFolderNames(refs, appendBoxes);
-        // Match a fresh folderNames lookup if the source became unselectable after FETCH.
-        // Keep the complete LIST for the server's role declarations above.
-        const boxes = await (current ?? this.boxes(client, { allowPlainFallback: true }));
-        return this.matchFolderNames(refs, boxes.filter(selectable));
+        const boxes = await (current ?? this.boxes(client, { forAppend, allowPlainFallback: true }));
+        return this.matchFolderNames(refs, boxes.filter(forAppend ? exists : selectable));
       },
     };
   }
@@ -703,6 +715,10 @@ export class Imap implements MailProvider {
     const value = await client.fetchOne(ref.parts[2], { source: { start: 0, maxLength: max + 1 } }, uid);
     if (!value || !value.source) missing();
     checkSize(value.source.length, max);
+    // A partial FETCH can still parse as a valid message with missing MIME parts.
+    if (length !== undefined && value.source.length !== length) {
+      throw new MailcpError("UPSTREAM_UNAVAILABLE", "IMAP returned a different message size than advertised.");
+    }
     return value.source;
   }
 
@@ -726,17 +742,16 @@ export class Imap implements MailProvider {
     });
   }
 
-  private async fetchEnvelopes(client: ImapFlow, refs: readonly Ref<"message">[], attachments = false) {
+  private async fetchByFolder<T>(client: ImapFlow, refs: readonly Ref<"message">[], fetch: (ids: number[]) => Promise<Map<number, T>>) {
     const groups = Map.groupBy(refs, ref => JSON.stringify(ref.parts.slice(0, 2)));
-    const found = new Map<Ref<"message">, FetchMessageObject>();
+    const found = new Map<Ref<"message">, T>();
     for (const group of groups.values()) {
       try {
         await this.open(client, group[0], true);
         const requested = Map.groupBy(group, ref => Number(ref.parts[2]));
-        const query = { uid: true, envelope: true, ...(attachments && { bodyStructure: true }) };
-        const rows = await client.fetchAll([...requested.keys()], query, uid);
-        for (const row of rows) {
-          for (const ref of requested.get(row.uid) ?? []) found.set(ref, row);
+        const rows = await fetch([...requested.keys()]);
+        for (const [id, value] of rows) {
+          for (const ref of requested.get(id) ?? []) found.set(ref, value);
         }
       } catch (error) {
         // A failed EXAMINE or FETCH must not discard other folders' results.
@@ -747,14 +762,52 @@ export class Imap implements MailProvider {
   }
 
   async draftSenderNames(refs: readonly Ref<"message">[]) {
-    return this.use(async client => (await this.fetchEnvelopes(client, refs)).map(row =>
-      row?.envelope ? addresses(row.envelope.from)[0]?.name ?? null : undefined));
+    const fromHeader = async (row: FetchMessageObject) => {
+      if (!row.headers?.length) return;
+      try {
+        return mimeFrom(await parseMime(row.headers));
+      } catch {
+        return undefined;
+      }
+    };
+    return this.use(client => this.fetchByFolder(client, refs, async ids => {
+      const names = new Map<number, DraftSenderName>();
+      const unresolved = new Set<number>();
+      const rows = await client.fetchAll(ids, { uid: true, envelope: true, headers: ["From"] }, uid);
+      const requested = new Set(ids);
+      for (const row of rows) {
+        if (!requested.has(row.uid)) continue;
+        const from = await fromHeader(row);
+        if (from) names.set(row.uid, from.name ?? null);
+        else {
+          const envelope = addresses(row.envelope?.from)[0];
+          if (envelope) names.set(row.uid, envelope.name || { envelope: null });
+          unresolved.add(row.uid);
+        }
+      }
+      // An ENVELOPE name can differ from the actual From. Retry missing header
+      // fields in one read-only batch while this folder is still selected.
+      if (unresolved.size && client.usable !== false) {
+        const missing = ids.filter(id => unresolved.has(id));
+        const headers = await client.fetchAll(missing, { uid: true, headers: true }, uid).catch(() => []);
+        for (const row of headers) {
+          if (!unresolved.has(row.uid)) continue;
+          const from = await fromHeader(row);
+          if (from) names.set(row.uid, from.name ?? null);
+        }
+      }
+      return names;
+    }));
   }
 
   async reviewMessages(refs: readonly Ref<"message">[], attachments: boolean,
     allowed: (ids: string[], directory: FolderDirectory) => Promise<ReadonlySet<string>>) {
     return this.use(async client => {
-      const rows = await this.fetchEnvelopes(client, refs, attachments);
+      const rows = await this.fetchByFolder(client, refs, async ids => {
+        const query = { uid: true, envelope: true, ...attachments ? { bodyStructure: true } : {} };
+        const records = await client.fetchAll(ids, query, uid);
+        return new Map(records.map(row => [row.uid, row]));
+      });
       const folders = refs.map(ref => this.id("folder", native(ref)));
       // Verify the current directory after fetching, before exposing subjects or filenames.
       const visible = await allowed([...new Set(folders)], this.directory(client));
@@ -774,13 +827,28 @@ export class Imap implements MailProvider {
     const { item, model } = await this.openMessage(client, ref, true);
     if (request.format !== "metadata" || request.headers) {
       if (request.format !== "metadata") {
-        const parsed = await parseMime(await this.source(client, ref, maxMime, item.size));
-        model.body = presentBody(parsed.text, parsed.html, request.format);
-        if (model.is_draft) model.reply_to = replyAddresses(parsed);
+        const raw = await this.source(client, ref, maxMime, item.size);
+        const parsed = await parseMime(raw);
+        if (model.is_draft) {
+          Object.assign(model, mimeFields(model, parsed));
+          model.reply_to = replyAddresses(parsed);
+        }
+        if (model.is_draft && request.draftReview) {
+          const override = request.draftReview.body;
+          const preview = draftBodyReview(parsed, { override, raw: !override });
+          // Keep the original body in the source revision even when it is replaced.
+          model.body = override ? draftBodyReview(parsed, { raw: true }).body : preview.body;
+          request.draftReview.capture({
+            ...preview,
+            hasHtml: parsed.html !== undefined, calendarText: draftCalendarText(parsed),
+            revision: createHash("sha256").update(raw).digest("hex"),
+            files: mapMimeFiles(parsed, (file, id) => ({ name: file.filename || "attachment", id })),
+          });
+        } else model.body = presentBody(parsed.text, parsed.html, request.format);
         if (request.headers) model.headers = Object.fromEntries(parsed.headers.map(item => [item.key, item.value]));
         model.references = parsed.references?.split(/\s+/);
       } else {
-        const meta = await client.fetchOne(ref.parts[2], { headers: ["Subject", "From", "To", "Cc", "Date", "Message-ID", "References", "In-Reply-To"] }, uid);
+        const meta = await client.fetchOne(ref.parts[2], { headers: messageHeaders }, uid);
         if (meta && meta.headers) {
           const parsed = await parseMime(meta.headers);
           model.headers = Object.fromEntries(parsed.headers.map(item => [item.key, item.value]));
@@ -894,7 +962,8 @@ export class Imap implements MailProvider {
   }
 
   async previewDraftInputs(sources: readonly DraftAttachmentSource[], checkFolders?: CheckAttachmentSources, append?: AppendPreview) {
-    return this.readDraftParts(sources, checkFolders, (_, __, file) => file.name, append);
+    return this.readDraftParts(sources, checkFolders, async (client, source, file) =>
+      fileIdentity(await this.downloadPart(client, source.message, source.ref, file, maxBinary), source.keepData), append);
   }
 
   async draftAttachments(sources: readonly DraftAttachmentSource[], maximum: number, checkFolders?: CheckAttachmentSources) {
@@ -976,39 +1045,87 @@ export class Imap implements MailProvider {
     return { name: metadata.name, mimeType: metadata.mime_type, data: Buffer.concat(parts, size) };
   }
 
-  private async appendRole(client: ImapFlow, role: FolderRole, boxes?: ImapFolder[], check?: CheckDraftFolder) {
+  private async appendRole(client: ImapFlow, role: FolderRole, boxes?: ImapFolder[], check?: CheckAppendFolder) {
     boxes ??= await this.boxes(client, { forAppend: true });
     const path = await this.resolve(client, role, { boxes, forAppend: true });
     requireExactPath(client, path);
-    await check?.(this.directory(client, boxes), this.id("folder", path));
+    await check?.(this.directory(client, { forAppend: true, boxes }), this.id("folder", path));
     return path;
   }
 
+  private async deliver(client: ImapFlow, server: Server, draft: Draft,
+    extra: { inReplyTo?: string; references?: string[]; beforeSend?: BeforeSend }, check?: CheckAppendFolder) {
+    requireRecipients(this.ctx.account, this.ctx.sendAllowlist, draft);
+    const { warnings, sent } = await sendSmtp(server, this.auth, draft, extra);
+    // After acceptance no IMAP failure may turn this into a retryable send.
+    try {
+      const boxes = await this.boxes(client, { forAppend: true, allowPlainFallback: !check });
+      const path = await this.appendRole(client, "sent", boxes, check);
+      if (boxes.some(box => box.path === path && selectable(box))) {
+        try {
+          // Some submission servers already file the message. EXAMINE/SEARCH
+          // may be denied even when APPEND is permitted.
+          await client.mailboxOpen(path, { readOnly: true });
+          const found = await client.search({ deleted: false, header: { "Message-ID": sent.messageId } }, uid);
+          if (found && found.length) return { saved: true, warnings };
+        } catch { /* Try APPEND on the same connection. */ }
+      }
+      // Stream transport keeps Bcc for the sender's copy. The SMTP transport omits it.
+      const bytes = await mime(draft, { ...extra, sent });
+      if (await client.append(path, bytes, ["\\Seen"])) return { saved: true, warnings };
+    } catch { /* A lost APPEND response is also unconfirmed. */ }
+    return { saved: false, warnings: [...warnings ?? [], {
+      code: "SENT_COPY_UNCONFIRMED", message: "SMTP accepted the message. MailCP could not confirm a copy in Sent. Do not resend.",
+    }] };
+  }
+
   private async compose(client: ImapFlow, op: { mode: "draft" | "send" | "insert"; draft: Draft; destination?: Destination;
-    isRead?: boolean; checkDraftFolder?: CheckDraftFolder },
+    isRead?: boolean; checkAppendFolder?: CheckAppendFolder },
     beforeSend?: BeforeSend, source?: Message) {
     const extra = { inReplyTo: source?.internet_message_id, references: source?.internet_message_id ? [...source.references ?? [], source.internet_message_id] : undefined };
     if (op.mode === "send") {
-      const server = this.smtpServer();
-      requireRecipients(this.ctx.account, this.ctx.sendAllowlist, op.draft);
-      const warnings = await sendSmtp(server, this.auth, op.draft, { ...extra, beforeSend });
+      const { warnings } = await this.deliver(client, this.smtpServer(), op.draft, { ...extra, beforeSend }, op.checkAppendFolder);
       return { accepted: true, resulting_ref: "unresolved" as const, warnings };
     }
+    const bytes = await mime(op.draft, { ...extra, inserted: op.mode === "insert" });
+    const destination = op.mode === "draft" ? "drafts" : op.destination ?? "inbox";
     let target: string;
-    if (op.mode === "draft") {
-      target = await this.appendRole(client, "drafts", undefined, op.checkDraftFolder).catch(preparationFailure);
+    if (typeof destination === "string" && destination !== "inbox") {
+      target = await this.appendRole(client, destination, undefined, op.checkAppendFolder).catch(preparationFailure);
     } else {
-      const destination = op.destination ?? "inbox";
-      target = typeof destination !== "string" ? native(destination)
-        : await this.resolve(client, destination, { forAppend: true }).catch(preparationFailure);
+      target = destination === "inbox" ? "INBOX" : native(destination);
       requireExactPath(client, target);
+      await op.checkAppendFolder?.(this.directory(client, { forAppend: true }), this.id("folder", target)).catch(preparationFailure);
     }
-    const draft = op.mode === "insert" ? { ...op.draft, from: aiFrom, to: [{ address: this.ctx.account.address }], cc: undefined, bcc: undefined } : op.draft;
-    const bytes = await mime(draft, { ...extra, inserted: op.mode === "insert" });
     const result = await client.append(target, bytes, op.mode === "draft" ? ["\\Draft"] : op.isRead ? ["\\Seen"] : []);
     if (!result) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm APPEND.");
     const id = result.uid && result.uidValidity ? this.id("message", target, String(result.uidValidity), String(result.uid)) : undefined;
     return { id, resulting_ref: id ? "resolved" as const : "unresolved" as const };
+  }
+
+  private async replacementTrash(client: ImapFlow, path: string, model: Message, check: CheckReplacement) {
+    const boxes = await this.boxes(client, { forAppend: true });
+    const source = boxes.find(box => box.path === path);
+    if (!source || !selectable(source) || model.is_draft || source.roles.some(role => ["sent", "drafts", "trash"].includes(role))) {
+      invalid("Select a received IMAP message outside Sent, Drafts and Trash.");
+    }
+    if (!canExpunge(client) && !client.capabilities.has("MOVE")) unsupported("Moving the original requires MOVE or UIDPLUS.");
+    const trash = await this.appendRole(client, "trash", boxes);
+    await check(this.directory(client, { forAppend: true, boxes }), model, this.id("folder", trash));
+    return trash;
+  }
+
+  async previewEdit(op: Extract<MailMutation, { action: "message_update" }>, html?: string) {
+    return this.use(async client => {
+      const { box, item, model } = await this.openMessage(client, op.message, true);
+      checkSize(item.size, maxMime);
+      if (op.checkReplacement) await this.replacementTrash(client, box.path, model, op.checkReplacement);
+      else if (!model.is_draft || !canExpunge(client)) unsupported("Draft replacement requires a draft and UID-specific expunge.");
+      replacementFlags(box, item, "preview");
+      if (html === undefined) return;
+      const mail = await parseMime(await this.source(client, op.message, maxMime, item.size));
+      return reviewEditImages(mail, html);
+    });
   }
 
   private async update(client: ImapFlow, op: Extract<MailMutation, { action: "message_update" }>) {
@@ -1016,29 +1133,47 @@ export class Imap implements MailProvider {
     const { box, item, model } = await this.openMessage(client, ref, false).catch(preparationFailure);
     const old = this.id("message", ...ref.parts);
     if (op.draft) {
-      if (!model.is_draft || !canExpunge(client)) unsupported("Draft replacement requires a draft and UID-specific expunge.");
+      const trash = op.checkReplacement
+        ? await this.replacementTrash(client, box.path, model, op.checkReplacement).catch(preparationFailure) : undefined;
+      if (!op.checkReplacement && (!model.is_draft || !canExpunge(client))) unsupported("Draft replacement requires a draft and UID-specific expunge.");
+      const flags = replacementFlags(box, item, "write");
       const value = await parseMime(await this.source(client, ref, maxMime, item.size).catch(preparationFailure));
-      const draft = editedDraft(model, value, op.draft);
-      const flags = [...item.flags!].filter(flag => !/^\\(?:Recent|Deleted)$/i.test(flag));
-      if (box.permanentFlags && !box.permanentFlags.has("\\*") && flags.some(flag => !box.permanentFlags!.has(flag))) {
-        unsupported("This mailbox cannot preserve all flags on the replacement draft.");
+      const bytes = await storedEditMime(model, value, op.draft, op.checkReplacement ? "received" : "draft", op.expectedEditRevision);
+      if (op.checkReplacement && await this.replacementTrash(client, box.path, model, op.checkReplacement).catch(preparationFailure) !== trash) {
+        throw new MailcpError("STALE_REFERENCE", "The trash destination changed before the replacement.");
       }
-      const appended = await client.append(box.path, await mime(draft, { inReplyTo: model.in_reply_to, references: value.references?.split(/\s+/) }), flags);
+      const appended = await client.append(box.path, bytes, flags, op.checkReplacement ? item.internalDate : undefined);
       if (!appended) throw new MailcpError("UNKNOWN_OUTCOME", "IMAP did not confirm APPEND.");
       const sameMailboxVersion = String(appended.uidValidity) === ref.parts[1];
       if (!appended.uid || !appended.uidValidity || (sameMailboxVersion && String(appended.uid) === ref.parts[2])) {
-        throw new PartialMutation("The new draft has no confirmed ID. The original was not removed.",
+        throw new PartialMutation("The replacement has no confirmed ID. The original was not removed.",
           { previous_id: old, resulting_ref: "unresolved" });
       }
       const id = this.id("message", box.path, String(appended.uidValidity), String(appended.uid));
       const result = { id, previous_id: old, resulting_ref: "resolved" as const };
       if (!sameMailboxVersion) {
-        throw new PartialMutation("The new draft was saved, but the original UID is no longer valid.", result);
+        throw new PartialMutation("The replacement was saved, but the original UID is no longer valid.", result);
       }
       try {
-        await this.expungeMessage(client, ref);
+        // Draft edits also replace the stored message. Check both UIDs before
+        // expunging a draft or moving a received message to Trash.
+        const copy = await client.fetchOne(String(appended.uid), { uid: true, flags: true, size: true }, uid);
+        if (!copy || copy.uid !== appended.uid || !matchesReplacementFlags(copy.flags, flags)
+          || copy.size !== undefined && copy.size < bytes.length) {
+          throw new Error("The replacement could not be verified.");
+        }
+        const current = await this.fetchMessage(client, ref);
+        if (current.uid !== item.uid || current.modseq !== item.modseq || !matchesReplacementFlags(current.flags, flags)) {
+          throw new Error("The source changed.");
+        }
+        if (op.checkReplacement) {
+          if (trash === undefined || await this.replacementTrash(client, box.path, this.mapMessage(box, current), op.checkReplacement) !== trash) {
+            throw new Error("The trash destination changed.");
+          }
+          await this.transferSelected(client, ref, trash, true);
+        } else await this.expungeMessage(client, ref);
       } catch {
-        throw new PartialMutation("The new draft was saved, but removal of the original could not be confirmed.", result);
+        throw new PartialMutation("The replacement was saved, but removal of the original could not be confirmed.", result);
       }
       return result;
     }
@@ -1166,7 +1301,11 @@ export class Imap implements MailProvider {
     }
     if (op.action === "trash_restore") requireRestoreFolder(boxes?.find(item => item.path === path));
     if (op.action !== "message_copy" && path === box.path) return { id: before, previous_id: before, resulting_ref: "resolved" as const };
-    const move = op.action !== "message_copy";
+    return this.transferSelected(client, ref, path, op.action !== "message_copy");
+  }
+
+  private async transferSelected(client: ImapFlow, ref: Ref<"message">, path: string, move: boolean) {
+    const before = this.id("message", ...ref.parts);
     const nativeMove = move && (client.capabilities.has("MOVE") || rev2Active(client));
     if (move && !nativeMove && !canExpunge(client)) {
       unsupported("IMAP MOVE or safe UIDPLUS fallback is required.");
@@ -1354,17 +1493,21 @@ export class Imap implements MailProvider {
           const server = this.smtpServer();
           const { model, item } = await this.openMessage(client, op.message, true).catch(preparationFailure);
           if (!model.is_draft) invalid("Only a draft can be sent.");
-          const draftSenderName = model.from?.name ?? null;
-          const from = senderAddress(this.ctx.account, model.from, op.expectedSenderName);
           const raw = await this.source(client, op.message, maxMime, item.size).catch(preparationFailure);
+          if (op.expectedDraftRevision && createHash("sha256").update(raw).digest("hex") !== op.expectedDraftRevision) {
+            throw new MailcpError("CONFLICT", "The approved source changed. Request a new preview.");
+          }
           const parsed = await parseMime(raw);
-          const sendDraft = editedDraft(model, parsed, { from });
-          requireRecipients(this.ctx.account, this.ctx.sendAllowlist, sendDraft);
-          const warnings = await sendSmtp(server, this.auth, sendDraft, {
-            beforeSend: beforeSend && (() => beforeSend(draftSenderName)),
-            inReplyTo: model.in_reply_to, references: parsed.references?.split(/\s+/) });
+          const fields = mimeFields(model, parsed);
+          const draftSenderName = (op.content?.from ?? fields.from)?.name ?? null;
+          const expectedName = op.expectUnnamedEnvelope && !mimeFrom(parsed) ? null : op.expectedSenderName;
+          const from = op.content?.from ?? senderAddress(this.ctx.account, fields.from, expectedName);
+          const changes = { ...op.content, from };
+          const sendDraft = { ...fields, ...changes, raw: await storedEditMime(model, parsed, changes, "delivery") };
+          const { warnings, saved } = await this.deliver(client, server, sendDraft, {
+            beforeSend: beforeSend && (() => beforeSend(draftSenderName)) }, op.checkAppendFolder);
           let cleanup = { code: "DRAFT_RETAINED", message: "SMTP accepted the message. MailCP left the original draft in place." };
-          if (canExpunge(client)) {
+          if (saved && canExpunge(client)) {
             try {
               const current = await this.openMessage(client, op.message, false);
               if (current.model.is_draft && current.item.size === item.size && current.item.modseq === item.modseq

@@ -5,6 +5,7 @@ import type { Credential, Server } from "../domain/account.ts";
 import { MailcpError, unsupported, upstreamError } from "../domain/errors.ts";
 import type { BeforeSend, Draft } from "../domain/provider.ts";
 import { mailServer, publicDestination } from "../security/hosts.ts";
+import { smtpCopy, withoutBcc } from "./mime-headers.ts";
 import { mimeOptions, recipientCheck } from "./mime.ts";
 
 export async function smtp(server: Server, credentials: (Credential & { kind: "imap" }) | undefined) {
@@ -75,10 +76,17 @@ export async function sendSmtp(server: Server, credentials: Credential & { kind:
   const transport = await smtp(server, credentials);
   try {
     const envelope = { from: draft.from?.address ?? server.user, to: [...draft.to ?? [], ...draft.cc ?? [], ...draft.bcc ?? []].map(item => item.address) };
+    const date = new Date();
+    const baseBoundary = crypto.randomUUID();
+    const messageId = `<${crypto.randomUUID()}@mailcp.invalid>`;
+    const message = draft.raw
+      ? { raw: withoutBcc(smtpCopy(draft.raw, messageId, date)), envelope, messageId }
+      : { ...mimeOptions(draft), envelope, date, baseBoundary, inReplyTo: extra?.inReplyTo, references: extra?.references };
     await extra?.beforeSend?.();
-    const result = await transport.sendMail({ ...mimeOptions(draft), envelope, inReplyTo: extra?.inReplyTo, references: extra?.references });
+    const result = await transport.sendMail(message);
     if (!result.accepted.length) throw new MailcpError("INVALID_ARGUMENT", "SMTP accepted no recipient.");
-    return result.rejected.length ? [{ code: "PARTIAL_FAILURE", message: `SMTP rejected ${result.rejected.length} recipient(s).` }] : undefined;
+    const warnings = result.rejected.length ? [{ code: "PARTIAL_FAILURE", message: `SMTP rejected ${result.rejected.length} recipient(s).` }] : undefined;
+    return { warnings, sent: { messageId: draft.raw ? messageId : result.messageId, date, baseBoundary } };
   } catch (error) {
     const details = error as { code?: string; responseCode?: number };
     if (details.code === "EAUTH") throw new MailcpError("REAUTH_REQUIRED", "SMTP rejected the credentials.");

@@ -42,6 +42,12 @@ export function searchPageLimit(error: unknown) {
   if (error instanceof Error && error.cause instanceof SearchPageLimit) return error.cause;
 }
 
+// Only for preparation before the first mutation. A lost write response must
+// still pass through the write error handler to prevent a duplicate write.
+export function preparationFailure(error: unknown): never {
+  throw searchPageLimit(error) ?? upstreamError(error);
+}
+
 export function invalid(message: string): never {
   throw new MailcpError("INVALID_ARGUMENT", message);
 }

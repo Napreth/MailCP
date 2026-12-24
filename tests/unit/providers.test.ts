@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
 import nodemailer from "nodemailer";
+import MailComposer from "nodemailer/lib/mail-composer";
 import { sendSmtp } from "../../src/providers/smtp.ts";
+import { envelope, partEnvelope, smtpCopy, wireParts, withoutBcc } from "../../src/providers/mime-headers.ts";
 import { Duplex } from "node:stream";
 import { test } from "node:test";
-import { cleanHtml, mime, parseMime, presentBody, quoteMessage } from "../../src/providers/mime.ts";
+import { cleanHtml, draftBodyReview, editedDraft, mime, parseMime, presentBody, quoteMessage, reviewBody, approvalHtml, storedEditMime, attachMimeFiles } from "../../src/providers/mime.ts";
 import { nextGraphLink } from "../../src/providers/graph.ts";
 import type { Graph } from "../../src/providers/graph.ts";
 import { accountSettings, type AccountRecord } from "../../src/domain/account.ts";
@@ -487,6 +489,7 @@ test("Outlook sends a captured draft even if its original changes after capture"
   const originalFile = { id: "file", name: "example.txt", size: 5, contentType: "text/plain", contentBytes: btoa("first") };
   let file = originalFile;
   let draft = { id: "draft", isDraft: true, changeKey: "first", subject: "Example", toRecipients: [recipient],
+    from: { emailAddress: { address: "unapproved@example.test" } },
     bccRecipients: [{ emailAddress: { address: "bcc@example.test" } }], body: { contentType: "text", content: "first body" } };
   let editDuringCapture = false;
   const sent: unknown[] = [];
@@ -502,6 +505,19 @@ test("Outlook sends a captured draft even if its original changes after capture"
   };
   const provider = new Outlook({ account, refs }, graph as unknown as Graph);
   const ref = refs.parse(refs.id(account.id, "message", "draft"), "message");
+  const overrides = { from: { address: account.address, name: "Ops" }, subject: "New",
+    body: { type: "text" as const, content: "Replacement" }, to: [{ address: "new@example.test" }], bcc: [] };
+  await assert.rejects(provider.draftSnapshot(ref), { code: "PERMISSION_DENIED" });
+  const changed = await provider.draftSnapshot(ref, undefined, overrides);
+  assert.equal(changed.message.body?.content, "Replacement");
+  await changed.send();
+  const outgoing = (sent.pop() as { message: Record<string, unknown> }).message;
+  assert.deepEqual(outgoing.from, { emailAddress: overrides.from });
+  assert.deepEqual(outgoing.toRecipients, [{ emailAddress: { ...overrides.to[0], name: undefined } }]);
+  assert.deepEqual(outgoing.bccRecipients, []);
+  assert.deepEqual(outgoing.body, { contentType: "text", content: "Replacement" });
+  assert.equal(outgoing.subject, "New");
+  draft.from.emailAddress.address = account.address;
   const snapshot = await provider.draftSnapshot(ref);
   assert.equal(snapshot.message.attachments?.[0].name, "example.txt");
   assert.equal(snapshot.revision, "first");
@@ -539,6 +555,39 @@ test("SMTP checks dispatch permission after DNS and closes the transport on canc
   assert.deepEqual(calls, ["dns", "checked", "closed"]);
 });
 
+test("SMTP and the Sent copy share message identity, date and MIME parts while Bcc stays off the wire", async t => {
+  t.mock.method(dns, "resolve4", async () => ["93.184.216.34"]);
+  t.mock.method(dns, "resolve6", async () => []);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  let wire!: Buffer;
+  const transport = t.mock.method(nodemailer, "createTransport", () => ({
+    async sendMail(options: ConstructorParameters<typeof MailComposer>[0]) {
+      const message = new MailComposer(options).compile();
+      assert.deepEqual(message.getEnvelope().to, ["to@example.test", "cc@example.test", "secret@example.test"]);
+      wire = await message.build();
+      return { accepted: ["to@example.test", "secret@example.test"], rejected: ["cc@example.test"], messageId: message.messageId() };
+    },
+    close() {},
+  }));
+  const draft = { from: { address: "sender@example.org" }, to: [{ address: "to@example.test" }],
+    cc: [{ address: "cc@example.test" }], bcc: [{ address: "secret@example.test" }],
+    subject: "测试", body: { type: "text" as const, content: "Body" },
+    attachments: [{ name: "file.bin", mimeType: "application/octet-stream", data: Uint8Array.of(0, 4, 255) }] };
+  const thread = { inReplyTo: "<parent@example.test>", references: ["<root@example.test>", "<parent@example.test>"] };
+  const { warnings, sent } = await sendSmtp({ host: "smtp.example.org", port: 465, user: draft.from.address, security: "tls" },
+    { kind: "imap", auth_type: "password", imap: "fixture", smtp_auth_type: "password", smtp: "fixture", smtpVersion: 1 }, draft, thread);
+  transport.mock.restore();
+  assert.equal(warnings?.[0].code, "PARTIAL_FAILURE");
+  const copy = await mime(draft, { ...thread, sent });
+  assert.doesNotMatch(wire.toString(), /secret@example.test|^Bcc:/im);
+  assert.match(copy.toString(), /^Bcc: secret@example.test/im);
+  const headers = async (raw: Buffer) => Object.fromEntries((await parseMime(raw)).headers.map(({ key, value }) => [key, value]));
+  assert.deepEqual(await headers(copy), { ...await headers(wire), bcc: "secret@example.test" });
+  const body = (raw: Buffer) => raw.subarray(raw.indexOf("\r\n\r\n") + 4);
+  assert.deepEqual(body(copy), body(wire));
+});
+
 test("Gmail sends reviewed MIME without consuming concurrent draft edits", async () => {
   const account = { id: crypto.randomUUID(), address: "sender@example.test", settings: accountSettings() } as AccountRecord;
   const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
@@ -573,6 +622,52 @@ test("Gmail sends reviewed MIME without consuming concurrent draft edits", async
   assert.equal(outcome.retainsSource, true);
   assert.equal(message.id, "newer");
   assert.deepEqual(sent, [{ raw, threadId: "thread" }]);
+});
+
+test("Gmail rechecks the final draft sender and recipients after send-time overrides", async () => {
+  const account = { id: crypto.randomUUID(), address: "owner@example.test", settings: accountSettings({ aliases: ["alias@example.test"] }) } as AccountRecord;
+  const refs = new References(Buffer.alloc(32, 6).toString("base64url"));
+  const ref = refs.parse(refs.id(account.id, "message", "draft"), "message");
+  const provider = new Gmail({ account, refs }, "fixture");
+  let raw = "";
+  const sent: string[] = [];
+  Object.defineProperty(provider, "api", { value: {
+    messages: {
+      get: async () => ({ data: { id: "draft", labelIds: ["DRAFT"] } }),
+      send: async ({ requestBody }: { requestBody: { raw: string } }) => {
+        sent.push(requestBody.raw);
+        return { data: { id: "sent" } };
+      },
+    },
+    drafts: {
+      list: async () => ({ data: { drafts: [{ id: "d", message: { id: "draft" } }] } }),
+      get: async () => ({ data: { message: { id: "draft", raw } } }),
+    },
+  } });
+  for (const from of ["outsider@example.test", "owner@example.test, outsider@example.test", "owner@example.test\r\nFrom: outsider@example.test"]) {
+    raw = Buffer.from(`From: ${from}\r\nTo: old@example.test\r\n\r\nOld`).toString("base64url");
+    await assert.rejects(provider.write({ action: "message_send", message: ref }), { code: "PERMISSION_DENIED" });
+  }
+  const withSender = (sender: string) => Buffer.from(`From: owner@example.test\r\nSender: ${sender}\r\nTo: old@example.test\r\n\r\nOld`).toString("base64url");
+  raw = withSender("Team <alias@example.test>");
+  await provider.draftSnapshot(ref);
+  raw = withSender("other@example.test");
+  await assert.rejects(provider.write({ action: "message_send", message: ref }), { code: "PERMISSION_DENIED" });
+  raw = Buffer.from("From: owner@example.test, second@example.test\r\nSender: other@example.test\r\nTo: old@example.test\r\n\r\nOld").toString("base64url");
+  const content = { from: { address: "alias@example.test", name: "Team" }, to: [], cc: [{ address: "new@example.test" }],
+    bcc: [{ address: "private@example.test" }], subject: "Updated", body: { type: "text" as const, content: "New" } };
+  await assert.rejects(provider.draftSnapshot(ref, undefined, { ...content, to: [], cc: [], bcc: [] }), { code: "INVALID_ARGUMENT" });
+  const snapshot = await provider.draftSnapshot(ref, undefined, content);
+  assert.deepEqual(snapshot.message.from, content.from);
+  assert.equal(sent.length, 0);
+  await snapshot.send();
+  const outgoing = await parseMime(Buffer.from(sent[0], "base64url"));
+  assert.deepEqual(outgoing.from, content.from);
+  assert.equal(outgoing.sender, undefined);
+  assert.equal(outgoing.to?.length ?? 0, 0);
+  assert.equal(outgoing.cc?.[0].address, "new@example.test");
+  assert.equal(outgoing.bcc?.[0].address, "private@example.test");
+  assert.equal(outgoing.text?.trim(), "New");
 });
 
 test("Outlook replies and forwards through the original message without creating drafts on retry", async () => {
@@ -671,6 +766,292 @@ test("Outlook preserves unread and conversation restrictions in query results", 
   await assert.rejects(provider.listMessages({ filter: { relation: "thread" }, related, limit: 5 }), { code: "UNSUPPORTED_FILTER" });
 });
 
+test("editing metadata preserves both alternatives while replacing the body discards both old versions", async () => {
+  const original = await parseMime(Buffer.from([
+    "MIME-Version: 1.0", 'Content-Type: multipart/alternative; boundary="separate"', "",
+    "--separate", "Content-Type: text/plain; charset=utf-8", "", "Plain version only",
+    "--separate", "Content-Type: text/html; charset=utf-8", "", "<p>HTML version only</p>", "--separate--", "",
+  ].join("\r\n")));
+  const current = { id: "msg", account_id: "account", folder_ids: [], subject: "Original", is_draft: false, to: [], cc: [] };
+  const changed = await parseMime(await mime(editedDraft(current, original, { subject: "Revised" })));
+  assert.equal(changed.subject, "Revised");
+  assert.equal(changed.text?.trim(), "Plain version only");
+  assert.equal(changed.html?.trim(), "<p>HTML version only</p>");
+  for (const type of ["text", "html"] as const) {
+    const next = await parseMime(await mime(editedDraft(current, original, { body: { type, content: "Replacement" } })));
+    assert.equal(next[type]?.trim(), "Replacement");
+    assert.equal(next[type === "text" ? "html" : "text"], undefined);
+  }
+});
+
+test("body display prefers visible content without merging independent alternatives", () => {
+  const html = "<p>Rich &amp; visible</p><script>hidden</script>";
+  for (const text of ["", " \t\r\n", "\u200b", " \u200f\u2060 "]) {
+    assert.deepEqual(presentBody(text, html, "text"), { type: "text", content: "Rich & visible" });
+  }
+  for (const blank of ["", " \n", "<p>&nbsp;<br></p>", "<p>&rlm;&#x2060;</p>", "<script>hidden</script>"]) {
+    assert.deepEqual(presentBody("Plain <text>", blank, "html"), { type: "text", content: "Plain <text>" });
+  }
+  assert.deepEqual(presentBody("Plain", html, "text"), { type: "text", content: "Plain" });
+  const visible = "👩‍💻 \u200fTicket eXb32";
+  assert.equal(presentBody(visible, html, "text").content, visible);
+  assert.equal(presentBody("", "<h2>" + visible + "</h2>", "text").content, visible);
+  assert.deepEqual(presentBody("Plain", html, "html"), { type: "html", content: "<p>Rich &amp; visible</p>" });
+  assert.deepEqual(presentBody("", "", "text"), { type: "text", content: "" });
+  assert.deepEqual(presentBody("", "", "html"), { type: "html", content: "" });
+});
+
+test("empty structural markup cannot supply body text or approval markers", () => {
+  for (const content of ["<blockquote><br></blockquote>", "<ul><li> </li></ul>", "<ol><li>&nbsp;</li></ol>",
+    "<table><tr><th></th><td>&nbsp;</td></tr><tr><td><br></td><td>&#8203;</td></tr></table>",
+    "<blockquote><ol><li><s>&#8203;</s></li></ol></blockquote>", "<ol><li><script>hidden</script></li></ol>"]) {
+    assert.deepEqual(presentBody("Plain text", content, "html"), { type: "text", content: "Plain text" });
+    assert.equal(presentBody(undefined, content, "text").content, "");
+    assert.equal(reviewBody({ type: "html", content }), "");
+  }
+  for (const value of ["&gt;", "*", "1.", "A", "<img alt='Photo' src='cid:photo'>"]) {
+    const content = "<blockquote>" + value + "</blockquote>";
+    assert.equal(presentBody("Other", content, "html").type, "html");
+    assert.ok(reviewBody({ type: "html", content }).length);
+  }
+});
+
+test("metadata edits retain an empty text or HTML part without a calendar", async () => {
+  const current = { subject: "Message", to: [], cc: [] };
+  for (const [text, html] of [["Plain", ""], ["", "<p>Rich</p>"], ["", ""]]) {
+    let message = await parseMime(Buffer.from([
+      "MIME-Version: 1.0", "Content-Type: multipart/alternative; boundary=a", "",
+      "--a", "Content-Type: text/plain", "", text,
+      "--a", "Content-Type: text/html", "", html, "--a--", "",
+    ].join("\r\n")));
+    for (const subject of ["First", "Second"]) {
+      const bytes = await mime(editedDraft(current, message, { subject }));
+      assert.match(bytes.toString(), /Content-Type: multipart\/alternative/i);
+      message = await parseMime(bytes);
+      assert.equal(message.text?.trim(), text);
+      assert.equal(message.html?.trim(), html);
+    }
+  }
+  const onlyFile = await parseMime(Buffer.from([
+    "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=m", "",
+    "--m", "Content-Type: text/plain", "", "Visible",
+    "--m", "Content-Type: text/html", "Content-Disposition: attachment; filename=blank.html", "", "", "--m--", "",
+  ].join("\r\n")));
+  assert.equal(onlyFile.html, undefined);
+  assert.equal(onlyFile.attachments[0].filename, "blank.html");
+});
+
+test("repeated edits keep calendar alternatives separate from .ics files and inline images", async () => {
+  const current = { subject: "Meeting", to: [], cc: [] };
+  const original = await parseMime(Buffer.from([
+    "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=outer", "",
+    "--outer", "Content-Type: multipart/alternative; boundary=inner", "",
+    "--inner", "Content-Type: text/plain", "", "Plain",
+    "--inner", "Content-Type: multipart/related; boundary=related", "",
+    "--related", "Content-Type: text/html", "", '<p>HTML<img src="cid:pic@example.test"></p>',
+    "--related", "Content-Type: image/png", "Content-ID: <pic@example.test>", "Content-Transfer-Encoding: base64",
+    "Content-Disposition: inline; filename=pic.png", "", "ABX1", "--related--",
+    "--inner", 'Content-Type: text/calendar; name=reply.ics; method="reply"; charset=utf-8', "",
+    "BEGIN:VCALENDAR", "METHOD:REPLY", "SUMMARY:例会", "END:VCALENDAR", "--inner--",
+    "--outer", "Content-Type: text/calendar; method=PUBLISH; name=event.ics", "",
+    "BEGIN:VCALENDAR", "METHOD:PUBLISH", "END:VCALENDAR",
+    "--outer", "Content-Type: application/ics; method=CANCEL", "Content-Disposition: attachment; filename=file.ics", "",
+    "BEGIN:VCALENDAR", "METHOD:CANCEL", "END:VCALENDAR", "--outer--", "",
+  ].join("\r\n")));
+  let parsed = original;
+  for (const subject of ["First edit", "Second edit"]) {
+    const bytes = await mime(editedDraft(current, parsed, { subject }));
+    parsed = await parseMime(bytes);
+    assert.equal(parsed.subject, subject);
+    assert.equal(parsed.text?.trim(), "Plain");
+    assert.match(parsed.html!, /<p>HTML<img src="cid:pic@example.test"/);
+    assert.equal(parsed.attachments.length, 4);
+    assert.deepEqual([...parsed.calendarAlternatives ?? []].map(file => file.filename), ["reply.ics"]);
+    for (const [name, method, disposition] of [["reply.ics", "REPLY", "inline"], ["event.ics", "PUBLISH", "attachment"],
+      ["file.ics", "CANCEL", "attachment"]]) {
+      const part = parsed.attachments.find(file => file.filename === name)!;
+      assert.equal(part.method, method);
+      assert.equal(part.disposition, disposition);
+      const before = original.attachments.find(file => file.filename === name)!;
+      assert.deepEqual(part.content, before.content);
+    }
+    const image = parsed.attachments.find(file => file.filename === "pic.png")!;
+    assert.equal(image.contentId, "<pic@example.test>");
+    assert.equal(image.related, true);
+    assert.deepEqual([...new Uint8Array(image.content as ArrayBuffer)], [0, 21, 245]);
+  }
+  const changed = await parseMime(await mime(editedDraft(current, parsed, { body: { type: "text", content: "New" } })));
+  assert.equal(changed.text?.trim(), "New");
+  assert.equal(changed.html, undefined);
+  assert.equal(changed.attachments.length, 4);
+  assert.equal(changed.calendarAlternatives?.size, 1);
+  const cleared = await parseMime(await mime(editedDraft(current, parsed, { attachments: [] })));
+  assert.equal(cleared.attachments.length, 1);
+  assert.equal(cleared.calendarAlternatives?.size, 1);
+  assert.equal(cleared.text?.trim(), "Plain");
+  assert.doesNotMatch(cleared.html!, /cid:/);
+});
+
+test("MIME delimiter padding is limited to spaces and tabs after a complete marker", () => {
+  for (const nl of ["\r\n", "\n"]) {
+    const message = (...lines: string[]) => Buffer.from(["Content-Type: multipart/mixed; boundary=b", "", ...lines].join(nl));
+    const payload = ["Content-Type: application/octet-stream", "", "text", " --b", "x--b", "--bX", "--b--X",
+      "--b---", "--b \t--", "--b\tX", "--b--\tX", "--b\rX", "--b\v", "--b--\f", "end"];
+    const expected = Buffer.from(payload.join(nl));
+    for (const close of ["--b--", "--b-- \t", "--b-- \t" + nl + "epilogue"]) {
+      assert.deepEqual(wireParts(message("preamble", "--b \t", ...payload, close), "b", 1), [expected]);
+    }
+    for (const bad of ["--b--suffix", "--b --", "--b--\r", "--b--\v", "--b--\t x"]) {
+      assert.equal(wireParts(message("--b", ...payload, bad), "b", 1), undefined);
+    }
+    assert.equal(wireParts(message("--b", ...payload, "--b--"), "b", 2), undefined);
+    assert.equal(wireParts(message("--b \t", ...payload, "--b--"), "b ", 1), undefined);
+  }
+});
+
+test("attachment edits preserve headerless mixed children without accepting headerless messages", async () => {
+  const current = { subject: "Outer" } as Parameters<typeof storedEditMime>[0];
+  const extra = { name: "new.bin", mimeType: "application/octet-stream", data: Buffer.from([0, 255, 10, 13]) };
+  for (const nl of ["\r\n", "\n"]) {
+    const invalid = Buffer.from(nl + "Subject: body" + nl + nl + "text");
+    assert.throws(() => envelope(invalid), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(attachMimeFiles(invalid, [extra]), { code: "INVALID_ARGUMENT" });
+    for (const pad of ["", " \t"]) for (const old of [false, true]) {
+      const marker = "--b" + pad;
+      for (const text of [undefined, "", "text", "Subject: body" + nl + nl + "next", nl + "  spaced\t" + nl]) {
+        const part = text === undefined ? "" : nl + text;
+        const raw = Buffer.from(["Subject: Outer", "X-Mail: keep", "Content-Type: multipart/mixed; boundary=b", "",
+          marker, part, ...(old ? [marker, "Content-Disposition: attachment; filename=old.bin", "", "old"] : []),
+          "--b--" + pad, ""].join(nl));
+        const original = await parseMime(raw);
+        assert.equal(original.attachments.length, Number(old));
+        for (const attachments of [[], [extra]]) {
+          const result = await storedEditMime(current, original, { attachments }, "draft");
+          const parsed = await parseMime(result);
+          assert.equal(parsed.subject, "Outer");
+          assert.ok(result.includes("X-Mail: keep"));
+          assert.equal(parsed.attachments.length, attachments.length);
+          if (!attachments.length) {
+            // PostalMime can add a final LF to its top-level text view.
+            // The bytes after the actual header separator must stay exact.
+            assert.deepEqual(envelope(result).body, Buffer.from(text ?? ""));
+            assert.ok(result.includes("Content-Type: text/plain"));
+          } else {
+            assert.equal(parsed.text, original.text);
+            const boundary = /boundary="([^"]+)"/.exec(result.toString("latin1"))![1];
+            assert.deepEqual(wireParts(result, boundary, 2)?.[0], Buffer.from(part));
+            assert.equal(parsed.attachments[0].filename, extra.name);
+            assert.deepEqual(Buffer.from(parsed.attachments[0].content as ArrayBuffer), extra.data);
+          }
+        }
+      }
+    }
+  }
+});
+
+test("a MIME child may end after the headers, including a zero-byte binary attachment", async () => {
+  const current = { subject: "Outer" } as Parameters<typeof storedEditMime>[0];
+  const extra = { name: "new.bin", mimeType: "application/octet-stream", data: Buffer.from([42]) };
+  for (const nl of ["\r\n", "\n"]) {
+    const note = "Content-Type: text/plain;" + nl + " charset=UTF-8";
+    const file = ["Content-Type: application/octet-stream", "Content-Disposition: attachment; filename=zero.bin",
+      "Content-Transfer-Encoding: binary"].join(nl);
+    for (const value of [note, note + nl, file, file + nl]) {
+      assert.throws(() => envelope(Buffer.from(value)), { code: "INVALID_ARGUMENT" });
+      assert.equal(partEnvelope(Buffer.from(value)).body.length, 0);
+    }
+    assert.throws(() => partEnvelope(Buffer.from("malformed header")), { code: "INVALID_ARGUMENT" });
+    for (const suffix of ["", nl, nl + nl]) for (const fileSuffix of ["", nl, nl + nl]) {
+      const raw = Buffer.from(["Subject: Outer", "Content-Type: multipart/mixed; boundary=b", "", "--b \t",
+        note + suffix, "--b", file + fileSuffix, "--b--\t"].join(nl));
+      const original = await parseMime(raw);
+      const cleared = await storedEditMime(current, original, { attachments: [] }, "draft");
+      assert.ok(cleared.includes(note));
+      assert.equal(envelope(cleared).body.length, 0);
+      assert.equal((await parseMime(cleared)).attachments.length, 0);
+      const replacement = await storedEditMime(current, original, { attachments: [extra] }, "draft");
+      const boundary = /boundary="([^"]+)"/.exec(replacement.toString("latin1"))![1];
+      assert.deepEqual(wireParts(replacement, boundary, 2)?.[0], Buffer.from(note + suffix));
+      assert.equal((await parseMime(replacement)).attachments[0].filename, extra.name);
+      const changed = await storedEditMime(current, original, { body: { type: "text", content: "Changed" } }, "draft");
+      for (const mail of [original, await parseMime(changed), await parseMime(await attachMimeFiles(raw, [extra]))]) {
+        assert.equal(mail.attachments[0].filename, "zero.bin");
+        assert.equal(Buffer.from(mail.attachments[0].content as ArrayBuffer).length, 0);
+      }
+    }
+  }
+});
+
+test("binary MIME leaves keep their wire body at the root and inside padded multiparts", async () => {
+  const current = { subject: "Old" } as Parameters<typeof storedEditMime>[0];
+  const files = [{ name: "extra.txt", mimeType: "text/plain", data: Buffer.from("added") }];
+  for (const nl of ["\r\n", "\n"]) for (const depth of [0, 1, 2]) {
+    const headers = ["Content-Type: application/octet-stream", "Content-Disposition: attachment; filename=old.bin",
+      "Content-Description: preserved", "Content-Transfer-Encoding: binary", "", ""].join(nl);
+    for (const pad of depth ? ["", " ", "\t", " \t  "] : [""]) for (const tail of ["", "\r", "\r\r", "\r\n", "\n", "\n\r", "\0"]) {
+      const bytes = Buffer.concat([Buffer.from([0, 255, 10, 13, 10, 129, 10, 65]), Buffer.from(tail)]);
+      const part = Buffer.concat([Buffer.from(headers), bytes]);
+      let raw = part;
+      for (let level = 0; level < depth; level++) {
+        const boundary = "part-" + level;
+        const open = "--" + boundary + pad;
+        raw = Buffer.concat([Buffer.from(["Content-Type: multipart/mixed; boundary=" + boundary, "",
+          open, "Content-Type: text/plain", "", "Old", open, ""].join(nl)), raw,
+        Buffer.from(nl + "--" + boundary + "--" + pad + nl)]);
+      }
+      raw = Buffer.concat([Buffer.from(["Subject: Old", "From: sender@example.test", ""].join(nl)), raw]);
+      const original = await parseMime(raw);
+      const edited = await storedEditMime(current, original, { body: { type: "text", content: "New" } }, "draft");
+      const appended = await attachMimeFiles(raw, files);
+      const label = JSON.stringify({ nl, depth, pad, tail });
+      assert.equal(edited.toString("latin1").split("From: sender@example.test").length, 2, label);
+      for (const [wire, parsed] of [[raw, original], [edited, await parseMime(edited)], [appended, await parseMime(appended)]] as const) {
+        assert.ok(wire.includes(part), label);
+        assert.deepEqual(Buffer.from(parsed.attachments[0].content as ArrayBuffer), bytes, label);
+      }
+    }
+  }
+});
+
+test("editing one field preserves untouched MIME entities and appending files keeps independent originals", async () => {
+  const current = { subject: "Old" } as Parameters<typeof storedEditMime>[0];
+  const html = '<article style="letter-spacing:3px">Original <em>HTML</em></article>';
+  const body = ["Content-Type: multipart/alternative; boundary=inner", "", "--inner", "Content-Type: text/html", "", html,
+    "--inner", "Content-Type: text/calendar; method=REQUEST", "", "BEGIN:VCALENDAR", "METHOD:REQUEST", "END:VCALENDAR", "--inner--"].join("\r\n");
+  const file = ["Content-Type: application/octet-stream", "Content-ID: <custom@example.test>", "X-File: 42",
+    "Content-Disposition: attachment; filename=old.bin", "Content-Transfer-Encoding: base64", "", "AQID"].join("\r\n");
+  const bytes = Buffer.from(["From: Alice <alice@example.test>", "Bcc: blind@example.test", "Subject: Old", "X-Example: one",
+    "  two", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=outer", "", "--outer", body, "--outer", file, "--outer--", ""].join("\r\n"));
+  const original = await parseMime(bytes);
+  const changed = await storedEditMime(current, original, { subject: "新主题" }, "draft");
+  assert.equal((await parseMime(changed)).subject, "新主题");
+  assert.ok(changed.includes("X-Example: one\r\n  two"));
+  assert.deepEqual(envelope(changed).body, envelope(bytes).body);
+  const note = await storedEditMime(current, original, { body: { type: "text", content: "Changed" } }, "draft");
+  assert.ok(note.includes(file));
+  assert.equal((await parseMime(note)).calendarAlternatives?.size, 1);
+  const files = [{ name: "new.txt", mimeType: "text/plain", data: Buffer.from("added") }];
+  for (const attachments of [[], files]) {
+    const edited = await storedEditMime(current, original, { attachments }, "received");
+    assert.ok(edited.includes(html));
+    assert.ok(edited.includes("Content-Type: text/calendar; method=REQUEST"));
+    assert.equal(edited.includes("old.bin"), false);
+    const parsed = await parseMime(edited);
+    assert.equal(parsed.calendarAlternatives?.size, 1);
+    assert.equal(parsed.attachments.length, 1 + attachments.length);
+  }
+  const appended = await attachMimeFiles(bytes, files);
+  assert.ok(appended.includes(file));
+  assert.ok(appended.includes(body));
+  assert.equal((await parseMime(appended)).attachments.length, 3);
+  const copy = smtpCopy(appended, "<fresh@example.test>", new Date(0));
+  const data = withoutBcc(copy);
+  assert.ok(copy.includes("Bcc: blind@example.test"));
+  assert.ok(!data.includes("blind@example.test"));
+  assert.deepEqual(envelope(copy).body, envelope(data).body);
+  assert.equal((await parseMime(data)).messageId, "<fresh@example.test>");
+});
+
 test("Nodemailer and PostalMime preserve recipients, Unicode, bytes and AI provenance", async () => {
   const source = await mime({
     from: { name: "AI Assistant", address: "assistant@ai.invalid" }, to: [{ address: "receiver@example.test" }],
@@ -704,7 +1085,23 @@ test("HTML output drops remote loads and active content", () => {
   assert.equal(cut("A😀Z", 2, breaks.offset).content, "😀");
 });
 
-test("HTML output preserves strikethrough, table spans and escaped image descriptions", () => {
+test("draft review describes only images in the outgoing HTML and never displays the image address", async () => {
+  const original = await parseMime(Buffer.from(["MIME-Version: 1.0", "Content-Type: text/html; charset=utf-8", "",
+    '<img src="https://example.test/plan.png"><img src="cid:photo@test" alt="&#8203;">',
+    '<img src="https://example.test/logo.png" alt="Company logo">'].join("\r\n")));
+  assert.equal(draftBodyReview(original, { raw: true }).body.content, "[image][inline image]Company logo");
+  assert.equal(draftBodyReview(original).body.content, "Company logo");
+  assert.equal(reviewBody({ type: "html", content: original.html! }), "Company logo");
+  assert.doesNotMatch(cleanHtml(original.html!), /https:|cid:|\[image\]/);
+});
+
+test("approval HTML keeps native structure without navigation, external resources or scripts", () => {
+  const preview = approvalHtml('<ol start="7"><li><del>Old</del> 10<sup>4</sup></li></ol><a href="https://example.test/">Link</a>');
+  assert.match(preview, /<ol start="7">.*<del>Old<\/del>.*<sup>4<\/sup>/);
+  assert.ok(preview.includes("https://example.test/"));
+  assert.doesNotMatch(preview, /href|<a /);
+  assert.equal(cleanHtml('<p style="text-decoration:LINE-THROUGH;background:url(https://example.test/pixel);position:fixed">Notice</p>'),
+    '<p style="text-decoration:LINE-THROUGH">Notice</p>');
   const source = '<table><tr><th colspan="2"><s>Old</s> <del>Price</del></th></tr>'
     + '<tr><td rowspan="2"><strike>Was</strike></td><td><img src="https://example.test/pixel" '
     + 'srcset="https://example.test/pixel2" onerror="alert(1)" alt="Receipt &lt;tag&gt; &amp; total"></td></tr></table>';

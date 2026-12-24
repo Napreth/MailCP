@@ -242,6 +242,7 @@ export function layout(view: BrowserView, title: string, body: Markup, page: "fo
     .approval-subject { margin: 0; font-size: 1rem; line-height: 1.32; overflow-wrap: anywhere; }
     .approval-entry:has(.approval-fields, .approval-mail-body) .approval-subject { font-size: 1.19rem; }
     .approval-subject + .approval-fields { margin-top: .65rem; }
+    .approval-html { width: 100%; height: 16rem; border: 1px solid var(--line); background: white; }
     .approval-mail-body { line-height: 1.62; white-space: pre-wrap; overflow-wrap: anywhere; }
     .approval-entry > * + .approval-mail-body { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--line); }
     .approval-more { padding: .7rem var(--approval-inset); border-top: 1px solid var(--line); color: var(--muted); font-size: .86rem; }

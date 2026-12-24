@@ -43,8 +43,8 @@ export function intersectRecipientPolicies(first?: RecipientAllowlist, second?: 
 
 export function requireRecipients(account: AccountRecord, policy: RecipientAllowlist | undefined,
   mail: { from?: Address; to?: Address[]; cc?: Address[]; bcc?: Address[] }) {
-  if (!policy) return;
   const from = senderAddress(account, mail.from).address.toLowerCase();
+  if (!policy) return;
   const allowed = new Set("recipients" in policy ? policy.recipients : policy.senders[from] ?? []);
   const recipients = [...mail.to ?? [], ...mail.cc ?? [], ...mail.bcc ?? []];
   if (!recipients.length || recipients.some(recipient => {

@@ -6,7 +6,7 @@ import { MailcpError, publicError } from "../domain/errors.ts";
 import { adminApiPath, adminOrigin, allReadOnlyMcpPath, mcpPath, mcpResource, type McpPath, type ResourceEnv } from "../env.ts";
 import { mcp } from "../mcp/server.ts";
 import { Accounts } from "../storage/accounts.ts";
-import { cleanDownloads } from "../storage/resources.ts";
+import { cleanDownloads, uploadFile } from "../storage/resources.ts";
 import { Context } from "../services/context.ts";
 import { maintain } from "../workflows/maintenance.ts";
 export { MailcpWorkflow } from "../workflows/workflow.ts";
@@ -30,6 +30,10 @@ function resourceServer(env: ResourceEnv, path: McpPath) {
           await accounts.limit(`grant:${result.userId}:${result.grantId}`, 180);
           await accounts.limit(`user:${result.userId}`, 300);
           const context = new Context(bindings, result, traceId);
+          if (new URL(request.url).pathname === path + "/files") {
+            if (result.oauthConnectionPending) throw new MailcpError("UNAUTHENTICATED", "Finish the MCP connection before uploading files.");
+            return await uploadFile(context, request);
+          }
           if (result.oauthConnectionPending) {
             if (!clientId) throw new MailcpError("UNAUTHENTICATED", "The authorization is invalid.");
             const connect = () => connectClientGrant(bindings, props, clientId, execution.auth.audience, execution);
@@ -38,7 +42,8 @@ function resourceServer(env: ResourceEnv, path: McpPath) {
           return mcp(context, request, execution, allReadOnlyHints);
         } catch (error) {
           const result = publicError(error, traceId);
-          const status = result.code === "UNAUTHENTICATED" ? 401 : result.code === "PERMISSION_DENIED" ? 403 : result.code === "RATE_LIMITED" ? 429 : 503;
+          const status = result.code === "UNAUTHENTICATED" ? 401 : result.code === "PERMISSION_DENIED" ? 403 : result.code === "RATE_LIMITED" ? 429
+            : result.code === "INVALID_ARGUMENT" ? 400 : result.code === "PAYLOAD_TOO_LARGE" ? 413 : 503;
           return Response.json(result, { status, headers: result.retry_after ? { "retry-after": String(result.retry_after) } : undefined });
         }
       },
@@ -70,8 +75,8 @@ export default {
     if (host !== publicOrigin) return new Response("Unknown host.", { status: 404 });
     if (pathname === "/healthz" && request.method === "GET") return Response.json({ status: "ok" });
     const metadata = "/.well-known/oauth-protected-resource";
-    const path = pathname === allReadOnlyMcpPath || pathname === metadata + allReadOnlyMcpPath ? allReadOnlyMcpPath : mcpPath;
-    if (pathname !== path && pathname !== metadata && pathname !== metadata + path) {
+    const path = pathname === allReadOnlyMcpPath || pathname === allReadOnlyMcpPath + "/files" || pathname === metadata + allReadOnlyMcpPath ? allReadOnlyMcpPath : mcpPath;
+    if (pathname !== path && pathname !== path + "/files" && pathname !== metadata && pathname !== metadata + path) {
       return authorizationServer(env).fetch(request, env, execution);
     }
     const origin = request.headers.get("origin");

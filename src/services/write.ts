@@ -4,8 +4,8 @@ import { DispatchCancelled, DispatchCheckUnavailable, MailcpError, invalid, miss
 import type { BatchOptions, Input, Selector } from "../domain/input.ts";
 import type { FolderRole, Message } from "../domain/model.ts";
 import {
-  type Binary, type CheckAttachmentSources, type CheckDraftFolder, type ClassificationChange, type Destination, type DirectoryChange, type Draft, type MailMutation, type MailProvider,
-  type MutationResult, native,
+  type Binary, type FileIdentity, type CheckAppendFolder, type CheckAttachmentSources, type CheckReplacement, type ClassificationChange, type Destination, type DirectoryChange, type Draft,
+  type DraftMimeReview, type DraftSenderName, type DraftSnapshot, type MailMutation, type MailProvider, type MutationResult, type SendContent, native,
 } from "../domain/provider.ts";
 import type { Ref } from "../domain/references.ts";
 import { requireRecipients } from "../domain/recipient-policy.ts";
@@ -15,9 +15,10 @@ import { cut, shorten } from "../domain/text.ts";
 import { nativeCapability, requireMessageChanges, requireTagType, requireUpstreamScopes } from "../providers/capabilities.ts";
 import { imapFolderLookup, supportsQueryRole } from "../providers/folder-roles.ts";
 import { gmailFolderName, gmailInsertLabel, gmailMoveLabels, requireGmailCategories, requireGmailMoveSource, requireGmailRestore } from "../providers/gmail.ts";
-import { aiFrom, checkSize, maxBinary, mime, presentBody, quoteMessage, recipientCheck, relatedDraft, requireReplyHeader } from "../providers/mime.ts";
+import { aiFrom, approvalHtml, attachMimeFiles, checkSize, cleanHtml, fileIdentity, fileMetadata, maxBinary, mime, presentBody, quoteMessage, recipientCheck, relatedDraft, requireReplyHeader, reviewBody } from "../providers/mime.ts";
 import { maxOutlookAttachments, maxOutlookForwardBody, requireCategoryUpdate, requireOutlookPhysicalFolder } from "../providers/outlook.ts";
-import { loadForwardMime, storeForwardMime, temporaryBucket, type ForwardResource } from "../storage/resources.ts";
+import { loadUpload, registeredUpload, uploadRegistrations, loadForwardMime, storeForwardMime, temporaryBucket, type ForwardResource } from "../storage/resources.ts";
+import { mimeInput, mimeReview, mimePreview, type UploadRows } from "./mime-input.ts";
 import type { Context } from "./context.ts";
 import { mailboxMoveSource, mailboxMoveSourceScopes, moveBetweenMailboxes, requireMailboxDestination,
   requireMailboxMoveSource, requireMailboxMoveSourceSupport, requireMoveFolders, type MoveDestination } from "./mailbox-move.ts";
@@ -43,8 +44,10 @@ export interface Plan {
   operation: Operation;
   accountVersions: Record<string, number>;
   permissionRevision: number;
+  senderNamePriority?: "request";
   senderNames?: Record<string, string | null>;
-  draftSenderNames?: Record<number, string | null>;
+  draftFrom?: Record<string, AddressInput>;
+  draftSenderNames?: Record<number, DraftSenderName>;
   smtpVersions?: Record<number, number>;
   selectionId?: string;
   snapshots?: Record<string, string>;
@@ -61,6 +64,21 @@ export function requirePermissionRevision(plan: Plan, revision: number) {
 
 type AddressInput = NonNullable<Input<"message_create">["items"][number]["to"]>[number];
 type AttachmentInput = NonNullable<Input<"message_create">["items"][number]["attachments"]>[number];
+
+function composeItem(op: Operation, index: number) {
+  return op.tool === "message_create" || op.tool === "message_reply" || op.tool === "message_forward" ? op.args.items[index]
+    : op.tool === "message_update" ? op.args.content : undefined;
+}
+
+function fileLabels(files: FileIdentity[]) {
+  return files.map(file => file.name + " · SHA-256 " + file.digest.slice(0, 16));
+}
+
+function fileSnapshot(ctx: Context, files: FileIdentity[], source?: string) {
+  const identities = files.map(file => [file.name, file.mimeType, file.digest]);
+  return ctx.refs.hash("mime-files", source ? [source, identities] : identities);
+}
+
 type DestinationInput = Input<"message_move">["destination"];
 type ComposeInput = {
   from?: AddressInput;
@@ -71,10 +89,30 @@ type ComposeInput = {
   body?: Draft["body"];
   attachments?: AttachmentInput[];
 };
+
+function outgoingFrom(account: AccountRecord, requested?: AddressInput) {
+  const from = senderAddress(account, requested);
+  return requested?.name ? { ...from, name: requested.name } : from;
+}
+
+function sendContent(account: AccountRecord, content?: SendContent) {
+  return content?.from ? { ...content, from: outgoingFrom(account, content.from) } : content;
+}
+
+function composeHeaders(account: AccountRecord, item: ComposeInput & { action: "insert" | "draft" | "send" }, draftFrom?: AddressInput) {
+  const { from, to, cc, bcc } = item;
+  if (item.action === "insert") return { from: from ?? aiFrom, to: to ?? [{ address: account.address }], cc, bcc };
+  if (item.action === "draft") return { from: from ?? draftFrom ?? senderAddress(account), to, cc, bcc };
+  return { from: outgoingFrom(account, from), to, cc, bcc };
+}
+
 export interface Effect {
   account: string;
   senderMailbox?: string;
   senderName?: string;
+  senderHeader?: string;
+  authors?: string[];
+  mime?: boolean;
   to?: string[];
   cc?: string[];
   bcc?: string[];
@@ -82,12 +120,22 @@ export interface Effect {
   subject?: string;
   body_preview?: string;
   body_truncated?: boolean;
+  html_preview?: string;
+  html_markup?: string;
+  html_truncated?: boolean;
+  calendar_preview?: string;
   quote_preview?: string;
   quote_truncated?: boolean;
   attachments?: string[];
   original_attachments?: string[];
   draftFiles?: string[];
   originalFiles?: string[];
+}
+
+function htmlPreview(html?: string) {
+  if (html === undefined) return {};
+  const part = cut(html, 4000);
+  return { html_markup: part.content, html_truncated: part.truncated };
 }
 
 export function writeRequest<T extends WriteTool>(tool: T, input: Input<T>) {
@@ -97,6 +145,12 @@ export function writeRequest<T extends WriteTool>(tool: T, input: Input<T>) {
 
 export function operationSelector(operation: Operation): Selector | undefined {
   return "selector" in operation.args ? operation.args.selector as Selector : undefined;
+}
+
+export function editImageBody(operation: Operation) {
+  const edit = operation.tool === "message_update" ? operation.args.content : undefined;
+  return edit?.body?.type === "html" && edit.attachments === undefined && /<img(?=[\s/>])/i.test(edit.body.content)
+    ? edit.body : undefined;
 }
 
 export function isOutlookForwardSend(operation: Operation, index: number, account: AccountRecord) {
@@ -110,18 +164,35 @@ export function requireSmtpVersion(plan: Plan, index: number, ordinal: number, v
 }
 
 function usesDefaultSenderName(operation: Operation, index: number, provider: AccountRecord["provider"]) {
-  // Gmail sends the stored draft MIME with its original From header.
-  return !(operation.tool === "message_send" && provider === "gmail") && appScopes(operation, index).includes("mail.send");
+  if (operation.tool === "message_send") {
+    return operation.args.content?.from ? !operation.args.content.from.name : provider !== "gmail";
+  }
+  if (operation.tool === "message_create" && operation.args.items[index].mime) return false;
+  return (operation.tool === "message_create" || operation.tool === "message_reply" || operation.tool === "message_forward")
+    && operation.args.items[index].action === "send" && !operation.args.items[index].from?.name;
 }
 
 export function requireSendingName(plan: Plan, index: number, accountId: string, provider: AccountRecord["provider"],
   name?: string | null, dispatch?: { draftSenderName?: string | null }) {
   const op = plan.operation;
-  if (!usesDefaultSenderName(op, index, provider)) return;
-  const submittedDraft = op.tool === "message_send" ? plan.draftSenderNames?.[index] : undefined;
-  const requested = op.tool === "message_create" || op.tool === "message_reply" || op.tool === "message_forward"
-    ? op.args.items[index].from?.name : submittedDraft ?? undefined;
   const original = plan.senderNames?.[accountId];
+  // An older approval may have displayed the account name instead of the requested name.
+  // Retire this only after pre-marker plans can no longer be approved, dispatched or retried.
+  if (op.tool === "message_create" || op.tool === "message_reply" || op.tool === "message_forward") {
+    const item = op.args.items[index];
+    if ("mime" in item && item.mime) return;
+    if (item.action === "draft" && !item.from && plan.snapshots && !plan.draftFrom?.[accountId]) {
+      throw new MailcpError("CONFLICT", "The approved draft has no saved sender. Submit a new request.");
+    }
+    if (!plan.senderNamePriority && original && item.action === "send" && item.from?.name && original !== item.from.name) {
+      throw new MailcpError("CONFLICT", "The requested sender name differs from the previously reviewed name. Submit the operation again.");
+    }
+  }
+  if (!usesDefaultSenderName(op, index, provider)) return;
+  const baseline = op.tool === "message_send" && !op.args.content?.from ? plan.draftSenderNames?.[index] : undefined;
+  // The provider compares an envelope-only baseline if the MIME also lacks From.
+  const submittedDraft = baseline && typeof baseline === "object" ? undefined : baseline;
+  const requested = submittedDraft ?? undefined;
   let current = requested;
   if (submittedDraft !== undefined) {
     if (dispatch) {
@@ -145,7 +216,8 @@ function supplied<T>(value: T) {
 export function appScopes(op: Operation, index: number): Scope[] {
   switch (op.tool) {
     case "message_create": return [{ draft: "mail.create", send: "mail.send", insert: "mail.insert" }[op.args.items[index].action] as Scope];
-    case "message_update": return op.args.content ? ["mail.draft.edit"] : ["mail.modify"];
+    case "message_update": return op.args.replace_received ? ["mail.read", "mail.draft.edit", "mail.insert", "mail.move"]
+      : op.args.content ? ["mail.draft.edit"] : ["mail.modify"];
     case "message_send": return ["mail.send"];
     case "message_reply":
     case "message_forward": return [op.args.items[index].action === "send" ? "mail.send" : "mail.create", "mail.read"];
@@ -238,8 +310,8 @@ function requiredScopes(op: Operation, index: number) {
   const required = appScopes(op, index);
   const selector = operationSelector(op);
   if (selector && selector.type !== "ids"
-    || "items" in op.args && "attachments" in op.args.items[index] && op.args.items[index].attachments?.length
-    || op.tool === "message_update" && op.args.content?.attachments?.length) {
+    || "items" in op.args && "attachments" in op.args.items[index] && op.args.items[index].attachments?.some(file => file.source === "existing")
+    || op.tool === "message_update" && op.args.content?.attachments?.some(file => file.source === "existing")) {
     if (!required.includes("mail.read")) required.push("mail.read");
   }
   return required;
@@ -261,6 +333,7 @@ export async function requireOperation(ctx: Context, id: string, operation: Oper
 
 export class Writer {
   private readonly context: Context;
+  private readonly uploads = new WeakMap<Operation, NonNullable<UploadRows>>();
   private readonly submissionChecks = new WeakMap<Operation, Map<string, AccountRecord>>();
   constructor(context: Context) { this.context = context; }
 
@@ -420,6 +493,15 @@ export class Writer {
 
   validate(operation: Operation) {
     const selector = operationSelector(operation);
+    if (operation.tool === "message_create" || operation.tool === "message_update") {
+      const items = operation.tool === "message_create" ? operation.args.items : [operation.args.content];
+      for (const item of items) if (item?.mime) {
+        if (item.attachments?.length === 0) invalid("Omit attachments to retain the MIME files or provide files to append.");
+        if ([item.subject, item.body, item.from, item.to, item.cc, item.bcc].some(value => value !== undefined)) {
+          invalid("Choose either complete MIME or structured fields.");
+        }
+      }
+    }
     // Deferred targets skip translate() at submission. Validate reference types now,
     // then check account ownership for each actual target when it is known.
     const deferred = selector && selector.type !== "ids";
@@ -428,9 +510,10 @@ export class Writer {
       for (const id of operation.args.source_folder_ids ?? []) this.context.parse(id, "folder");
     }
     if (operation.tool === "message_update") {
+      if (operation.args.replace_received && !operation.args.content) invalid("Specify the content to replace on received messages.");
       if (!operation.args.set && !operation.args.labels && !operation.args.categories && !operation.args.content) invalid("Specify a message change.");
       if (operation.args.content && (selector?.type !== "ids" || operation.args.set || operation.args.labels || operation.args.categories)) {
-        invalid("Edit draft content separately using explicit draft IDs.");
+        invalid("Edit message content separately using explicit message IDs.");
       }
       if (operation.args.content) supplied(operation.args.content);
       if (operation.args.set) supplied(operation.args.set);
@@ -441,16 +524,45 @@ export class Writer {
         if (deferred) this.classifications(change);
       }
     }
+    if (operation.tool === "message_send" && operation.args.content) supplied(operation.args.content);
     if (operation.tool === "message_create") {
       const keys = operation.args.items.map(item => item.idempotency_key).filter(Boolean);
       if (new Set(keys).size !== keys.length) invalid("Each item idempotency key must be unique in the batch.");
       for (const item of operation.args.items) {
-        if (item.action === "insert") {
-          if (item.from || item.to || item.cc || item.bcc) invalid("A direct insert has a system sender and destination account.");
-        } else if (item.is_read !== undefined || item.destination) invalid("Direct-insert fields require the insert action.");
+        if (item.action !== "insert" && (item.is_read !== undefined || item.destination)) invalid("Direct-insert fields require the insert action.");
       }
     }
     if (operation.tool === "tag_update") for (const item of operation.args.items) if (item.name === undefined && item.color === undefined) invalid("Specify a name or color.");
+  }
+
+  private async checkUploads(operation: Operation, targets: readonly Pick<Target, "accountId" | "index">[]) {
+    const inputs = targets.flatMap(({ accountId, index }) => {
+      const item = composeItem(operation, index);
+      if (!item) return [];
+      const eml = "mime" in item && item.mime && "file_id" in item.mime ? item.mime.file_id : undefined;
+      const files = item.attachments?.filter(file => file.source === "upload").map(file => file.file_id) ?? [];
+      return eml || files.length ? [{ accountId, eml, files }] : [];
+    });
+    if (!inputs.length) return;
+    const rows = await uploadRegistrations(this.context, inputs.flatMap(({ eml, files }) => eml ? [eml, ...files] : files));
+    for (const { accountId, eml, files } of inputs) {
+      if (eml) registeredUpload(rows, accountId, eml);
+      checkSize(files.reduce((total, id) => total + registeredUpload(rows, accountId, id).size, 0), maxBinary);
+    }
+    this.uploads.set(operation, rows);
+  }
+
+  uploadSize(operation: Operation, accountId: string, id: string) {
+    const rows = this.uploads.get(operation);
+    if (!rows) throw new MailcpError("CONFLICT", "Upload registration missing. Submit the operation again.");
+    return registeredUpload(rows, accountId, id).size;
+  }
+
+  private createDestination(item: Input<"message_create">["items"][number], account: AccountRecord) {
+    const destination = this.destination(item.destination, account.id);
+    if (item.action === "insert" && account.provider === "gmail") gmailInsertLabel(destination);
+    if (account.provider === "imap" && typeof destination === "string") requireImapRole(destination);
+    return destination;
   }
 
   async targets(operation: Operation) {
@@ -483,6 +595,7 @@ export class Writer {
     const out: Target[] = [];
     const folder = moveFolder(ctx, operation);
     const accounts = await this.submissionAccounts(operation, targets);
+    await this.checkUploads(operation, targets);
     // Identical create requests can be rejected locally, including when no
     // approval preview will run. A leaf name may repeat under different parents.
     if (targets.length > 1 && (operation.tool === "folder_create" || operation.tool === "tag_create")) {
@@ -501,15 +614,24 @@ export class Writer {
       if (account.config.kind === "imap" && appScopes(operation, value.index).includes("mail.send")) {
         target.smtpVersion = account.config.smtpVersion;
       }
-      if (!folder || folder.account === account.id) await this.translate(operation, account, target, false);
+      // The envelope of an uploaded EML is checked in the bounded preview
+      // segment, or at execution for unreviewed jobs. Never download every
+      // file during submission to discover whether a job must be queued.
+      const item = composeItem(operation, target.index);
+      if (item && "mime" in item && item.mime && "file_id" in item.mime) {
+        if (operation.tool === "message_create") this.createDestination(operation.args.items[target.index], account);
+        if (operation.tool === "message_update" && account.provider === "outlook") unsupported("Graph cannot replace the entire MIME.");
+        await this.draft({ attachments: item.attachments }, account, false);
+      } else if (!folder || folder.account === account.id) await this.translate(operation, account, target, false);
       out.push(target);
     }
     return out;
   }
 
   async collectDraftSenderNames(operation: Operation, targets: Target[], d1Limit: number) {
+    if (operation.tool === "message_send" && operation.args.content?.from) return;
     const ctx = this.context;
-    const names: Record<number, string | null> = {};
+    const names: Record<number, DraftSenderName> = {};
     // Gmail transmits the original MIME and never applies a default sender name.
     const groups = Map.groupBy(targets.filter(target => target.senderName !== undefined), target => target.accountId);
     if (!groups.size) return;
@@ -519,7 +641,7 @@ export class Writer {
       for (const account of accounts) {
         const group = groups.get(account.id)!;
         const refs = group.map(item => ctx.parse(item.ref!, "message", account.id));
-        let senders: (string | null | undefined)[];
+        let senders: (DraftSenderName | undefined)[];
         try {
           senders = await ctx.mail(account, async provider => provider.draftSenderNames?.(refs) ?? []);
         } catch (error) {
@@ -613,7 +735,7 @@ export class Writer {
 
   async preview(operation: Operation, targets: Target[], count: number, moveDestination?: MoveDestination,
     review?: { deferFolderCopyChecks: boolean; reviewForward: boolean; forwardJob?: { id: string; files: Record<number, ForwardResource> };
-      priorTargets?: readonly Target[] }) {
+      priorTargets?: readonly Target[]; draftFrom?: Plan["draftFrom"] }) {
     const ctx = this.context;
     const recipients: Effect[] = [];
     const snapshots: Record<string, string> = {};
@@ -622,7 +744,10 @@ export class Writer {
     const accounts = new Set<string>();
     const folder = moveFolder(ctx, operation);
     const authorized = await this.submissionAccounts(operation, targets);
-    const permission = count > 1 ? messagePreviewPermission(operation) : undefined;
+    // Received replacements check the live source and Trash together on one provider connection.
+    const replacing = operation.tool === "message_update" && operation.args.replace_received;
+    const imageBody = editImageBody(operation);
+    const permission = count > 1 && !replacing ? messagePreviewPermission(operation) : undefined;
     const directoryChange = isDirectoryChange(operation);
     const groups = permission || directoryChange || operation.tool === "folder_delete"
       ? Map.groupBy(targets, target => target.accountId) : undefined;
@@ -633,7 +758,8 @@ export class Writer {
     const checkFolders = permission && (moveDestination || authorized.some(account =>
       this.needsPreviewSource(operation, permission, account)
       || (permission === "move" || permission === "read") && ctx.folderRules(account, "write").length));
-    const meter = review && (checkFolders || operation.tool === "message_send" || operation.tool === "message_forward" || operation.tool === "folder_delete"
+    const meter = review && (checkFolders || replacing || imageBody && authorized.some(account => account.provider !== "outlook")
+      || operation.tool === "message_send" || operation.tool === "message_forward" || operation.tool === "folder_delete"
       || operation.tool === "tag_delete" && authorized.some(account => account.provider === "gmail")
       || (operation.tool === "trash_restore" || imapTransferRole(operation)) && authorized.some(account => account.provider === "imap")
       || directoryChange && authorized.some(account => this.needsDirectoryPreview(operation, account))
@@ -644,7 +770,9 @@ export class Writer {
     if (meter) await ctx.prepareSearchCredentials(authorized, freeWorkflowSubrequests - 18,
       moveDestination ? freeWorkflowSubrequests - 6 : freeWorkflowSubrequests);
     try {
-      const files = await this.previewDraftInputs(operation, targets, authorized, review?.reviewForward);
+      if (!this.uploads.has(operation)) await this.checkUploads(operation, targets);
+      const preview = mimePreview(this.uploads.get(operation));
+      const files = await this.previewDraftInputs(operation, targets, authorized, preview, review?.reviewForward);
       for (; checked < targets.length; checked++) {
         const target = targets[checked];
         const account = authorized[checked];
@@ -689,8 +817,26 @@ export class Writer {
         if (group && group.length > 1 && group[0] === target && permission) {
           await this.previewSources(operation, permission, account, group, sources);
         }
-        const mutation = await this.authorizeFolders(account, await this.translate(operation, account, target, false),
+        const draftFrom = review?.draftFrom?.[account.id];
+        const reviewed = files.get(target.index);
+        const mutation = await this.authorizeFolders(account, await this.translate(operation, account, target, false, draftFrom, preview, reviewed),
           { source: sources.get(target), destinations });
+        if (reviewed && mutation.action === "message_update") {
+          snapshots[target.ordinal] = fileSnapshot(ctx, reviewed);
+          recipients.push({ account: account.address, attachments: fileLabels(reviewed) });
+        }
+        if (mutation.action === "message_update" && (mutation.checkReplacement || imageBody)) {
+          const reviewed = account.provider !== "outlook" || mutation.checkReplacement
+            ? await ctx.mail(account, provider => provider.previewEdit?.(mutation, imageBody?.content) ?? unsupported()) : undefined;
+          if (imageBody) {
+            if (!reviewed && account.provider !== "outlook") unsupported();
+            const body = cut(reviewed?.text ?? reviewBody(imageBody), 1000);
+            recipients.push({ account: account.address, body_preview: body.content, body_truncated: body.truncated,
+              ...htmlPreview(reviewed?.html ?? approvalHtml(cleanHtml(imageBody.content))) });
+            if (reviewed) snapshots[target.ordinal] = reviewed.revision;
+          }
+          continue;
+        }
         if (operation.tool === "folder_move" && mutation.action === "folder_move" && account.provider === "outlook") {
           // Restore only the planned moves, never a previous request's Graph cache.
           let parents = outlookParents.get(account.id);
@@ -711,18 +857,20 @@ export class Writer {
         if (mutation.action === "tag_delete" && account.provider === "gmail") {
           await ctx.mail(account, provider => provider.checkTagDeletion?.(mutation.tag) ?? unsupported());
         }
-        const { data, hash, forward, draftSender } = await this.snapshot(operation, account, target, review?.reviewForward, files.get(target.index));
+        const { data, hash, forward, draftSender } = await this.snapshot(operation, account, target,
+          { captureForward: review?.reviewForward, names: reviewed && fileLabels(reviewed), draftFrom, preview });
         if (draftSender !== undefined) draftSenderNames[target.index] = draftSender;
         if (forward && review?.forwardJob) {
           review.forwardJob.files[target.ordinal] = await storeForwardMime(ctx, review.forwardJob.id, target.ordinal, forward);
         }
         if (data) {
-          if (data.account !== account.address && !(mutation.action === "message_create" && mutation.mode === "insert")) {
+          if (data.account !== account.address || mutation.action === "message_create" && mutation.mode === "insert") {
             data.senderMailbox = account.address;
           }
           recipients.push(data);
         }
-        if (hash) snapshots[target.ordinal] = hash;
+        if (reviewed) snapshots[target.ordinal] = fileSnapshot(ctx, reviewed, hash);
+        else if (hash) snapshots[target.ordinal] = hash;
       }
     } catch (error) {
       if (!meter || !searchPageLimit(error)) throw error;
@@ -751,8 +899,9 @@ export class Writer {
     });
   }
 
-  private async snapshot(op: Operation, account: AccountRecord, target: Target, captureForward = false, names?: string[]): Promise<{
-    data?: Effect; hash?: string; source?: Message; forward?: string; draftSender?: string | null;
+  private async snapshot(op: Operation, account: AccountRecord, target: Target,
+    { captureForward, names, draftFrom, preview }: { captureForward?: boolean; names?: string[]; draftFrom?: AddressInput; preview?: ReturnType<typeof mimePreview> } = {}): Promise<{
+    data?: Effect; hash?: string; source?: Message; forward?: string; draftSender?: string | null; draftRevision?: string;
   }> {
     const ctx = this.context;
     const action = op.tool;
@@ -760,41 +909,55 @@ export class Writer {
       ({ data, hash: extra === undefined ? undefined : ctx.refs.hash("preview", extra) });
     const policy = ctx.sendPolicy(account);
     const view = (input: Pick<ComposeInput, "from" | "to" | "cc" | "bcc" | "subject" | "body">, attachments?: string[]) => {
-      const body = input.body && presentBody(input.body.type === "text" ? input.body.content : undefined,
-        input.body.type === "html" ? input.body.content : undefined, "text").content;
+      const body = input.body && reviewBody(input.body);
       return {
         account: input.from?.address ?? account.address, senderName: input.from?.name, to: input.to?.map(displayAddress),
         cc: input.cc?.map(displayAddress), bcc: input.bcc?.map(displayAddress),
+        ...htmlPreview(input.body?.type === "html" ? approvalHtml(cleanHtml(input.body.content)) : undefined),
         subject: input.subject, body_preview: shorten(body, 1000), body_truncated: body !== undefined && body.length > 1000, attachments,
       };
     };
-    const existingDraft = (message: Message, revision: unknown) => {
+    const existingDraft = ({ message, revision, htmlMarkup, calendarText, senderHeader }:
+      Pick<DraftSnapshot, "message" | "htmlMarkup" | "calendarText" | "senderHeader"> & { revision: unknown },
+      files: { name: string; id: string | number }[] | undefined = message.attachments) => {
       const gmail = account.provider === "gmail";
-      const senderName = gmail ? message.from?.name : effectiveSenderName(account.settings.senderName, message.from?.name);
+      const senderName = gmail || op.tool === "message_send" && op.args.content?.from
+        ? message.from?.name : effectiveSenderName(account.settings.senderName, message.from?.name);
       const replyTo = message.reply_to?.map(displayAddress);
-      const snapshot = result({ ...view(message, message.attachments?.map(file => file.name)), senderName, replyTo }, revision);
-      snapshot.data.draftFiles = message.attachments?.map(file => ctx.refs.hash("review-file", [file.id, snapshot.hash]).slice(0, 10));
+      const snapshot = result({ ...view(message, files?.map(file => file.name)), senderName, replyTo }, revision);
+      if (senderHeader) snapshot.data.senderHeader = displayAddress(senderHeader);
+      if (calendarText !== undefined) snapshot.data.calendar_preview = calendarText;
+      Object.assign(snapshot.data, htmlPreview(htmlMarkup));
+      snapshot.data.draftFiles = files?.map(file => ctx.refs.hash("review-file", [file.id, snapshot.hash]).slice(0, 10));
       return { ...snapshot, draftSender: gmail ? undefined : message.from?.name ?? null };
     };
     if (op.tool === "message_create") {
       const item = op.args.items[target.index];
+      if (item.mime) {
+        const raw = await mimeInput(ctx, account.id, item.mime, item.action === "send" ? account : undefined, preview);
+        const { body, htmlMarkup, calendar, files } = mimeReview(raw);
+        const data: Effect = {
+          ...view({ ...raw.draft, body }, [...names ?? [], ...files]), ...htmlPreview(htmlMarkup),
+          mime: true, authors: raw.from.map(displayAddress), senderHeader: raw.sender.map(displayAddress).join(", "),
+          replyTo: raw.draft.replyTo?.map(displayAddress), calendar_preview: calendar,
+        };
+        return { data };
+      }
       if (item.action === "send") requireRecipients(account, policy, item);
-      const message = item.action === "insert" ? { ...item, from: aiFrom, to: [{ address: account.address }] }
-        : { ...item, from: senderAddress(account, item.from) };
-      return { data: view(message, names), hash: undefined };
+      return { data: view({ ...item, ...composeHeaders(account, item, draftFrom) }, names), hash: undefined };
     }
     if (op.tool === "message_send" || op.tool === "message_reply" || op.tool === "message_forward") {
       const ref = ctx.parse(target.ref!, "message", account.id);
       if (op.tool === "message_send" && account.provider !== "imap") {
         return ctx.mail(account, async provider => {
           if (!provider.draftSnapshot) unsupported("The provider cannot take a consistent draft snapshot.");
-          const draft = await provider.draftSnapshot(ref);
-          return existingDraft(draft.message, draft.revision);
+          return existingDraft(await provider.draftSnapshot(ref, undefined, sendContent(account, op.args.content)));
         });
       }
       const forwardsAttachments = account.provider === "outlook" && op.tool === "message_forward";
       const reviewedForward = captureForward && isOutlookForwardSend(op, target.index, account);
       if (reviewedForward) temporaryBucket(ctx.env);
+      let draftMime: DraftMimeReview | undefined;
       const { read, capture } = await ctx.mail(account, async provider => {
         if (reviewedForward) await ctx.checkMessage(account, provider, ref);
         const capture = reviewedForward ? await provider.forwardSnapshot?.(ref) : undefined;
@@ -804,22 +967,31 @@ export class Writer {
           return { read: capture.message, capture };
         }
         const read = op.tool === "message_send"
-          ? await provider.message(ref, { format: "text", attachments: true })
+          ? await provider.message(ref, { format: "text", attachments: true,
+            draftReview: { body: op.args.content?.body, capture: review => { draftMime = review; } } })
           : await ctx.readMessage(account, provider, ref, { format: "text", attachments: forwardsAttachments });
         return { read, capture };
       });
       const raw = [read.id, read.modified_at, read.internet_message_id, read.from, read.body, read.attachments, read.subject, read.to, read.cc, read.bcc, read.reply_to];
       if (op.tool === "message_send") {
         if (!read.is_draft) invalid("Only drafts can be sent.");
-        senderAddress(account, read.from);
-        recipientCheck(read);
-        requireRecipients(account, policy, read);
-        return existingDraft(read, raw);
+        const outgoing = { ...read, ...sendContent(account, op.args.content) };
+        if (draftMime) outgoing.body = draftMime.body;
+        recipientCheck(outgoing);
+        requireRecipients(account, policy, outgoing);
+        const htmlMarkup = draftMime?.htmlMarkup;
+        if (htmlMarkup !== undefined) raw.push(htmlMarkup);
+        // A text preview cannot identify the original HTML, just as a filename
+        // cannot identify the attachment. Bind the MIME when retaining either.
+        if (draftMime && (draftMime.files.length || draftMime.calendarText !== undefined ||
+          (draftMime.hasHtml && !op.args.content?.body))) raw.push(draftMime.revision);
+        const review = existingDraft({ message: outgoing, revision: raw, htmlMarkup, calendarText: draftMime?.calendarText }, draftMime?.files);
+        return { ...review, draftRevision: draftMime?.revision };
       }
       const item = op.args.items[target.index];
       const reply = action === "message_reply";
       if (reply && account.provider !== "outlook") requireReplyHeader(read);
-      const draft = relatedDraft(read, { ...item, from: senderAddress(account, item.from), attachments: undefined }, reply,
+      const draft = relatedDraft(read, { ...item, ...composeHeaders(account, item, draftFrom), attachments: undefined }, reply,
         "mode" in item && item.mode === "all", account.address);
       if (capture && item.subject === undefined) draft.subject = /^fwd?:/i.test(read.subject) ? read.subject : `FW: ${read.subject}`;
       if (item.action === "send") {
@@ -839,7 +1011,7 @@ export class Writer {
         const frozen = { ...draft, attachments: [...capture.files, ...(extras.attachments ?? [])] };
         forward = (await mime(frozen, { inReplyTo: sourceId, references: sourceId ? [sourceId] : undefined, forward: capture })).toString("base64");
         checkSize(forward.length, maxOutlookForwardBody);
-        attachmentNames = extras.attachments?.map(file => file.name);
+        attachmentNames = extras.attachments && fileLabels(extras.attachments.map(file => fileIdentity(file)));
       }
       return { ...result({ ...view(draft, attachmentNames),
         quote_preview: excerpt?.content, quote_truncated: excerpt?.truncated,
@@ -850,31 +1022,56 @@ export class Writer {
     return { data: undefined, hash: undefined };
   }
 
-  private async previewDraftInputs(op: Operation, targets: Target[], accounts: AccountRecord[], captureForward = false) {
+  private async previewDraftInputs(op: Operation, targets: Target[], accounts: AccountRecord[], preview: ReturnType<typeof mimePreview>, captureForward = false) {
     const ctx = this.context;
-    const result = new Map<number, string[]>();
-    if (op.tool !== "message_create" && op.tool !== "message_reply" && op.tool !== "message_forward") return result;
+    const result = new Map<number, FileIdentity[]>();
+    const originals = new Set<string>();
     const requests = targets.flatMap(({ index }, i) => {
-      const item = op.args.items[index];
-      const role = accounts[i].provider === "imap" ? imapAppendRole(item) : undefined;
-      // IMAP needs a physical destination even without files or folder restrictions.
-      // An Outlook send preview gets its names from the captured MIME.
+      const item = composeItem(op, index);
+      if (!item) return [];
+      if ("mime" in item && item.mime && "file_id" in item.mime) originals.add(item.mime.file_id);
+      const role = accounts[i].provider === "imap" && "action" in item ? imapAppendRole(item) : undefined;
+      // Approved Graph forwards capture their own immutable MIME including all files.
       if ((!role && !item.attachments?.length) || captureForward && isOutlookForwardSend(op, index, accounts[i])) return [];
-      return [{ index, account: accounts[i], attachments: item.attachments ?? [], role }];
+      return [{ index, account: accounts[i], attachments: item.attachments ?? [], role, appendMime: "mime" in item && !!item.mime }];
     });
     for (const group of Map.groupBy(requests, entry => entry.account.id).values()) {
-      const key = (item: AttachmentInput) => JSON.stringify([item.message_id, item.attachment_id]);
-      const unique = new Map(group.flatMap(entry => entry.attachments.map(item => [key(item), item] as const)));
+      const key = (item: Extract<AttachmentInput, { source: "existing" }>) => JSON.stringify([item.message_id, item.attachment_id]);
+      // Only full MIME appends need the bytes to measure the final wire message.
+      const keep = new Set(group.flatMap(entry => entry.appendMime
+        ? entry.attachments.map(file => file.source === "upload" ? file.file_id : key(file)) : []));
+      const unique = new Map(group.flatMap(entry => entry.attachments.filter(item => item.source === "existing").map(item => [key(item), item] as const)));
       const account = group[0].account;
       const sources = [...unique.values()].map(item => ({
         message: ctx.parse(item.message_id, "message", account.id), ref: ctx.parse(item.attachment_id, "attachment", account.id),
+        keepData: keep.has(key(item)),
       }));
       const roles = [...new Set(group.flatMap(entry => entry.role ? [entry.role] : []))];
       const append = roles.length ? { roles, check: this.appendFolderCheck(account) } : undefined;
-      const names = await ctx.mail(account, provider => provider.previewDraftInputs(sources, this.attachmentCheck(account, provider), append));
-      const byKey = new Map([...unique.keys()].map((id, i) => [id, names[i]]));
+      const identities = sources.length || append ? await ctx.mail(account, provider =>
+        provider.previewDraftInputs(sources, this.attachmentCheck(account, provider), append)) : [];
+      const byKey = new Map([...unique.keys()].map((id, i) => [id, identities[i]]));
+      const uploaded = new Map<string, FileIdentity>();
       for (const entry of group) {
-        if (entry.attachments.length) result.set(entry.index, entry.attachments.map(item => byKey.get(key(item))!));
+        if (!entry.attachments.length) continue;
+        const files: FileIdentity[] = [];
+        for (const item of entry.attachments) {
+          if (item.source === "existing") files.push(byKey.get(key(item))!);
+          else {
+            let file = uploaded.get(item.file_id);
+            if (!file) {
+              // The same .eml may also be attached to another message in this segment.
+              const upload = originals.has(item.file_id)
+                ? (await mimeInput(ctx, account.id, item, undefined, preview)).upload!
+                : await loadUpload(ctx, account.id, item.file_id, preview.rows);
+              file = fileIdentity(upload, keep.has(item.file_id));
+              uploaded.set(item.file_id, file);
+            }
+            files.push(file);
+          }
+        }
+        checkSize(files.reduce((total, file) => total + file.size, 0), account.provider === "outlook" ? maxOutlookAttachments : maxBinary);
+        result.set(entry.index, files);
       }
     }
     return result;
@@ -892,7 +1089,7 @@ export class Writer {
     };
   }
 
-  private appendFolderCheck(account: AccountRecord): CheckDraftFolder {
+  private appendFolderCheck(account: AccountRecord): CheckAppendFolder {
     const ctx = this.context;
     return async (directory, id) => {
       const rules = await ctx.resolvedFolderRule(account, "write", directory, [id], { refreshNames: true, refreshRoles: true });
@@ -900,15 +1097,31 @@ export class Writer {
     };
   }
 
+  private replacementCheck(account: AccountRecord): CheckReplacement {
+    const ctx = this.context;
+    return async (directory, source, trashId) => {
+      const readIds = ctx.folderIds(account, source, true);
+      const ids = (permission: "modify" | "move" | "write") =>
+        ctx.folderIds(account, source, ctx.folderRules(account, permission).some(rule => rule.mode === "except"));
+      const checks = [
+        { permission: "read" as const, ids: readIds },
+        { permission: "modify" as const, ids: ids("modify") },
+        { permission: "move" as const, ids: ids("move") },
+        { permission: "write" as const, ids: [...ids("write"), trashId] },
+      ];
+      const rules = await ctx.resolveFolderChecks(account, directory, checks, { refreshNames: true, refreshRoles: true });
+      checks.forEach((check, index) => ctx.requireFolders(rules[index].rules, check.ids, check.permission !== "read"));
+    };
+  }
+
   private destination(input: DestinationInput | undefined, account?: string): Destination | undefined {
     return input && ("folder_id" in input ? this.context.parse(input.folder_id, "folder", account) : input.folder_role);
   }
 
-  private async draft(input: ComposeInput, account: AccountRecord, read: boolean, limit = maxBinary) {
+  private async draft(input: ComposeInput, account: AccountRecord, read: boolean, limit = maxBinary): Promise<Draft> {
     const ctx = this.context;
-    const { attachments, from, ...fields } = input;
-    const sources = (attachments ?? []).map(attachment => {
-      if (attachment.source !== "existing") invalid("Select an attachment from an existing message.");
+    const { attachments, ...fields } = input;
+    const sources = (attachments ?? []).filter(item => item.source === "existing").map(attachment => {
       const message = ctx.parse(attachment.message_id, "message", account.id);
       const ref = ctx.parse(attachment.attachment_id, "attachment", account.id);
       return { message, ref };
@@ -922,12 +1135,23 @@ export class Writer {
       files.push(await ctx.mail(account, provider =>
         ctx.readMessageData(account, provider, message, () => provider.attachment(message, ref, limit))));
     }
-    for (const file of files) {
-      file.name = cut(file.name.replace(/[\u0000-\u001f\u007f]/g, ""), 250).content || "attachment";
-      if (!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(file.mimeType)) file.mimeType = "application/octet-stream";
+    if (read && attachments?.some(item => item.source === "upload")) {
+      const rows = await uploadRegistrations(ctx, attachments.filter(item => item.source === "upload").map(item => item.file_id));
+      const existing = files.splice(0);
+      const uploaded = new Map<string, Binary>();
+      let size = 0;
+      for (const item of attachments) {
+        const file = item.source === "upload"
+          ? uploaded.get(item.file_id) ?? await loadUpload(ctx, account.id, item.file_id, rows) : existing.shift();
+        if (!file) missing("An attachment is unavailable.");
+        if (item.source === "upload") uploaded.set(item.file_id, file);
+        size += file.data.length;
+        checkSize(size, limit);
+        files.push(file);
+      }
     }
-    return { ...fields, ...(from ? { from: senderAddress(account, from) } : {}),
-      ...(attachments !== undefined ? { attachments: files } : {}) } satisfies Draft;
+    for (const file of files) Object.assign(file, fileMetadata(file));
+    return { ...fields, ...(attachments !== undefined ? { attachments: files } : {}) } satisfies Draft;
   }
 
   private classifications(value: Input<"message_update">["labels"], account?: string): ClassificationChange | undefined {
@@ -935,7 +1159,8 @@ export class Writer {
     return value ? { add: refs(value.add), remove: refs(value.remove), replace: refs(value.replace) } : undefined;
   }
 
-  private async translate(operation: Operation, account: AccountRecord, entry: Target, execute: boolean): Promise<MailMutation> {
+  private async translate(operation: Operation, account: AccountRecord, entry: Target, execute: boolean, draftFrom?: AddressInput,
+    preview?: ReturnType<typeof mimePreview>, reviewed?: FileIdentity[]): Promise<MailMutation> {
     const ctx = this.context;
     const index = entry.index;
     const same = <K extends Ref["kind"]>(id: string, kind: K) => ctx.parse(id, kind, account.id);
@@ -946,31 +1171,55 @@ export class Writer {
       return ref;
     };
     const dest = (value?: DestinationInput) => this.destination(value, account.id);
+    const mimeFiles = (attachments?: AttachmentInput[]) => reviewed
+      ? { attachments: reviewed.map(({ name, mimeType, data }) => ({ name, mimeType, data: data ?? missing("Missing MIME attachment data.") })) }
+      : this.draft({ attachments }, account, execute);
     switch (operation.tool) {
       case "message_create": {
         const item = operation.args.items[index];
-        if (item.action === "send") recipientCheck(item);
-        const destination = dest(item.destination);
-        if (item.action === "insert" && account.provider === "gmail") gmailInsertLabel(destination);
-        if (account.provider === "imap" && typeof destination === "string") requireImapRole(destination);
-        const draft = await this.draft(item, account, execute);
-        return { action: operation.tool, mode: item.action, draft: { ...draft,
-          from: draft.from ?? senderAddress(account), subject: item.subject, body: item.body }, destination, isRead: item.is_read };
+        if (item.action === "send" && !item.mime) recipientCheck(item);
+        const destination = this.createDestination(item, account);
+        if (item.mime) {
+          const { draft } = await mimeInput(ctx, account.id, item.mime, item.action === "send" ? account : undefined, preview);
+          if (item.action === "send") {
+            recipientCheck(draft);
+            requireRecipients(account, ctx.sendPolicy(account), draft);
+          }
+          const files = await mimeFiles(item.attachments);
+          const raw = await attachMimeFiles(draft.raw!, files.attachments ?? []);
+          if (account.provider === "outlook") checkSize(Math.ceil(raw.length / 3) * 4, maxOutlookForwardBody);
+          return { action: operation.tool, mode: item.action, draft: { ...draft, ...files, raw }, destination, isRead: item.is_read };
+        }
+        if (item.subject === undefined || !item.body) invalid("Provide subject and body, or a complete MIME message.");
+        const headers = composeHeaders(account, item, draftFrom);
+        const files = await this.draft({ attachments: item.attachments }, account, execute);
+        return { action: operation.tool, mode: item.action, draft: { ...headers, ...files,
+          subject: item.subject, body: item.body }, destination, isRead: item.is_read };
       }
-      case "message_update": return {
+      case "message_update": {
+        const edit = operation.args.content;
+        if (edit?.mime && account.provider === "outlook") unsupported("Graph can only update draft fields, not replace the entire MIME.");
+        const draft: Draft | undefined = edit && await (edit.mime ? mimeFiles(edit.attachments) : this.draft(edit, account, execute));
+        if (edit?.mime && draft) {
+          const { draft: original } = await mimeInput(ctx, account.id, edit.mime, undefined, preview);
+          draft.raw = await attachMimeFiles(original.raw!, draft.attachments ?? []);
+        }
+        return {
         action: operation.tool, message: target("message"), flags: operation.args.set,
         labels: this.classifications(operation.args.labels, account.id), categories: this.classifications(operation.args.categories, account.id),
-        draft: operation.args.content ? await this.draft(operation.args.content, account, execute) : undefined,
-      };
-      case "message_send": return { action: operation.tool, message: target("message") };
+        draft,
+        checkReplacement: operation.args.replace_received ? this.replacementCheck(account) : undefined,
+        };
+      }
+      case "message_send": return { action: operation.tool, message: target("message"), content: sendContent(account, operation.args.content) };
       case "message_reply":
       case "message_forward": {
         const item = operation.args.items[index];
         if (operation.tool === "message_forward" && item.action === "send") recipientCheck(item);
-        const { subject, from, to, cc, bcc, body, attachments } = item;
-        const draft = await this.draft({ subject, from, to, cc, bcc, body, attachments }, account, execute);
+        const { subject, body, attachments } = item;
+        const draft = await this.draft({ ...composeHeaders(account, item, draftFrom), subject, body, attachments }, account, execute);
         return { action: operation.tool, message: target("message"), mode: item.action, replyAll: "mode" in item && item.mode === "all",
-          draft: { ...draft, from: draft.from ?? senderAddress(account) } };
+          draft };
       }
       case "message_move":
       case "message_copy": return { action: operation.tool, message: target("message"), destination: dest(operation.args.destination)!,
@@ -1072,6 +1321,9 @@ export class Writer {
     }
     const beforeSend = (draftSenderName?: string | null) => this.checkDelivery(plan, entry, jobId, workflowId, account, draftSenderName);
     const snapshot = plan.snapshots?.[entry.ordinal];
+    if (plan.snapshots && !snapshot && account.provider !== "outlook" && editImageBody(operation)) {
+      throw new MailcpError("CONFLICT", "The approved edit has no inline image snapshot. Request a new preview.");
+    }
     const forward = plan.forwardFiles?.[entry.ordinal];
     const forwardItem = operation.tool === "message_forward" ? operation.args.items[entry.index] : undefined;
     if (forwardItem?.action === "send" && account.provider === "outlook" && (forward || snapshot)) {
@@ -1079,32 +1331,49 @@ export class Writer {
       const ref = ctx.parse(entry.ref!, "message", account.id);
       return ctx.mail(account, async provider => {
         if (!provider.sendForwardSnapshot) unsupported("The provider cannot send a forwarding snapshot.");
-        const sources = new Set([entry.ref!, ...forwardItem.attachments?.map(attachment => attachment.message_id) ?? []]);
+        const sources = new Set([entry.ref!, ...forwardItem.attachments?.filter(item => item.source === "existing").map(attachment => attachment.message_id) ?? []]);
         for (const source of sources) await ctx.checkMessage(account, provider, ctx.parse(source, "message", account.id), "read", { refreshNames: true });
         const mimeBase64 = await loadForwardMime(ctx, jobId, entry.ordinal, account.id, forward.id);
         return provider.sendForwardSnapshot(ref, mimeBase64, beforeSend);
       }, true);
     }
-    const expectedSenderName = plan.senderNames?.[entry.accountId] ?? plan.draftSenderNames?.[entry.index];
+    const baseline = plan.draftSenderNames?.[entry.index];
+    const envelopeOnly = baseline != null && typeof baseline === "object";
+    const expectedSenderName = plan.senderNames?.[entry.accountId] ?? (envelopeOnly ? undefined : baseline);
     if (snapshot && operation.tool === "message_send" && account.provider !== "imap") {
       const ref = ctx.parse(entry.ref!, "message", account.id);
       return ctx.mail(account, async provider => {
         if (!provider.draftSnapshot) unsupported("The provider cannot take a consistent draft snapshot.");
-        const draft = await provider.draftSnapshot(ref, expectedSenderName);
+        const draft = await provider.draftSnapshot(ref, expectedSenderName, sendContent(account, operation.args.content));
         if (ctx.refs.hash("preview", draft.revision) !== snapshot) {
           throw new MailcpError("CONFLICT", "The approved source changed. Request a new preview.");
         }
         return draft.send(beforeSend);
       }, true);
     }
-    const verified = snapshot ? await this.snapshot(operation, account, entry) : undefined;
-    if (snapshot && verified?.hash !== snapshot) {
+    // Recheck an edit against the very MIME source being rebuilt, without a second read.
+    const related = operation.tool === "message_reply" || operation.tool === "message_forward";
+    const references = composeItem(operation, entry.index)?.attachments;
+    const draftFrom = plan.draftFrom?.[account.id];
+    const verified = snapshot && (related || operation.tool === "message_send")
+      ? await this.snapshot(operation, account, entry, { draftFrom }) : undefined;
+    const mail = await this.translate(operation, account, entry, true, draftFrom);
+    if (plan.snapshots && references?.length && "draft" in mail) {
+      const files = mail.draft?.attachments?.map(file => fileIdentity(file)) ?? [];
+      if (files.length !== references.length || fileSnapshot(ctx, files, verified?.hash) !== snapshot) {
+        throw new MailcpError("CONFLICT", "The approved attachments or source changed. Request a new preview.");
+      }
+    } else if (mail.action === "message_update" && snapshot) mail.expectedEditRevision = snapshot;
+    else if (snapshot && verified?.hash !== snapshot) {
       throw new MailcpError("CONFLICT", "The approved source changed. Request a new preview.");
     }
-    const mail = await this.translate(operation, account, entry, true);
     if (mail.action === "message_reply" || mail.action === "message_forward") mail.source = verified?.source;
     const checked = await this.authorizeFolders(account, mail);
-    if (checked.action === "message_send") checked.expectedSenderName = expectedSenderName;
+    if (checked.action === "message_send") {
+      checked.expectedSenderName = expectedSenderName;
+      if (verified?.draftRevision) checked.expectedDraftRevision = verified.draftRevision;
+      if (envelopeOnly && expectedSenderName === undefined) checked.expectUnnamedEnvelope = true;
+    }
     return ctx.mail(account, provider => provider.write(checked, beforeSend), true);
   }
 
@@ -1242,10 +1511,19 @@ export class Writer {
       });
     }
     if (op.action === "message_create" && op.mode === "insert" && rule("write")) {
+      if (!preview) {
+        // Authorize the resolved destination on the connection doing the write.
+        await ctx.beginRead(account);
+        return { ...op, checkAppendFolder: this.appendFolderCheck(account) };
+      }
       // The grouped preview has already authorized the resolved roles.
-      if (preview && account.provider === "imap" && typeof op.destination === "string" && op.destination !== "inbox") return op;
+      if (account.provider === "imap" && typeof op.destination === "string" && op.destination !== "inbox") return op;
       const destination = await ctx.mail(account, provider => this.writeDestination(account, provider, op.destination ?? "inbox", true));
       return { ...op, destination };
+    }
+    if (op.action === "message_update" && op.checkReplacement) {
+      if (!preview) await ctx.beginRead(account);
+      return op;
     }
     if (op.action === "message_update" || op.action === "trash_purge") {
       const permission = op.action === "trash_purge" ? "purge" : op.draft ? "modify" : "state";
@@ -1275,15 +1553,16 @@ export class Writer {
         op.checkQuote = (directory, message) => ctx.requireReadableMessage(account, directory, message);
       }
     }
-    if ((op.action === "message_create" || op.action === "message_reply" || op.action === "message_forward")
-      && op.mode === "draft" && rule("write")) {
+    if (op.action === "message_send" || op.action === "message_create" || op.action === "message_reply" || op.action === "message_forward") {
+      const mode = op.action === "message_send" ? "send" : op.mode;
+      if (mode === "insert" || !rule("write")) return op;
       if (account.provider === "imap") {
-        // The preview checked the whole group. Recheck the live APPEND path on dispatch.
+        // Check the actual APPEND path on dispatch. Sent copies are best effort after SMTP acceptance.
         if (!preview) {
-          await ctx.beginRead(account);
-          op.checkDraftFolder = this.appendFolderCheck(account);
+          if (mode === "draft") await ctx.beginRead(account);
+          op.checkAppendFolder = this.appendFolderCheck(account);
         }
-      } else {
+      } else if (mode === "draft") {
         await ctx.mail(account, provider => this.writeDestination(account, provider, "drafts"));
       }
     }

@@ -1,7 +1,14 @@
 import { html } from "hono/html";
 import type { ConfirmationPreview, ReviewDetail, ReviewField } from "../../src/admin/confirmation-view.ts";
 import type { BrowserView } from "../../src/admin/i18n.ts";
+import { hasVisibleText } from "../../src/domain/text.ts";
 import { hidden, layout } from "./layout.ts";
+
+function previewDocument(markup: string) {
+  return '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; base-uri &#39;none&#39;; form-action &#39;none&#39;">'
+    + '<style>body{font:14px/1.5 system-ui;overflow-wrap:anywhere}table{border-collapse:collapse}th,td{padding:3px 6px;border:1px solid #ccc}</style>'
+    + markup;
+}
 
 const titles: Record<string, readonly [string, string]> = {
   message_list: ["List mail", "列出邮件"], message_search: ["Search mail", "搜索邮件"], message_get: ["Read mail", "读取邮件"],
@@ -26,7 +33,7 @@ const labels: Record<ReviewField["label"], readonly [string, string]> = {
   action: ["Action", "操作"], access: ["What will be read", "读取内容"], importance: ["Importance", "重要性"],
   account: ["Account", "账号"], from: ["From", "发件人"], to: ["To", "收件人"], cc: ["Cc", "抄送"], bcc: ["Bcc", "密送"],
   messageKey: ["Message reference", "邮件标识"], currentName: ["Current name", "当前名称"],
-  replyTo: ["Reply-To", "回复地址"],
+  senderHeader: ["Sender header", "代发地址（Sender）"], replyTo: ["Reply-To", "回复地址"],
   query: ["Search", "搜索词"], folder: ["Folders", "目录"], destination: ["Destination", "目标目录"],
   sourceMailbox: ["Source mailbox", "来源邮箱"], destinationMailbox: ["Destination mailbox", "目标邮箱"],
   before: ["Before", "早于"], after: ["From date", "起始时间"], name: ["Name", "名称"], color: ["Color", "颜色"],
@@ -55,6 +62,9 @@ const details: Record<ReviewDetail, readonly [string, string]> = {
   asc: ["Oldest first", "从早到晚"], desc: ["Newest first", "从晚到早"],
   draft: ["Save as draft", "保存为草稿"], send: ["Send", "直接发送"], insert: ["Insert into mailbox", "写入邮箱"],
   metadata: ["Metadata", "元数据"], text: ["Plain text body", "纯文本正文"], html: ["HTML body", "HTML 正文"],
+  appendAttachments: ["Append files to MIME", "在原始 MIME 附件之外追加文件"],
+  mimeWrite: ["Use complete MIME message", "使用完整 MIME 邮件（包含邮件头、正文和附件）"],
+  mime: ["Full MIME content for the client", "向客户端提供完整 MIME 内容"],
   raw: ["Full original message (MIME)", "完整原始邮件（MIME）"], resource: ["Downloadable file", "可下载的附件文件"],
   attachmentText: ["Attachment text", "附件文本"], headers: ["Message headers", "邮件头"],
   attachmentMetadata: ["Attachment metadata", "附件元数据"], noQuotes: ["Hide quoted text", "隐藏引用原文"],
@@ -65,6 +75,7 @@ const details: Record<ReviewDetail, readonly [string, string]> = {
   clearLabels: ["Remove all labels", "清空全部标签"], clearCategories: ["Remove all categories", "清空全部类别"],
   clear: ["Clear", "清空"], clearBody: ["Clear body", "清空正文"], clearSubject: ["Clear subject", "清空主题"],
   replaceBody: ["Replace body", "替换正文"], root: ["Mailbox root", "根目录"],
+  replaceReceived: ["Save a new message, then move the original to Trash", "保存新版邮件，确认后将原件移到回收站"],
   moveWithinMailbox: ["Move within this mailbox", "同邮箱移动"],
   moveAcrossMailboxes: ["Copy to the destination mailbox, then permanently delete the original", "跨邮箱复制，确认写入后永久删除原件"],
 };
@@ -75,6 +86,8 @@ export function confirmationPage(view: BrowserView, preview: ConfirmationPreview
   const lang = language(view);
   const action = (titles[preview.action] ?? ["Review request", "审核请求"])[lang];
   const tr = (en: string, zh: string) => lang ? zh : en;
+  const bodyPreview = (text = "", truncated = false) =>
+    truncated ? text + "…" : hasVisibleText(text) ? text : tr("(Empty)", "（空）");
   const title = preview.queryApproval ? tr("Search mail", "搜索邮件") : preview.dryRun ? tr(`Preview · ${action}`, `预演 · ${action}`) : action;
   const renderFields = (fields: ReviewField[]) => fields.length ? html`<dl class="approval-fields">${fields.map(field => html`
     <div><dt>${labels[field.label][lang]}</dt><dd>${field.values.map(value => html`<span>${typeof value === "string" ? value
@@ -129,7 +142,15 @@ export function confirmationPage(view: BrowserView, preview: ConfirmationPreview
             ${entry.title !== undefined || entry.unavailable ? html`<h2 class="approval-subject">${entry.unavailable
               ? tr("Message unavailable", "邮件不可用") : entry.title || tr("(No subject)", "（无主题）")}</h2>` : ""}
             ${renderFields(entry.fields)}
-            ${entry.body ? html`<p class="approval-mail-body">${entry.body}${entry.bodyTruncated ? "…" : ""}</p>` : ""}
+            ${entry.htmlMarkup !== undefined ? html`<p class="approval-mail-body"><strong>${tr("Text preview", "纯文本正文或文本预览")}</strong><br>${bodyPreview(entry.body, entry.bodyTruncated)}</p>` : entry.htmlText !== undefined ? html`
+              <p class="approval-mail-body"><strong>${tr("Plain text", "纯文本正文")}</strong><br>${bodyPreview(entry.body, entry.bodyTruncated)}</p>
+              <p class="approval-mail-body"><strong>${tr("HTML as text", "HTML 正文（文本预览）")}</strong><br>${bodyPreview(entry.htmlText, entry.htmlTruncated)}</p>`
+              : entry.body ? html`<p class="approval-mail-body">${entry.body}${entry.bodyTruncated ? "…" : ""}</p>` : ""}
+            ${entry.htmlMarkup !== undefined ? html`<p><strong>${tr("HTML preview", "HTML 正文预览")}</strong></p>
+              ${entry.htmlMarkup ? html`<iframe class="approval-html" sandbox="" referrerpolicy="no-referrer"
+                title="${tr("HTML preview", "HTML 正文预览")}" srcdoc="${previewDocument(entry.htmlMarkup)}"></iframe>` : bodyPreview("")}
+              ${entry.htmlTruncated ? tr("Preview truncated", "预览已截断") : ""}` : ""}
+            ${entry.calendarText ? html`<p class="approval-mail-body"><strong>${tr("Calendar invitation", "日历邀请（文本预览）")}</strong><br>${entry.calendarText}</p>` : ""}
             ${entry.quote ? html`<details class="approval-quote"><summary>${tr("Quoted original", "引用原文")}</summary>
               <p class="approval-mail-body">${entry.quote}${entry.quoteTruncated ? "…" : ""}</p>
             </details>` : ""}

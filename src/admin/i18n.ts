@@ -76,7 +76,7 @@ const english = {
   permissionGroups: {
     read: { name: "Read mail", description: "Read messages and attachments." },
     write: { name: "Write mail", description: "Create drafts, insert mail, or create copies in a folder." },
-    modify: { name: "Edit mail content", description: "Edit the subject, body, or other content of an existing draft." },
+    modify: { name: "Edit mail content", description: "Edit draft addresses, subject and body. Replacing received mail also requires read, write and move permissions." },
     state: { name: "Message status and classification", description: "Change read status, flags, labels, or categories on messages." },
     move: { name: "Move mail", description: "Move mail between folders, including Trash." },
     send: { name: "Send", description: "Send, reply to, or forward mail." },
@@ -152,7 +152,7 @@ const chinese: Messages = {
   permissionGroups: {
     read: { name: "读取邮件", description: "读取邮件内容和附件。" },
     write: { name: "写入邮件", description: "在文件夹内新建草稿、插入邮件或创建邮件副本。" },
-    modify: { name: "修改邮件", description: "编辑已有草稿的主题、正文等内容。" },
+    modify: { name: "修改邮件", description: "编辑草稿的地址、主题和正文。替换已收邮件还需要读取、写入和移动权限。" },
     state: { name: "邮件状态与分类", description: "修改邮件的已读状态、旗标，或加减标签和类别。" },
     move: { name: "移动邮件", description: "在目录间移动邮件，包括移入回收站。" },
     send: { name: "发送", description: "发送、回复或转发邮件。" },

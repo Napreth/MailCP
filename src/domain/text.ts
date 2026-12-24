@@ -10,3 +10,9 @@ export function cut(value: string, length: number, offset = 0) {
 }
 
 export function shorten(value?: string, limit = 200) { return value === undefined ? undefined : cut(value, limit).content; }
+
+// Editors can leave zero-width spaces or direction marks in otherwise empty
+// bodies. Test the whole value without stripping joiners from words or emoji.
+export function hasVisibleText(value: string) {
+  return /[^\s\p{Default_Ignorable_Code_Point}]/u.test(value);
+}

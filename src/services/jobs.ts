@@ -1,5 +1,5 @@
 import { CredentialRefreshDeferred } from "../credentials/credentials.ts";
-import type { AccountRecord } from "../domain/account.ts";
+import { senderAddress, type AccountRecord } from "../domain/account.ts";
 import { MailcpError, invalid, searchPageLimit } from "../domain/errors.ts";
 import type { BatchOptions, Input, Selector } from "../domain/input.ts";
 import { connectScope, type FolderRule } from "../domain/scopes.ts";
@@ -7,12 +7,13 @@ import { freeWorkflowSubrequests } from "../env.ts";
 import { gmailTrashLabel, imapFolderLookup, imapNeedsName } from "../providers/folder-roles.ts";
 import { gmailDraftPageLimit, metadataBatchSize } from "../providers/gmail.ts";
 import { graphBatchSize } from "../providers/graph.ts";
+import { maxBinary } from "../providers/mime.ts";
 import { JobStore, inspectInstance, isActive, jobScopes, requeueJobItems, retryCandidates, type BuildPayload, type ComposePreview, type JobRow, type Reservation } from "../storage/jobs.ts";
 import { discardUnregisteredForwardMime, forwardExecutionWindow, jobRetryLifetime, type ForwardResource } from "../storage/resources.ts";
 import { isWholeMailboxQuery, selectionNeedsPreview, Selections, type QuerySelector, type Selection } from "../storage/selections.ts";
 import { Context } from "./context.ts";
 import { Reader } from "./read.ts";
-import { appScopes, folderCopyChecksNewFolders, imapAppendRole, isDirectoryChange, isOutlookForwardSend, messagePreviewPermission, operationSelector, requirePermissionRevision, requireSendingName, requireSmtpVersion, transferRole, Writer, type Operation, type Plan, type Target } from "./write.ts";
+import { appScopes, editImageBody, folderCopyChecksNewFolders, imapAppendRole, isDirectoryChange, isOutlookForwardSend, messagePreviewPermission, operationSelector, requirePermissionRevision, requireSendingName, requireSmtpVersion, transferRole, Writer, type Operation, type Plan, type Target } from "./write.ts";
 import { mailboxMoveFolder, requireMailboxDestination } from "./mailbox-move.ts";
 import { runItems } from "../workflows/items.ts";
 
@@ -28,15 +29,15 @@ function isComposeOperation(op: Operation): op is ComposeOperation {
   return op.tool === "message_create" || op.tool === "message_reply" || op.tool === "message_forward" || op.tool === "message_send";
 }
 
-// Names and content share a source lookup. Only content can require a download per file.
-function attachmentRequests(provider: AccountRecord["provider"], rules: readonly FolderRule[], messages: number, files: number, content: boolean) {
+// Approval and dispatch both need the bytes, not just the names.
+function attachmentRequests(provider: AccountRecord["provider"], rules: readonly FolderRule[], messages: number, files: number) {
   if (!messages) return 0;
   if (provider === "imap") return 3; // DNS and one connection, including both folder checks.
   const gmail = provider === "gmail";
   const batches = Math.ceil(messages / (gmail ? metadataBatchSize : graphBatchSize));
   const names = rules.some(rule => rule.names?.length) ? (gmail ? 1 : batches) : 0;
   const checks = rules.length ? 2 * (batches + names) : 0;
-  return (gmail ? messages : Math.ceil(files / graphBatchSize)) + checks + (content ? files : 0);
+  return (gmail ? messages : Math.ceil(files / graphBatchSize)) + checks + files;
 }
 
 const needsNames = (rules: FolderRule[]) => rules.some(rule => rule.names?.length);
@@ -57,7 +58,6 @@ function imapSourceId(ctx: Context, target: Target) {
 function imapDraftRequests(ctx: Context, account: AccountRecord, targets: Target[],
   compose: Exclude<ComposeOperation, { tool: "message_send" }> | undefined, send: boolean) {
   const read = ctx.folderRules(account, "read");
-  const write = ctx.folderRules(account, "write");
   const results: (string | undefined)[] = [];
   let total = send ? 3 : 0; // One sender lookup for all existing drafts.
   for (const target of targets) {
@@ -76,7 +76,7 @@ function imapDraftRequests(ctx: Context, account: AccountRecord, targets: Target
       const dest = item.destination;
       const id = !dest || "folder_role" in dest && dest.folder_role === "inbox" ? ctx.refs.id(account.id, "folder", "INBOX")
         : "folder_id" in dest ? dest.folder_id : undefined;
-      if (write.length && (!id || imapFolderLookup(write, id))) total += 3;
+      // Resolve and authorize APPEND on the same connection as the insert.
       results.push(id);
     } else {
       // Draft APPEND resolves its path on the compose connection. The result
@@ -392,7 +392,7 @@ export class Jobs {
     const send = operation.tool === "message_send";
     const edit = operation.tool === "message_update" && operation.args.content;
     const compose = isComposeOperation(operation) && !send ? operation : undefined;
-    const withFiles = compose?.args.items.some(item => item.attachments?.length);
+    const withFiles = compose?.args.items.some(item => item.attachments?.length || "mime" in item && item.mime && "file_id" in item.mime);
     const composeBudget = !!compose && (withFiles || hasImap);
     const draftBudget = send || Boolean(edit && (edit.attachments?.length || hasImap || accounts.some(account => account.provider === "gmail")));
     if (draftBudget) {
@@ -401,6 +401,14 @@ export class Jobs {
         if (send && provider !== "gmail") queries++; // Sender lookup quota.
         // Gmail shares drafts.list pages. Each item reads metadata and MIME before its own update or send.
         if (provider === "gmail") {
+          if (operation.tool === "message_update" && operation.args.replace_received) {
+            // Metadata, raw MIME, pre-insert check, insert, both verification reads and trash.
+            // Resolve names before reading the body and again before each mutation.
+            const named = (["read", "modify", "move", "write"] as const).some(permission =>
+              needsNames(this.ctx.folderRules(group[0], permission)));
+            graphRequests -= (7 + (named ? 3 : 0)) * group.length + 2;
+            continue;
+          }
           graphRequests -= gmailDraftPageLimit + 3 * group.length;
           if (edit) {
             const restricted = this.ctx.folderRules(group[0], "read").length > 0;
@@ -415,6 +423,7 @@ export class Jobs {
       const account = accounts[i];
       const rules = this.ctx.folderRules(account, "read");
       const delivery = appScopes(operation, target.index).includes("mail.send");
+      if (operation.tool === "message_update" && operation.args.replace_received && !operation.args.content?.attachments?.length) queries++;
       if (delivery) queries++; // Check authorization and cancellation at dispatch.
       if (!delivery || rules.length) queries++; // Result visibility.
       if (account.provider === "outlook") graphQueries += 2; // Read cooldown and throttling.
@@ -425,10 +434,16 @@ export class Jobs {
         graphQueries += 3 + Number(edit.attachments.length > 0); // Draft, first catalog page, PATCH and optional upload.
       }
       const files = edit ? edit.attachments : compose?.args.items[target.index].attachments;
-      if (files?.length) {
+      const item = edit || compose?.args.items[target.index];
+      const uploads = files?.filter(file => file.source === "upload").length ?? 0;
+      const eml = item && "mime" in item && item.mime && "file_id" in item.mime;
+      queries += Number(uploads > 0) + Number(!!eml);
+      graphRequests -= uploads + Number(!!eml);
+      const existing = files?.filter(file => file.source === "existing");
+      if (existing?.length) {
         queries++; // One read quota reservation per item, shared by all files and folder checks.
-        const sources = new Set(files.map(file => file.message_id));
-        const reads = attachmentRequests(account.provider, rules, sources.size, files.length, true);
+        const sources = new Set(existing.map(file => file.message_id));
+        const reads = attachmentRequests(account.provider, rules, sources.size, existing.length);
         if (account.provider === "outlook") {
           graphMinimum += reads;
           graphQueries += reads - 1; // The quota reservation covers the first cooldown check.
@@ -572,6 +587,7 @@ export class Jobs {
       plan.selectionId = selection.id;
     } else {
       targets = await this.writer.targets(operation);
+      if (isComposeOperation(operation) && operation.tool !== "message_send") plan.senderNamePriority = "request";
       plan.accountVersions = Object.fromEntries(targets.map(target => [target.accountId, target.authVersion]));
       const senderNames = targets.flatMap(target => target.senderName === undefined ? [] : [[target.accountId, target.senderName]]);
       if (senderNames.length) plan.senderNames = Object.fromEntries(senderNames);
@@ -628,6 +644,15 @@ export class Jobs {
       let forward: { id: string; files: Record<number, ForwardResource> } | undefined;
       if (isComposeOperation(operation)) {
         const accounts = await this.writer.submissionAccounts(operation, targets);
+        // Keep the reviewed default separate from the request. Item idempotency
+        // must distinguish an omitted From from an explicitly chosen sender.
+        if (!options.dry_run && operation.tool !== "message_send") {
+          for (const [index, item] of operation.args.items.entries()) {
+            if (item.action !== "draft" || item.from || "mime" in item && item.mime) continue;
+            const account = accounts[index];
+            (plan.draftFrom ??= {})[account.id] ??= senderAddress(account);
+          }
+        }
         // Outlook forward MIME must be frozen during the original request.
         if (!options.dry_run && accounts.some((account, i) => isOutlookForwardSend(operation, i, account))) {
           forward = { id: crypto.randomUUID(), files: {} };
@@ -640,7 +665,8 @@ export class Jobs {
       let created = false;
       try {
         const segment = selectionPreview ? undefined : await this.writer.preview(operation, targets, count, plan.moveDestination,
-            { deferFolderCopyChecks: !options.dry_run || queueFolderCopyPreview === true, reviewForward: mustConfirm, forwardJob: forward });
+            { deferFolderCopyChecks: !options.dry_run || queueFolderCopyPreview === true, reviewForward: mustConfirm,
+              forwardJob: forward, draftFrom: plan.draftFrom });
         if (segment && segment.checked < count) return this.queueComposePreview(plan, targets, options, key, segment);
         const preview = selectionPreview ?? segment!.preview;
         plan.snapshots = segment?.snapshots;
@@ -752,15 +778,18 @@ export class Jobs {
 
   private previewEnd(operation: ComposeOperation, accounts: AccountRecord[], start: number, reviewForward: boolean) {
     // Leave headroom for credentials, quota checks and checkpointing. Price each source once per mailbox.
-    const sources = new Map<string, { messages: Set<string>; files: Set<string>; cost: number }>();
-    let requests = 0;
+    const sources = new Map<string, { messages: Set<string>; files: Set<string>; uploads: Set<string>; cost: number }>();
+    const originals = new Set<string>();
+    const appended = new Set<string>();
+    let requests = 0, emlBytes = 0, appendBytes = 0;
     for (let i = start; i < accounts.length; i++) {
       const account = accounts[i];
       const item = operation.tool === "message_send" ? undefined : operation.args.items[i];
       const role = account.provider === "imap" && item && imapAppendRole(item);
       const checkDestination = !role && item && item.action !== "send" && this.ctx.folderRules(account, "write").length > 0;
-      if (operation.tool === "message_create" && !item?.attachments?.length && !role && !checkDestination) continue;
-      const group = sources.get(account.id) ?? { messages: new Set<string>(), files: new Set<string>(), cost: 0 };
+      const raw = item && "mime" in item ? item.mime : undefined;
+      if (operation.tool === "message_create" && !raw && !item?.attachments?.length && !role && !checkDestination) continue;
+      const group = sources.get(account.id) ?? { messages: new Set<string>(), files: new Set<string>(), uploads: new Set<string>(), cost: 0 };
       if (!sources.has(account.id)) {
         sources.set(account.id, group);
         requests += 4;
@@ -792,12 +821,35 @@ export class Jobs {
           }
         }
         if (checkDestination) requests += account.provider === "imap" ? 3 : 2;
+        if (raw && "file_id" in raw && !originals.has(raw.file_id)) {
+          emlBytes += this.writer.uploadSize(operation, account.id, raw.file_id);
+          if (i > start && emlBytes > maxBinary) return i;
+          originals.add(raw.file_id);
+          group.uploads.add(raw.file_id);
+        }
+        // Keep at most one attachment budget in memory for MIME assembly.
+        // Mailbox sizes are unknown until download, so reserve one full set.
+        const beforeAppend = appendBytes;
+        let newMailboxFiles = false;
         for (const file of item.attachments ?? []) {
+          if (raw) {
+            const id = file.source === "upload" ? file.file_id : file.attachment_id;
+            if (!appended.has(id)) {
+              appended.add(id);
+              if (file.source === "upload") appendBytes += this.writer.uploadSize(operation, account.id, id);
+              else newMailboxFiles = true;
+            }
+          }
+          if (file.source === "upload") { group.uploads.add(file.file_id); continue; }
           group.messages.add(file.message_id);
           group.files.add(file.attachment_id);
         }
-        // All IMAP append roles and attachment metadata share one connection.
-        const cost = Math.max(group.cost, role ? 3 : attachmentRequests(account.provider, readRules, group.messages.size, group.files.size, false));
+        // The per-message limit already covers uploads in this same set.
+        if (newMailboxFiles) appendBytes = beforeAppend + maxBinary;
+        if (i > start && appendBytes > maxBinary) return i;
+        // IMAP append roles and file digests share one connection. Each unique
+        // upload needs a single R2 read for this mailbox and segment.
+        const cost = Math.max(group.cost, group.uploads.size + (role ? 3 : attachmentRequests(account.provider, readRules, group.messages.size, group.files.size)));
         requests += cost - group.cost;
         group.cost = cost;
       }
@@ -811,6 +863,11 @@ export class Jobs {
     const op = plan.operation;
     if (!isComposeOperation(op) && op.tool !== "folder_delete" && op.tool !== "tag_delete"
       && !isDirectoryChange(op) && !messagePreviewPermission(op)) invalid("Invalid operation preview.");
+    // Effects are positional. A missing earlier preview would shift every
+    // subsequent body onto the wrong target on the confirmation page.
+    if (!dryRun && (isComposeOperation(op) || editImageBody(op)) && payload.effects.length !== offset) {
+      throw new MailcpError("CONFLICT", "The per-message preview is incomplete. Submit a new request.");
+    }
     if (plan.moveDestination) {
       const destination = await this.writer.moveDestination(op, Object.keys(plan.accountVersions));
       if (!destination || destination.account.id !== plan.moveDestination.accountId
@@ -838,7 +895,8 @@ export class Jobs {
     // Folder discovery and membership checks stop at a whole target when the meter runs out.
     const end = isComposeOperation(op) ? this.previewEnd(op, accounts, offset, reviewForward) : pending.length;
     const segment = await this.writer.preview(op, pending.slice(offset, end), targets.length, plan.moveDestination,
-      { deferFolderCopyChecks: false, reviewForward, priorTargets: isDirectoryChange(op) ? pending.slice(0, offset) : undefined });
+      { deferFolderCopyChecks: false, reviewForward, draftFrom: plan.draftFrom,
+        priorTargets: isDirectoryChange(op) ? pending.slice(0, offset) : undefined });
     appendPreview(payload, segment);
     const complete = payload.offset === pending.length;
     const summary = complete ? { ...segment.preview, accounts: [...new Set(accounts.map(account => account.address))],

@@ -5,10 +5,10 @@ import type { SharedFolderRole } from "../domain/scopes.ts";
 import {
   type BeforeRemoveMessage, type BeforeSend, type Binary, type CheckAttachmentSources, type Destination, type Draft, type DraftAttachmentSource, type DraftSnapshot,
   type FolderCopy, type FolderDirectory, type FolderQuery, type ForwardSnapshot, type MailFlags, type MailMutation, type MailProvider, type MailQuery, type MailRead,
-  type MutationResult, PartialMutation, type ProviderContext, type TagQuery, native, readConversationSource, relatedSource,
+  type MutationResult, PartialMutation, type ProviderContext, type SendContent, type TagQuery, native, readConversationSource, relatedSource,
 } from "../domain/provider.ts";
 import { MailcpError, invalid, missing, unsupported, unsupportedFilter, upstreamError } from "../domain/errors.ts";
-import { checkSize, cleanHtml, presentBody, quoteMessage, recipientCheck, relatedDraft } from "./mime.ts";
+import { approvalHtml, checkSize, cleanHtml, fileIdentity, presentBody, quoteMessage, recipientCheck, relatedDraft, reviewBody, reviewForwardHtml } from "./mime.ts";
 import { requireRecipients } from "../domain/recipient-policy.ts";
 import type { OutlookDirectory, OutlookMailbox } from "../storage/outlook.ts";
 import { freeWorkflowSubrequests } from "../env.ts";
@@ -454,7 +454,7 @@ export class Outlook implements MailProvider {
     return files;
   }
 
-  async draftSnapshot(ref: Ref<"message">, expectedSenderName?: string | null): Promise<DraftSnapshot> {
+  async draftSnapshot(ref: Ref<"message">, expectedSenderName?: string | null, changes?: SendContent): Promise<DraftSnapshot> {
     const path = this.messagePath(native(ref));
     const draft = await this.api.data<GraphMessage>("get", path, { $select: `${messageFields},changeKey,body` }, undefined, {
       Prefer: 'IdType="ImmutableId", outlook.body-content-type="html"',
@@ -462,24 +462,24 @@ export class Outlook implements MailProvider {
     if (!draft.isDraft) invalid("Only a draft can be sent.");
     const revision = draft.changeKey;
     if (!revision) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Outlook did not return a draft version.");
-    const message = this.mapMessage(draft);
+    const message = { ...this.mapMessage(draft), ...changes };
     recipientCheck(message);
     requireRecipients(this.ctx.account, this.ctx.sendAllowlist, message);
     const draftSenderName = message.from?.name ?? null;
-    const sender = senderAddress(this.ctx.account, message.from, expectedSenderName);
-    const content = draft.body?.content ?? "";
-    const html = draft.body?.contentType?.toLowerCase() === "html";
-    message.body = html ? presentBody(undefined, content, "text") : { type: "text", content };
+    const sender = changes?.from ?? senderAddress(this.ctx.account, message.from, expectedSenderName);
+    const html = changes?.body ? changes.body.type === "html" : draft.body?.contentType?.toLowerCase() === "html";
+    const content = changes?.body ? (html ? cleanHtml(changes.body.content) : changes.body.content) : draft.body?.content ?? "";
+    message.body = { type: "text", content: reviewBody({ type: html ? "html" : "text", content }, { retainedImages: true }) };
     message.attachments = await this.attachments(ref);
     const files = await this.draftFiles(path, message.attachments);
     const current = await this.api.data<GraphMessage>("get", path, { $select: "changeKey,isDraft" });
     if (!current.isDraft || current.changeKey !== revision) {
       throw new MailcpError("CONFLICT", "The Outlook draft changed while reading its contents.");
     }
-    const payload = { message: { subject: draft.subject, from: writeAddress(sender), body: { contentType: html ? "html" : "text", content },
+    const payload = { message: { subject: message.subject, from: writeAddress(sender), body: { contentType: html ? "html" : "text", content },
       toRecipients: message.to.map(writeAddress), ccRecipients: message.cc.map(writeAddress), bccRecipients: message.bcc?.map(writeAddress),
       replyTo: message.reply_to?.map(writeAddress), importance: message.importance, attachments: files.length ? files : undefined } };
-    return { message, revision, send: async beforeSend => {
+    return { message, revision, htmlMarkup: html ? approvalHtml(content) : undefined, send: async beforeSend => {
       await this.api.data("post", "/me/sendMail", undefined, payload, undefined,
         beforeSend && (() => beforeSend(draftSenderName)));
       return { accepted: true, previous_id: message.id, resulting_ref: "unresolved", retainsSource: true,
@@ -496,7 +496,6 @@ export class Outlook implements MailProvider {
     if (!revision) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Outlook did not return a source message version.");
     const message = this.mapMessage(source);
     const originalHtml = source.body?.contentType?.toLowerCase() === "html" ? source.body.content : undefined;
-    if (source.body) message.body = presentBody(originalHtml === undefined ? source.body.content : undefined, originalHtml, "text");
     const attachments = message.attachments = await this.attachments(ref);
     const files: Binary[] = [];
     let remaining = maxOutlookAttachments;
@@ -509,6 +508,8 @@ export class Outlook implements MailProvider {
     if (current.changeKey !== revision) {
       throw new MailcpError("CONFLICT", "The Outlook source changed while reading its contents.");
     }
+    if (source.body) message.body = originalHtml === undefined
+      ? { type: "text", content: source.body.content ?? "" } : reviewForwardHtml(originalHtml, files);
     return { message, files, originalHtml };
   }
 
@@ -554,7 +555,7 @@ export class Outlook implements MailProvider {
 
   async draftAttachments(sources: readonly DraftAttachmentSource[], maximum: number, checkFolders?: CheckAttachmentSources) {
     let remaining = Math.min(maximum, maxOutlookAttachments);
-    return this.readDraftFiles(sources, checkFolders, "", async (path, item) => {
+    return this.readDraftFiles(sources, checkFolders, async (path, item) => {
       const file = await this.attachmentContent(path, item, remaining, false);
       remaining -= file.data.byteLength;
       return file;
@@ -562,7 +563,8 @@ export class Outlook implements MailProvider {
   }
 
   async previewDraftInputs(sources: readonly DraftAttachmentSource[], checkFolders?: CheckAttachmentSources) {
-    return this.readDraftFiles(sources, checkFolders, "?$select=id,name", (_, item) => item.name ?? "attachment");
+    return this.readDraftFiles(sources, checkFolders, async (path, item, source) =>
+      fileIdentity(await this.attachmentContent(path, item, maxOutlookAttachments, false), source.keepData));
   }
 
   async reviewAttachments(sources: readonly DraftAttachmentSource[], includeSubject: boolean,
@@ -633,8 +635,8 @@ export class Outlook implements MailProvider {
   }
 
   private async readDraftFiles<T>(sources: readonly DraftAttachmentSource[], checkFolders: CheckAttachmentSources | undefined,
-    query: string, read: (path: string, item: GraphAttachment) => T | Promise<T>) {
-    const paths = sources.map(source => this.draftFilePath(source) + query);
+    read: (path: string, item: GraphAttachment, source: DraftAttachmentSource) => T | Promise<T>) {
+    const paths = sources.map(source => this.draftFilePath(source));
     // Each source has exactly one parent. Verify every parent both before and after reading the files.
     const verify = async () => {
       if (!checkFolders) return;
@@ -650,7 +652,7 @@ export class Outlook implements MailProvider {
       for (const [index, path] of group.entries()) {
         const item = items[index];
         if (!item || item.id !== sources[i + index].ref.parts[1]) missing();
-        files.push(await read(path, item));
+        files.push(await read(path, item, sources[i + index]));
       }
     }
     await verify();
@@ -916,6 +918,7 @@ export class Outlook implements MailProvider {
     const path = this.messagePath(id, op.expectedFolderIds);
     requireMessageChanges("outlook", op.flags, op);
     if (op.draft) {
+      if (op.checkReplacement || op.draft.raw) unsupported("Outlook can only update structured draft fields.");
       const current = await this.message(op.message, { format: "metadata" });
       this.checkSourceFolder(op.expectedFolderIds, current.folder_ids[0]);
       if (!current.is_draft) invalid("Only a draft's content can be edited.");
@@ -979,6 +982,19 @@ export class Outlook implements MailProvider {
     switch (op.action) {
       case "message_create": {
         if (op.mode === "insert") return unsupported("Outlook v1.0 does not support direct insertion.");
+        if (op.draft.raw) {
+          const content = op.draft.raw.toString("base64");
+          checkSize(content.length, maxOutlookForwardBody);
+          const headers = { "Content-Type": "text/plain" };
+          if (op.mode === "send") {
+            recipientCheck(op.draft);
+            requireRecipients(this.ctx.account, this.ctx.sendAllowlist, op.draft);
+            await this.api.data("post", "/me/sendMail", undefined, content, headers, beforeSend);
+            return { accepted: true, resulting_ref: "unresolved" as const };
+          }
+          const draft = await this.api.data<GraphMessage>("post", messages, undefined, content, headers);
+          return this.result("message", draft.id);
+        }
         const message = this.encodeDraft(op.draft, true);
         if (op.mode === "send") {
           recipientCheck(op.draft);
@@ -990,7 +1006,7 @@ export class Outlook implements MailProvider {
         return this.result("message", draft.id);
       }
       case "message_update": return this.update(op);
-      case "message_send": return (await this.draftSnapshot(op.message, op.expectedSenderName)).send(beforeSend);
+      case "message_send": return (await this.draftSnapshot(op.message, op.expectedSenderName, op.content)).send(beforeSend);
       case "message_forward":
       case "message_reply": {
         const reply = op.action === "message_reply";

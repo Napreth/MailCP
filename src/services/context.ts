@@ -494,7 +494,10 @@ export class Context {
         kind => this.reserveOutlookRequest(account, kind), budget?.spendExternal);
       built = { mail: new Outlook(args, graph, mailbox, this.remainingDraftRequests), token: credential.access_token };
     } else if (account.provider === "gmail" && credential.kind === "oauth") {
-      built = { mail: new Gmail(args, credential.access_token, this.search?.budget.fetch, this.syncDraftIndexes?.get(key),
+      // One adapter serves the mailbox throughout a preview segment. Reuse
+      // drafts.list pages, but still fetch and verify each draft's own MIME.
+      const draftIndex = this.syncDraftIndexes?.get(key) ?? (this.search && new GmailDraftIndex());
+      built = { mail: new Gmail(args, credential.access_token, this.search?.budget.fetch, draftIndex,
         this.meterMail ? this.syncBudget : undefined), token: credential.access_token };
     } else if (account.provider === "imap" && credential.kind === "imap") {
       built = { mail: new Imap(args, credential, this.meterMail ? this.syncBudget?.spendExternal : this.search?.budget.spendExternal) };

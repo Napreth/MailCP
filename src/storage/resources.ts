@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import type { Binary } from "../domain/provider.ts";
 import type { AccountRecord } from "../domain/account.ts";
-import { MailcpError, unsupported } from "../domain/errors.ts";
+import { MailcpError, invalid, unsupported } from "../domain/errors.ts";
 import { cut } from "../domain/text.ts";
 import { adminApiPath, adminOrigin } from "../env.ts";
 import type { Context } from "../services/context.ts";
+import { checkSize, maxBinary } from "../providers/mime.ts";
 
 const ordinaryLifetime = 86_400_000;
 export const jobRetryLifetime = ordinaryLifetime;
@@ -31,6 +33,84 @@ function downloadLink(ctx: Context, file: StoredDownload): Download {
 
 export function temporaryBucket(env: { TEMP?: R2Bucket }) {
   return env.TEMP ?? unsupported("Temporary binary resources require an R2 binding.");
+}
+
+export function fileDigest(data: Uint8Array) {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function uploadBinding(ctx: Context, id: string, file: Binary) {
+  return ctx.refs.hash("upload", [id, ctx.access.version, file.name, file.mimeType, fileDigest(file.data)]);
+}
+
+// Binary POSTs use the same OAuth resource and live grant as the MCP tools.
+// A registration is immutable. No client-supplied R2 keys or remote URLs.
+export async function uploadFile(ctx: Context, request: Request) {
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const query = new URL(request.url).searchParams;
+  const accountId = query.get("account_id") ?? "";
+  const name = query.get("name")?.trim();
+  const mimeType = request.headers.get("content-type")?.split(";")[0].trim() || "application/octet-stream";
+  if (!name || name.length > 250 || /[\u0000-\u001f\u007f/\\]/.test(name) ||
+      !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(mimeType)) invalid("Provide a filename and MIME type.");
+  const scopes = ctx.access.scopes.get(accountId);
+  const scope = (["mail.create", "mail.send", "mail.insert", "mail.draft.edit"] as const).find(value => scopes?.has(value));
+  if (!scope) throw new MailcpError("PERMISSION_DENIED", "Select an authorized destination account.");
+  const account = await ctx.require(accountId, [scope]);
+  const bucket = temporaryBucket(ctx.env);
+  checkSize(Number(request.headers.get("content-length")), maxBinary);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (request.body) for await (const chunk of request.body) {
+    size += chunk.byteLength;
+    checkSize(size, maxBinary);
+    chunks.push(chunk);
+  }
+  const file = { name, mimeType, data: Buffer.concat(chunks) };
+  const id = crypto.randomUUID();
+  const stored = await bucket.put(keyFor(id), file.data);
+  if (!stored) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Could not store the file.");
+  const at = stored.uploaded.getTime();
+  await ctx.env.DB.prepare("INSERT INTO attachment_resources (id,user_id,account_id,grant_id,name,mime_type,size,purpose,source_ref,account_version,stored_at) VALUES (?,?,?,?,?,?,?,'upload',?,?,?)")
+    .bind(id, ctx.access.userId, accountId, ctx.access.grantId, name, mimeType, size, uploadBinding(ctx, id, file), account.auth_version, at).run();
+  return Response.json({ file_id: id, name, mime_type: mimeType, size, sha256: fileDigest(file.data),
+    expires_at: new Date(at + ordinaryLifetime).toISOString() }, { headers: { "cache-control": "no-store" } });
+}
+
+interface Registration {
+  id: string; account_id: string; name: string; mime_type: string; size: number; source_ref: string; retained_until: number;
+}
+
+// One indexed lookup for all referenced uploads. Submission never needs to
+// materialize a batch of EMLs in memory. Execution always uses a fresh lookup.
+export async function uploadRegistrations(ctx: Context, ids: Iterable<string>) {
+  const keys = [...new Set(ids)];
+  if (!keys.length) return new Map<string, Registration>();
+  const { results } = await ctx.env.DB.prepare("SELECT r.id,r.account_id,r.name,r.mime_type,r.size,r.source_ref,r.retained_until FROM attachment_resources r " +
+    "JOIN accounts a ON a.id=r.account_id AND a.user_id=r.user_id AND a.auth_version=r.account_version " +
+    "WHERE r.id IN (SELECT value FROM json_each(?)) AND r.user_id=? AND r.grant_id=? AND r.purpose='upload' AND r.job_id IS NULL AND r.retained_until>?")
+    .bind(JSON.stringify(keys), ctx.access.userId, ctx.access.grantId, Date.now()).all<Registration>();
+  return new Map(results.map(row => [row.id, row]));
+}
+
+export function registeredUpload(rows: Map<string, Registration>, accountId: string, id: string) {
+  const row = rows.get(id);
+  if (!row || row.account_id !== accountId || row.retained_until <= Date.now()) {
+    throw new MailcpError("CONFLICT", "Upload unavailable or expired. Upload the file again.");
+  }
+  checkSize(row.size, maxBinary);
+  return row;
+}
+
+export async function loadUpload(ctx: Context, accountId: string, id: string, rows?: Map<string, Registration>) {
+  const row = registeredUpload(rows ?? await uploadRegistrations(ctx, [id]), accountId, id);
+  const object = await temporaryBucket(ctx.env).get(keyFor(id));
+  if (!object || object.size !== row.size) throw new MailcpError("CONFLICT", "Upload unavailable or expired. Upload the file again.");
+  const file = { name: row.name, mimeType: row.mime_type, data: Buffer.from(await object.arrayBuffer()) };
+  if (Date.now() >= row.retained_until || row.source_ref !== uploadBinding(ctx, id, file)) {
+    throw new MailcpError("CONFLICT", "Upload changed or expired. Upload the file again.");
+  }
+  return file;
 }
 
 function forwardBinding(ctx: Context, job: string, ordinal: number, id: string) {

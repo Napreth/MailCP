@@ -4,20 +4,22 @@ import type { FolderRole, Message } from "../domain/model.ts";
 import type { RefKind } from "../domain/references.ts";
 import { allowsFolders } from "../domain/scopes.ts";
 import { shorten } from "../domain/text.ts";
+import { fileDigest, loadUpload } from "../storage/resources.ts";
+import { mimeInput, mimeReview } from "../services/mime-input.ts";
 import type { Context } from "../services/context.ts";
 import type { Effect, Operation } from "../services/write.ts";
 import { gmailImplicitRemovals } from "../providers/gmail.ts";
 import type { ApprovalReview } from "../storage/jobs.ts";
-import { aiFrom, maxBinary, presentBody } from "../providers/mime.ts";
+import { approvalHtml, cleanHtml, maxBinary, reviewBody } from "../providers/mime.ts";
 
-export type ReviewDetail = "draft" | "send" | "insert" | "metadata" | "text" | "html" | "raw" | "resource" | "attachmentText"
+export type ReviewDetail = "draft" | "send" | "insert" | "metadata" | "text" | "html" | "raw" | "mime" | "mimeWrite" | "appendAttachments" | "resource" | "attachmentText"
   | "firstPage" | "continuation" | "defaultOrder" | "receivedAt" | "sentAt" | "asc" | "desc"
   | "headers" | "attachmentMetadata" | "noQuotes" | "markRead" | "markUnread" | "star" | "unstar" | "flag" | "unflag"
   | "low" | "normal" | "high" | "clearAttachments" | "replaceAttachments" | "clearLabels" | "clearCategories"
-  | "clear" | "clearBody" | "clearSubject" | "replaceBody" | "root" | "moveWithinMailbox" | "moveAcrossMailboxes";
+  | "clear" | "clearBody" | "clearSubject" | "replaceBody" | "replaceReceived" | "root" | "moveWithinMailbox" | "moveAcrossMailboxes";
 export type ReviewValue = string | { role: FolderRole } | { checked: boolean } | { relation: NonNullable<MessageFilter["relation"]> }
   | { detail: ReviewDetail } | { file: string; name?: string };
-export type ReviewField = { label: "account" | "from" | "to" | "cc" | "bcc" | "replyTo" | "query" | "subject" | "folder" | "destination" | "before" | "after"
+export type ReviewField = { label: "account" | "from" | "senderHeader" | "to" | "cc" | "bcc" | "replyTo" | "query" | "subject" | "folder" | "destination" | "before" | "after"
   | "newSubject" | "name" | "color" | "attachments" | "originalAttachments" | "maxCount" | "labels" | "categories" | "thread" | "related" | "relation" | "excluded"
   | "read" | "starred" | "flagged" | "draft" | "answered" | "forwarded" | "hasAttachments" | "action" | "access" | "importance"
   | "addLabels" | "removeLabels" | "replaceLabels" | "addCategories" | "removeCategories" | "replaceCategories"
@@ -31,6 +33,7 @@ export interface ConfirmationPreview {
   accounts: string[];
   fields: ReviewField[];
   entries: { title?: string; fields: ReviewField[]; body?: string; bodyTruncated?: boolean;
+    htmlText?: string; htmlMarkup?: string; htmlTruncated?: boolean; calendarText?: string;
     quote?: string; quoteTruncated?: boolean; unavailable?: boolean }[];
   destructive: boolean;
   recursive: boolean;
@@ -110,6 +113,11 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
   function add(target: ReviewField[], label: ReviewField["label"], ...values: (ReviewValue | undefined | null)[]) {
     const present = values.filter((value): value is ReviewValue => Boolean(value));
     if (present.length) target.push({ label, values: present });
+  }
+
+  function bodyChange(detail: ReviewField[], preview?: string) {
+    // An HTML override may consist entirely of images removed before writing.
+    add(detail, "action", { detail: preview ? "replaceBody" : "clearBody" });
   }
 
   function visibleItems<T>(items: T[]) {
@@ -397,6 +405,10 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
   }
 
   let targetRefs = targetsPage?.refs;
+  // An edit can keep different inline images on each target. Page the saved
+  // body previews in exactly the same order as the deduplicated message IDs.
+  const editEffects = operation?.tool === "message_update" && stored.effects?.length ? stored.effects : undefined;
+  const targetBodies = editEffects && editEffects.length > 1 && !editEffects[0].attachments ? visibleItems(editEffects) : undefined;
   if (targetsPage) preview.targetPage = { page: targetsPage.page, pages: targetsPage.pages };
   if (query) await selectorView(query);
   if (read) {
@@ -418,17 +430,18 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       if (read.tool === "message_get") {
         const format = read.input.format ?? defaultReadFormats.message_get;
         const details: ReviewDetail[] = [format];
-        if (format !== "raw") {
+        if (format !== "raw" && format !== "mime") {
           if (read.input.include_headers) details.push("headers");
           if (read.input.include_attachment_metadata) details.push("attachmentMetadata");
           if (format === "text" && read.input.include_quoted_text === false) details.push("noQuotes");
         }
         add(fields, "access", ...details.map(detail => ({ detail })));
-        if (format === "text" || format === "html") {
-          add(fields, "totalChars", String(read.input.budget?.max_total_chars ?? defaultReadLimits.totalChars));
-          add(fields, "charsPerMessage", String(read.input.budget?.max_chars_per_message ?? defaultReadLimits.charsPerMessage));
+        if (format === "text" || format === "html" || format === "mime") {
+          const mimeLimit = format === "mime" ? defaultReadLimits.mimeChars : undefined;
+          add(fields, "totalChars", String(read.input.budget?.max_total_chars ?? mimeLimit ?? defaultReadLimits.totalChars));
+          add(fields, "charsPerMessage", String(read.input.budget?.max_chars_per_message ?? mimeLimit ?? defaultReadLimits.charsPerMessage));
         }
-        preview.attachments = format === "raw";
+        preview.attachments = format === "raw" || format === "mime";
       } else add(fields, "pageLimit", String(read.input.limit ?? defaultReadLimits.page));
     } else if (read.tool === "attachment_get") {
       const files = read.input.items.slice(stored.attachmentOffset ?? 0);
@@ -534,22 +547,53 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
     }
     if (operation.tool === "message_update" && operation.args.content) {
       const content = operation.args.content;
-      const body = content.body && presentBody(content.body.type === "text" ? content.body.content : undefined,
-        content.body.type === "html" ? content.body.content : undefined, "text").content;
+      const accountId = operation.args.selector.type === "ids" ? ctx.refs.parse(operation.args.selector.message_ids[0], "message").account : "";
+      const raw = content.mime && await mimeInput(ctx, accountId, content.mime);
+      const review = raw && mimeReview(raw);
+      const body = review?.body.content ?? (targetBodies ? undefined : editEffects?.[0].body_preview ?? (content.body && reviewBody(content.body)));
       const detail: ReviewField[] = [];
+      if (operation.args.replace_received) add(detail, "action", { detail: "replaceReceived" });
+      if (raw && review) {
+        add(detail, "action", { detail: "mimeWrite" });
+        add(detail, "from", ...raw.from.map(displayAddress));
+        add(detail, "senderHeader", ...raw.sender.map(displayAddress));
+        add(detail, "subject", raw.draft.subject);
+        add(detail, "replyTo", ...raw.draft.replyTo?.map(displayAddress) ?? []);
+        add(detail, "attachments", ...review.files);
+      }
+      if (content.from) add(detail, "from", displayAddress(content.from));
       for (const key of ["to", "cc", "bcc"] as const) {
-        const addresses = content[key];
+        const addresses = raw?.draft[key] ?? content[key];
         if (addresses?.length) add(detail, key, ...addresses.map(displayAddress));
         else if (addresses) add(detail, key, { detail: "clear" });
       }
       if (content.subject === "") add(detail, "action", { detail: "clearSubject" });
-      else add(detail, "newSubject", content.subject);
-      if (content.body) add(detail, "action", { detail: content.body.content ? "replaceBody" : "clearBody" });
+      else add(detail, operation.args.replace_received ? "subject" : "newSubject", content.subject);
+      if (content.body && !targetBodies) bodyChange(detail, body);
       if (content.attachments) {
-        add(detail, "action", { detail: content.attachments.length ? "replaceAttachments" : "clearAttachments" });
-        add(detail, "attachments", ...(await fileViews(content.attachments, false)).map(file => file.value));
+        add(detail, "action", { detail: raw ? "appendAttachments" : content.attachments.length ? "replaceAttachments" : "clearAttachments" });
+        const existing = await fileViews(content.attachments.filter(item => item.source === "existing"), false);
+        const values: ReviewValue[] = [];
+        for (const [index, item] of content.attachments.entries()) {
+          const reviewed = editEffects?.[0].attachments?.[index];
+          if (item.source === "existing") {
+            // The current folder check still controls whether the saved name is visible.
+            const { value } = existing.shift()!;
+            if (value.name !== undefined && reviewed) value.name = reviewed;
+            values.push(value);
+          } else if (reviewed) values.push(reviewed);
+          else {
+            const file = await loadUpload(ctx, accountId, item.file_id);
+            values.push(file.name + " · SHA-256 " + fileDigest(file.data).slice(0, 16));
+          }
+        }
+        add(detail, "attachments", ...values);
       }
-      entries.push({ fields: detail, body: shorten(body, 1000), bodyTruncated: (body?.length ?? 0) > 1000 });
+      const markup = review?.htmlMarkup ?? (targetBodies ? undefined : editEffects?.[0].html_markup ??
+        (content.body?.type === "html" ? approvalHtml(cleanHtml(content.body.content)) : undefined));
+      if (detail.length) entries.push({ fields: detail, body: shorten(body, 1000),
+        calendarText: review?.calendar, htmlMarkup: shorten(markup, 4000), htmlTruncated: editEffects?.[0].html_truncated ?? (markup?.length ?? 0) > 4000,
+        bodyTruncated: editEffects?.[0].body_truncated ?? (body?.length ?? 0) > 1000 });
     }
     const folders = folderItems(operation);
     if (folders) await showFolders(folders);
@@ -557,7 +601,7 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
     if (operation.tool === "tag_delete") await showTags([...new Set(operation.args.tag_ids)].map(tag_id => ({ tag_id })));
   }
 
-  if (stored.effects?.length) {
+  if (stored.effects?.length && !editEffects) {
     const created = operation?.tool === "message_create" ? operation.args.items : [];
     const sendIds = operation?.tool === "message_send" ? [...new Set(operation.args.message_ids)] : [];
     // Keep original indexes across pages: actions, attachment references and effects are parallel arrays.
@@ -589,18 +633,25 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       if (item?.action === "insert") {
         const destination = item.destination ?? { folder_role: "inbox" };
         add(detail, "destination", "folder_role" in destination ? { role: destination.folder_role } : path(destination.folder_id));
-        add(detail, "from", displayAddress(aiFrom));
-        add(detail, "read", { checked: item.is_read === true });
-      } else add(detail, "from", displayAddress({ address: effect.account, name: effect.senderName }));
-      add(detail, "to", ...effect.to ?? []);
-      add(detail, "cc", ...effect.cc ?? []);
-      add(detail, "bcc", ...effect.bcc ?? []);
+      }
+      if (effect.mime) add(detail, "action", { detail: "mimeWrite" });
+      add(detail, "from", ...effect.authors ?? [displayAddress({ address: effect.account, name: effect.senderName })]);
+      add(detail, "senderHeader", effect.senderHeader);
+      if (item?.action === "insert") add(detail, "read", { checked: item.is_read === true });
+      const overrides = operation?.tool === "message_send" ? operation.args.content : undefined;
+      for (const key of ["to", "cc", "bcc"] as const) {
+        if (overrides?.[key]?.length === 0) add(detail, key, { detail: "clear" });
+        else add(detail, key, ...effect[key] ?? []);
+      }
+      if (overrides?.subject === "") add(detail, "action", { detail: "clearSubject" });
+      if (overrides?.body) bodyChange(detail, effect.body_preview);
       add(detail, "replyTo", ...effect.replyTo ?? []);
       const references = operation?.tool === "message_create" || operation?.tool === "message_reply" || operation?.tool === "message_forward"
         ? operation.args.items[index].attachments : undefined;
+      if (effect.mime && references?.length) add(detail, "action", { detail: "appendAttachments" });
       const files = effect.attachments?.map((name, i) => {
         const ref = references?.[i];
-        const file = ref ? ctx.refs.hash("review-file", [ref.message_id, ref.attachment_id]).slice(0, 10) : effect.draftFiles?.[i];
+        const file = ref?.source === "existing" ? ctx.refs.hash("review-file", [ref.message_id, ref.attachment_id]).slice(0, 10) : effect.draftFiles?.[i];
         return file ? { file, name } : name;
       });
       add(detail, "attachments", ...files ?? []);
@@ -609,6 +660,7 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
         return file ? { file, name } : name;
       }) ?? []);
       entries.push({ title: effect.subject, fields: detail, body: effect.body_preview, bodyTruncated: effect.body_truncated,
+        htmlMarkup: effect.html_markup, htmlText: effect.html_preview, htmlTruncated: effect.html_truncated, calendarText: effect.calendar_preview,
         quote: effect.quote_preview, quoteTruncated: effect.quote_truncated });
     }
   } else if (targetRefs) {
@@ -618,7 +670,7 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       if (accounts.length > 1) await ctx.prepareSearchCredentials(accounts, 32, 40);
     }
     const messages = await reviewMessages(targetRefs);
-    entries.push(...await Promise.all(targetRefs.map(async id => {
+    entries.push(...await Promise.all(targetRefs.map(async (id, index) => {
       const detail: ReviewField[] = [];
       if (!id) return { fields: detail, unavailable: true };
       add(detail, "messageKey", ctx.refs.hash("review-message", id).slice(0, 10));
@@ -626,7 +678,11 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       const source = ctx.refs.parse(id, "message").account;
       add(detail, moveTarget ? "sourceMailbox" : "account", await accountAddress(source));
       if (moveTarget) add(detail, "action", { detail: source === moveTarget.account ? "moveWithinMailbox" : "moveAcrossMailboxes" });
-      return { title: message && shorten(message.subject ?? "", 250), fields: detail, unavailable: !message };
+      const edit = targetBodies?.[index];
+      if (edit) bodyChange(detail, edit.body_preview);
+      return { title: message && shorten(message.subject ?? "", 250), fields: detail, unavailable: !message,
+        htmlMarkup: edit?.html_markup, htmlTruncated: edit?.html_truncated,
+        body: edit?.body_preview, bodyTruncated: edit?.body_truncated };
     })));
   }
   await ctx.finishSearch();

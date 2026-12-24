@@ -107,21 +107,36 @@ export interface TagQuery extends PageRequest {
     allowed(ids: readonly string[], directory: FolderDirectory): Promise<ReadonlySet<string>>;
   };
 }
+export interface DraftMimeReview {
+  hasHtml: boolean;
+  body: MessageBody;
+  htmlMarkup?: string;
+  calendarText?: string;
+  revision: string;
+  files: { name: string; id: number }[];
+}
 export interface MailRead {
   format: "metadata" | "text" | "html";
   headers?: boolean;
   attachments?: boolean;
+  /** Keep the delivery preview separate from the source and ordinary reads. */
+  draftReview?: { body?: MessageBody; capture(review: DraftMimeReview): void };
 }
 export interface Binary {
   name: string;
   mimeType: string;
   data: Uint8Array;
   contentId?: string;
+  /** Original MIME part retained by a local body-only edit. */
+  rawPart?: Buffer;
 }
-export interface DraftAttachmentSource { message: Ref<"message">; ref: Ref<"attachment"> }
+export interface DraftAttachmentSource { message: Ref<"message">; ref: Ref<"attachment">; keepData?: boolean }
+export interface FileIdentity { name: string; mimeType: string; size: number; digest: string; data?: Uint8Array }
 export type CheckAttachmentSources = (messages: readonly Pick<Message, "folder_ids">[], directory?: FolderDirectory) => Promise<void>;
 export type MailImport = Pick<Message, "received_at" | "is_read" | "is_starred" | "is_flagged" | "is_answered"> & { data: Uint8Array };
 export interface Draft {
+  /** Full MIME including the delivery headers verified by the writer. */
+  raw?: Buffer;
   from?: Address;
   replyTo?: Address[];
   to?: Address[];
@@ -129,9 +144,18 @@ export interface Draft {
   bcc?: Address[];
   subject?: string;
   body?: MessageBody;
+  /** The original text/plain part paired with an unmodified HTML body. */
+  textAlternative?: string;
+  /** Original calendar body parts, kept separate from downloadable files during MIME assembly. */
+  calendarAlternatives?: { mimeType: string; data: Uint8Array; name?: string; inline: boolean }[];
   attachments?: Binary[];
 }
 export interface Composed extends Draft { subject: string; body: MessageBody }
+export type SendContent = Pick<Draft, "from" | "to" | "cc" | "bcc" | "subject" | "body">;
+// null confirms a nameless From. An unnamed IMAP envelope alone can only
+// establish a baseline for a delivery that also has to use the envelope.
+export type DraftSenderName = string | null | { envelope: null };
+export type CheckReplacement = (directory: FolderDirectory, source: Message, trashId: string) => Promise<void>;
 export type Destination = Ref<"folder"> | FolderRole;
 export interface ClassificationChange {
   add?: Ref<"tag">[];
@@ -158,8 +182,8 @@ export interface FolderCopy {
   };
 }
 
-export type CheckDraftFolder = (directory: FolderDirectory, folderId: string) => Promise<void>;
-export type AppendPreview = { roles: readonly FolderRole[]; check: CheckDraftFolder };
+export type CheckAppendFolder = (directory: FolderDirectory, folderId: string) => Promise<void>;
+export type AppendPreview = { roles: readonly FolderRole[]; check: CheckAppendFolder };
 
 interface RelatedMutation {
   action: "message_reply" | "message_forward";
@@ -169,7 +193,7 @@ interface RelatedMutation {
   draft: Draft;
   source?: Message;
   checkQuote?: (directory: FolderDirectory, message: Message) => Promise<void>;
-  checkDraftFolder?: CheckDraftFolder;
+  checkAppendFolder?: CheckAppendFolder;
 }
 
 // Only use the message that passed the preview hash or the live folder check.
@@ -187,10 +211,11 @@ export async function relatedSource(op: RelatedMutation, directory: FolderDirect
 
 export type MailMutation =
   | { action: "message_create"; mode: "draft" | "send" | "insert"; draft: Composed; destination?: Destination; isRead?: boolean;
-    checkDraftFolder?: CheckDraftFolder }
+    checkAppendFolder?: CheckAppendFolder }
   | { action: "message_update"; message: Ref<"message">; flags?: MailFlags; labels?: ClassificationChange; categories?: ClassificationChange;
-    draft?: Draft; expectedFolderIds?: readonly string[] }
-  | { action: "message_send"; message: Ref<"message">; expectedSenderName?: string | null }
+    draft?: Draft; expectedFolderIds?: readonly string[]; checkReplacement?: CheckReplacement; expectedEditRevision?: string }
+  | { action: "message_send"; message: Ref<"message">; content?: SendContent; expectedSenderName?: string | null;
+      expectUnnamedEnvelope?: boolean; expectedDraftRevision?: string; checkAppendFolder?: CheckAppendFolder }
   | RelatedMutation
   | { action: "message_move" | "message_copy"; message: Ref<"message">; destination: Destination; sources?: Ref<"folder">[];
     expectedFolderIds?: readonly string[] }
@@ -233,6 +258,9 @@ export type BeforeSend = (draftSenderName?: string | null) => Promise<void>;
 export interface DraftSnapshot {
   message: Message;
   revision: string;
+  htmlMarkup?: string;
+  calendarText?: string;
+  senderHeader?: Address;
   send(beforeSend?: BeforeSend): Promise<MutationResult>;
 }
 export interface ForwardSnapshot {
@@ -284,8 +312,9 @@ export interface MailProvider extends FolderDirectory {
     allowed?: (ids: string[], directory: FolderDirectory) => Promise<ReadonlySet<string>>):
     Promise<({ subject?: string; name: string } | undefined)[]>;
   // null denotes a known nameless sender, undefined an unavailable draft.
-  draftSenderNames?(refs: readonly Ref<"message">[]): Promise<(string | null | undefined)[]>;
-  draftSnapshot?(ref: Ref<"message">, expectedSenderName?: string | null): Promise<DraftSnapshot>;
+  draftSenderNames?(refs: readonly Ref<"message">[]): Promise<(DraftSenderName | undefined)[]>;
+  draftSnapshot?(ref: Ref<"message">, expectedSenderName?: string | null, content?: SendContent): Promise<DraftSnapshot>;
+  previewEdit?(op: Extract<MailMutation, { action: "message_update" }>, html?: string): Promise<{ text: string; html: string; revision: string } | undefined>;
   forwardSnapshot?(ref: Ref<"message">): Promise<ForwardSnapshot>;
   sendForwardSnapshot?(ref: Ref<"message">, mimeBase64: string, beforeDispatch: BeforeSend): Promise<MutationResult>;
   raw(ref: Ref<"message">, maximum: number): Promise<Binary>;
@@ -295,7 +324,7 @@ export interface MailProvider extends FolderDirectory {
   attachments(ref: Ref<"message">): Promise<Attachment[]>;
   attachment(message: Ref<"message">, attachment: Ref<"attachment">, maximum: number): Promise<Binary>;
   // IMAP resolves all APPEND roles on the same connection as attachment metadata.
-  previewDraftInputs(sources: readonly DraftAttachmentSource[], checkFolders?: CheckAttachmentSources, append?: AppendPreview): Promise<string[]>;
+  previewDraftInputs(sources: readonly DraftAttachmentSource[], checkFolders?: CheckAttachmentSources, append?: AppendPreview): Promise<FileIdentity[]>;
   draftAttachments(sources: readonly DraftAttachmentSource[], maximum: number, checkFolders?: CheckAttachmentSources): Promise<Binary[]>;
   listFolders(query: FolderQuery): Promise<ProviderPage<Folder>>;
   folder(ref: Ref<"folder"> | FolderRole, options?: { forAppend?: boolean; allowPlainFallback?: boolean; includeCounts?: boolean }): Promise<Folder>;

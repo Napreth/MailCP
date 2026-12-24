@@ -12,11 +12,45 @@ MailCP 是一个可自托管的远程 MCP 邮件服务。连接 Gmail、Outlook 
 
 ## 邮件与权限
 
+- 用 `message_create` 的 `insert` 操作把邮件写入 Gmail 或 IMAP 邮箱。`account_id` 和 `destination` 决定存放位置，`from`、`to`、`cc`、`bcc` 只设置邮件头，不会触发投递。使用结构化参数时，省略 `from` 会使用 `AI Assistant <assistant@ai.invalid>`，省略 `to` 会使用目标邮箱，传入 `to: []` 可留空。
+- 用 `message_update.content` 修改草稿的主题、正文、发件人、收件人、抄送、密送和附件。修改 Gmail 或 IMAP 已收邮件时，需指定邮件 ID 和 `replace_received: true`，并授权读取、修改、写入和移动。「修改邮件」默认仅限草稿箱，需将目标目录加入授权范围。MailCP 在原目录保存新邮件，确认新 ID 和原件状态后将原件移到回收站。后续操作请使用新 ID。Outlook Graph 只支持编辑草稿内容。
+- 新建、回复、转发和发送已有草稿时，可以指定发件名称和收件人。实际发送的 `from.address` 必须属于该账号或其已配置的别名。用 `message_send.content` 可在发送时覆盖草稿的主题、正文和上述地址字段，未指定的字段及附件沿用草稿。账号和客户端的收件人白名单与审批规则仍然生效。
+- IMAP/SMTP 账号发送邮件后，MailCP 会在「已发送」中查找服务商保存的副本。找到有效副本时直接复用，保留其已读或未读状态。未找到或无法搜索时，MailCP 会尝试追加一份标为已读的副本。若返回 `SENT_COPY_UNCONFIRMED`，SMTP 已接受邮件，但副本未能确认。请先检查邮箱，避免重复发送。从已有草稿发送时，副本未确认会保留草稿。
 - `message_list` 可按目录、发件人和时间筛选邮件。多个账号或目录按来源依次返回，IMAP 在每个目录内按 UID 降序排列。`message_search` 搜索主题和正文，默认覆盖所有获准读取的账号和目录。例如，`{"query":"发票","filter":{"folder_roles":["inbox"]}}` 会搜索各账号的收件箱。
 - 账号权限限制所有客户端。客户端选择 **使用全局设置** 时，实际权限取账号权限和客户端全局权限的交集。读、写、修改、移动等操作可按目录限定。发件白名单支持精确邮箱和域名，也可按发件别名配置。
 - 添加账号时默认只开启基础访问和邮件读取。发件、永久删除等操作是否需要确认，以账号和客户端保存的权限设置为准。批准后任务自动执行。待审批任务最多等待 7 天。Outlook 转发并直接发送时，审批还须在 MIME 快照到期前至少 5 分钟完成。
 - 批量操作可能分段生成预览。收到 `accepted` 后，用 `job_get` 查看进度、审批链接和最终结果。`dry_run` 只做预演，不修改邮箱。
 - 普通附件和原始邮件导出自写入起保留 24 小时，任务文件最长保留 7 天。下载链接在文件留存期内有效，需要所有者登录并通过当前读取权限检查。
+
+## 原始邮件与文件引用
+
+需要 HTML 源码时，使用 `message_get` 的 `format: "html"` 读取清理后的 HTML。需要查看全部邮件头、原始样式、MIME 分段或附件字节时，使用 `format: "mime"`。按游标拼接同一封邮件各页的 `mime.content`，再根据 `mime.encoding` 按 UTF-8 或 Base64 解码。单封最多 10 MiB。默认每页最多返回 120,000 个字符，整个响应仍受 128 KiB 限制。每次翻页都会重读原件并检查版本。原有 `format: "raw"` 仍返回需要所有者登录的下载链接。
+
+只改主题、地址等字段时，直接提交 `message_update.content` 中要改的字段。Gmail 和 IMAP 会沿用原有 MIME 正文字节。需要完全控制邮件结构时，在 `message_create.items[]` 或 `message_update.content` 中传 `mime`，与结构化邮件头和正文二选一。以下示例保存一封带自定义头的草稿。
+
+```json
+{
+  "items": [{
+    "account_id": "<账号 UUID>",
+    "action": "draft",
+    "mime": { "content": "From: team@example.org\r\nTo: reader@example.org\r\nSubject: Example\r\nX-Project: Atlas\r\n\r\nHello" }
+  }]
+}
+```
+
+也可传 `mime: { "encoding": "base64", "content": "..." }`。MCP 请求体上限为 700,000 字节。大文件可由支持二进制上传的客户端发送到当前 MCP 地址下的 `/files?account_id=<账号 UUID>&name=<文件名>`，使用同一 OAuth 令牌、`POST`、文件的 `Content-Type` 和原始字节。此功能需要私有 `TEMP` 存储桶，每个文件最多 10 MiB。返回的 `file_id` 仅限同一授权和邮箱，24 小时到期，等待审批不会延长有效期。
+
+| 文件来源 | 使用方式 |
+|---|---|
+| 已上传的完整 .eml | `"mime": { "file_id": "<上传 ID>" }` |
+| 已上传的附件 | `"attachments": [{ "source": "upload", "file_id": "<上传 ID>" }]` |
+| 同一邮箱的附件 | `"attachments": [{ "source": "existing", "message_id": "...", "attachment_id": "..." }]`，需要来源邮件读取权限 |
+
+审批页会在引用文件名旁显示 SHA-256 摘要的前 16 位。若执行时重新读取的文件与审批记录不符，任务会在写入前停止。Outlook 直接转发使用审批时固定的邮件副本。
+
+使用完整 MIME 时，省略附件参数会保留其中的全部部件。非空附件列表会追加文件，空数组会被拒绝。结构化编辑中，省略附件参数会保留原附件，传入列表会替换附件，传入空数组会清空附件。下载链接、第三方文件 ID、本地路径和任意 URL 都不能直接作为文件引用。仅支持标准 MCP 工具调用的客户端仍能使用内联 MIME 和邮箱附件。
+
+三种后端都支持新建 MIME 草稿和发送完整 MIME，适用原有审批、发件地址和收件范围检查。Outlook 不支持直接插入或整封替换已有邮件，草稿可按字段编辑。回复和转发沿用结构化参数。服务商可能重写邮件头或重新编码，详见[处理规则与限制](docs/ARCHITECTURE.md#54-邮件创建回复转发与修改)。
 
 ## 本地运行
 
@@ -42,7 +76,7 @@ Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、
 
 免费部署可以省略 `WORKFLOW_SUBREQUEST_BUDGET` 或设为 `50`。Workers Paid 可以在 `mailcp.config.json` 中设置更高的整数，例如 `500`，让单个 Workflow 实例在预算内处理更多查询页或写入步骤。超过 `10000` 时，部署脚本会同时设置 Wrangler 的子请求上限。该设置控制 MailCP 的分段预算，每日额度和邮件服务商的限流仍按各自规则执行。 [Cloudflare Workflows 子请求限制](https://developers.cloudflare.com/workflows/reference/limits/#increasing-workflow-subrequest-limits)
 
-1. 为新实例创建 D1 和 KV。需要附件下载、原始邮件导出或审批后直接发送 Outlook 转发邮件时，创建私有 R2 存储桶。
+1. 为新实例创建 D1 和 KV。需要文件上传、附件下载、原始邮件导出或审批后直接发送 Outlook 转发邮件时，创建私有 R2 存储桶。
 
    ```sh
    npx wrangler d1 create mailcp
