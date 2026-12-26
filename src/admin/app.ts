@@ -13,7 +13,7 @@ import { References } from "../domain/references.ts";
 import { connectScope, type AccountPolicy } from "../domain/scopes.ts";
 import { adminOrigin, oauthPagePath, type AuthEnv, type ResourceEnv } from "../env.ts";
 import { Accounts, accountSnapshot, mailAccounts } from "../storage/accounts.ts";
-import { expireApprovals, identity, isActive, JobStore, jobScopes, type JobRow } from "../storage/jobs.ts";
+import { expireApprovals, identity, isActive, jobFields, JobStore, jobScopes, type JobRow } from "../storage/jobs.ts";
 import { Context } from "../services/context.ts";
 import { senderAddresses } from "../domain/recipient-policy.ts";
 import { downloadObject, temporaryBucket } from "../storage/resources.ts";
@@ -477,7 +477,7 @@ app.get("/resource/:id", async c => {
 
 async function confirmationJob(c: AuthContext, userId: string, jobId: string) {
   await expireApprovals(c.env, now(), jobId);
-  const result = await c.env.DB.prepare(`SELECT j.*,g.client_name
+  const result = await c.env.DB.prepare(`SELECT ${jobFields},g.client_name
     FROM jobs j JOIN grants g ON g.id=j.grant_id AND g.version=j.grant_version
     WHERE j.id=? AND j.user_id=? AND j.approval_review IS NOT NULL AND g.revoked_at IS NULL AND g.oauth_resource IS NOT NULL`)
     .bind(jobId, userId).first<JobRow & { client_name: string | null }>();

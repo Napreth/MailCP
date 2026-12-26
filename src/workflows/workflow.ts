@@ -1,18 +1,21 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { CredentialRefreshDeferred } from "../credentials/credentials.ts";
 import { MailcpError, publicError } from "../domain/errors.ts";
+import { imapSearchVersion } from "../domain/provider.ts";
 import { freeWorkflowSubrequests, maxWorkflowSubrequests, type ResourceEnv, type WorkflowParams } from "../env.ts";
 import { Context } from "../services/context.ts";
 import { Jobs, mailboxMoveStepLimit } from "../services/jobs.ts";
 import { Reader } from "../services/read.ts";
 import { runConfirmedRead } from "../services/read-approval.ts";
-import type { Plan } from "../services/write.ts";
-import { continueJob, identity, isActive, JobStore, jobScopes, supportedJob, terminal, type BuildPayload, type JobRow } from "../storage/jobs.ts";
-import { Selections } from "../storage/selections.ts";
+import { mayPreviewMoveSources, needsFlagFolderCheck, selectionReadDependency, type Plan } from "../services/write.ts";
+import { meteredStatements } from "../storage/d1-statements.ts";
+import { continueJob, identity, isActive, jobFields, JobStore, jobScopes, supportedJob, terminal, type BuildPayload, type JobRow } from "../storage/jobs.ts";
+import { rebuildImapSelection, Selections } from "../storage/selections.ts";
 import { runItems } from "./items.ts";
 
 interface Resume {
   cursor?: string;
+  imapSearch?: number;
   pendingTrashAccounts?: string[];
   pageSize: number;
   pages: number;
@@ -47,32 +50,19 @@ function workflowSubrequests(env: ResourceEnv) {
     ? budget : freeWorkflowSubrequests;
 }
 
-function countD1(db: D1Database) {
+export function countD1(db: D1Database) {
   let requests = 0;
-  const originals = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
-  function track(statement: D1PreparedStatement) {
-    const wrapped: D1PreparedStatement = new Proxy(statement, {
-      get(target, key) {
-        if (key === "bind") return (...args: unknown[]) => track(target.bind(...args));
-        if (key === "first" || key === "all" || key === "run" || key === "raw") {
-          return (...args: unknown[]) => { requests++; return Reflect.apply(target[key], target, args); };
-        }
-        return Reflect.get(target, key, target);
-      },
-    });
-    originals.set(wrapped, statement);
-    return wrapped;
-  }
-  const binding = new Proxy(db, {
-    get(target, key) {
-      if (key === "prepare") return (sql: string) => track(target.prepare(sql));
-      if (key === "batch") return (statements: D1PreparedStatement[]) => {
-        requests++;
-        return target.batch(statements.map(statement => originals.get(statement) ?? statement));
-      };
-      return Reflect.get(target, key, target);
-    },
+  const wrap = meteredStatements(send => {
+    requests++;
+    return send();
   });
+  // Workflow measures statements and batches on the main binding only.
+  const binding: D1Database = {
+    ...wrap(db),
+    withSession: (...args) => db.withSession(...args),
+    exec: sql => db.exec(sql),
+    dump: () => db.dump(),
+  };
   return { binding, queries: () => requests };
 }
 
@@ -105,18 +95,27 @@ async function build(ctx: Context, job: JobRow, payload: BuildPayload) {
   }
   const accounts = await ctx.allowed(Object.keys(payload.accountVersions), payload.scope);
   for (const account of accounts) {
-    if (account.auth_version !== payload.accountVersions[account.id]) throw new MailcpError("PERMISSION_DENIED", "An account changed during selection.");
+    if (account.auth_version === payload.accountVersions[account.id]) continue;
+    const readOnly = payload.moveProgress && (payload.operation?.flagPlan?.readOnly ?? payload.moveProgress.readOnly)?.[account.id];
+    if (!readOnly || selectionReadDependency(ctx, account) !== readOnly) {
+      throw new MailcpError("PERMISSION_DENIED", "An account changed during selection.");
+    }
   }
   const selection = await selections.get(job.selection_id);
   if (selection.status === "ready") {
-    await service.finishBuild(job, payload, selection);
+    await service.finishBuild(job, payload, selection, accounts);
     return;
   }
   if (payload.selector.type !== "query") throw new MailcpError("INVALID_ARGUMENT", "The selection is not ready.");
-  const resume = job.result_json
+  const resume: Resume = job.result_json
     ? await ctx.accounts.vault.open<Resume>(job.result_json, "job-progress", job.user_id, job.grant_id, job.id)
     : { pages: 0, incomplete: false, pageSize: selectionPageSize, pendingTrashAccounts: payload.pendingTrashAccounts };
   if (resume.pageSize !== selectionPageSize) throw new MailcpError("CURSOR_EXPIRED", "The selection checkpoint is unavailable. Create a fresh selection.");
+  const imapSearch = accounts.some(account => account.provider === "imap") ? imapSearchVersion : undefined;
+  // A final page or a capped query may have no cursor left to validate.
+  if (imapSearch && (resume.pages || resume.done || selection.member_count) && resume.imapSearch !== imapSearch) {
+    throw new MailcpError("CURSOR_EXPIRED", rebuildImapSelection);
+  }
   if (resume.pendingTrashAccounts) {
     if (payload.operation?.tool !== "trash_empty" || !payload.operation.args.folder_ids) throw new Error("Invalid trash validation checkpoint.");
     const pendingTrashAccounts = await service.checkTrashFolders(accounts, payload.operation.args.folder_ids, resume.pendingTrashAccounts);
@@ -126,7 +125,7 @@ async function build(ctx: Context, job: JobRow, payload: BuildPayload) {
   }
   if (resume.done) {
     const ready = await selections.markReady(selection.id, job, !resume.incomplete && !resume.capped, resume.capped === true);
-    if (ready) await service.finishBuild(job, payload, ready);
+    if (ready) await service.finishBuild(job, payload, ready, accounts);
     return;
   }
   const selector = payload.selector;
@@ -153,16 +152,22 @@ async function build(ctx: Context, job: JobRow, payload: BuildPayload) {
   const upstreamIncomplete = page.warnings?.some(warning => warning.code === "SEARCH_INCOMPLETE") === true;
   const incomplete = resume.incomplete || upstreamIncomplete || scanLimit || hitsLimit && selector.max_count === undefined;
   const intentional = selector.max_count !== undefined && (hitsLimit || incomplete && !page.has_more || scanLimit);
+  const done = !page.has_more || hitsLimit || scanLimit;
   await selections.append(selection, unique.slice(0, room), job, {
-    cursor: page.next_cursor, pageSize, pages: resume.pages + 1, incomplete, capped: intentional, done: !page.has_more || hitsLimit || scanLimit,
+    cursor: page.next_cursor, imapSearch, pageSize, pages: resume.pages + 1, incomplete, capped: intentional, done,
   } satisfies Resume);
+  // A restricted member preview may consume a full step. Do not start it in
+  // the leftover budget of a series of otherwise cheap Gmail query pages.
+  const op = payload.operation;
+  if (done && op?.flagPlan && accounts.some(account => needsFlagFolderCheck(ctx, account, op))) return;
+  if (done && op && mayPreviewMoveSources(ctx, op, accounts, payload.options?.dry_run)) return;
   // The reader loads one source per selection page. A small Gmail page has a bounded HTTP footprint.
   return accounts.every(account => account.provider === "gmail")
     && !selector.filter.thread_id && !selector.filter.related_to;
 }
 
 export async function advance(env: ResourceEnv, id: string, workflowId: string, continuingSelection = false): Promise<AdvanceResult> {
-  let job = await env.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(id).first<JobRow>();
+  let job = await env.DB.prepare(`SELECT ${jobFields} FROM jobs j WHERE id=?`).bind(id).first<JobRow>();
   if (!job || job.workflow_id !== workflowId || job.awaiting_approval || !isActive(job.state)) return finished;
   if (job.state === "cancel_requested") {
     await terminal(env, job, "cancelled");

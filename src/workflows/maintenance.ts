@@ -4,6 +4,7 @@ import { activeMoveReservation } from "../services/mailbox-move.ts";
 import { expireApprovals, identity, inspectInstance, JobStore, jobRetention, jobScopes, terminal, type RecoverableJob } from "../storage/jobs.ts";
 import { cleanDownloads, downloadCleanupQueries, jobRetryLifetime } from "../storage/resources.ts";
 import { SearchBudget } from "../storage/search-budget.ts";
+import { rememberLegacyResults } from "../storage/selections.ts";
 import { expiredImapTagCatalogs } from "../storage/imap-tags.ts";
 import { MailcpError } from "../domain/errors.ts";
 
@@ -15,6 +16,8 @@ export async function maintain(bindings: ResourceEnv) {
   const env = { ...bindings, DB: db };
   const now = Date.now();
   await expireApprovals(env, now);
+  const expiredSelections = `SELECT id FROM selections WHERE expires_at<=? AND NOT EXISTS (SELECT 1 FROM jobs
+    WHERE selection_id=selections.id AND state IN ('queued','running','cancel_requested'))`;
   const expired = [
     db.prepare("DELETE FROM sessions WHERE expires_at<=?").bind(now),
     db.prepare("DELETE FROM browser_flows WHERE expires_at<=?").bind(now),
@@ -26,8 +29,8 @@ export async function maintain(bindings: ResourceEnv) {
     db.prepare(`DELETE FROM idempotency WHERE expires_at<=? AND NOT (${activeMoveReservation})`).bind(now),
     db.prepare("DELETE FROM rate_windows WHERE window<?").bind(now - 3_600_000),
     db.prepare("DELETE FROM audit_events WHERE timestamp<?").bind(now - 90 * 86_400_000),
-    db.prepare(`DELETE FROM selections WHERE expires_at<=? AND NOT EXISTS (SELECT 1 FROM jobs
-      WHERE selection_id=selections.id AND state IN ('queued','running','cancel_requested'))`).bind(now),
+    db.prepare(rememberLegacyResults(expiredSelections)).bind(now),
+    db.prepare(`DELETE FROM selections WHERE id IN (${expiredSelections})`).bind(now),
     db.prepare(`UPDATE jobs SET sealed=NULL WHERE updated_at<=? AND sealed IS NOT NULL AND state IN ('partial_failed','failed')`).bind(now - jobRetryLifetime),
     db.prepare(`DELETE FROM jobs WHERE updated_at<? AND state NOT IN ('queued','running','cancel_requested')`).bind(now - jobRetention),
   ];

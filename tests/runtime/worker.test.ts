@@ -29,6 +29,7 @@ import { cleanDownloads, uploadFile, storeForwardMime, type Download } from "../
 import { Selections } from "../../src/storage/selections.ts";
 import { MailHistory } from "../../src/storage/mail-history.ts";
 import { SearchBudget } from "../../src/storage/search-budget.ts";
+import { meteredStatements } from "../../src/storage/d1-statements.ts";
 import type { PageData } from "../../src/admin/page-data.ts";
 import { adminApiPath, type ResourceEnv, type WorkflowParams } from "../../src/env.ts";
 import { renderPage } from "../../pages/ui/render.ts";
@@ -135,8 +136,114 @@ const { Credentials } = await import("../../src/credentials/credentials.ts");
 const { smtpProbes, smtpDrafts } = await import(smtpProbeModule) as { smtpProbes: Server[]; smtpDrafts: Parameters<typeof mime>[0][] };
 const { Jobs } = await import("../../src/services/jobs.ts");
 const { runItems } = await import("../../src/workflows/items.ts");
-const { advance, MailcpWorkflow } = await import("../../src/workflows/workflow.ts");
+const { advance, countD1, MailcpWorkflow } = await import("../../src/workflows/workflow.ts");
+const { mcp } = await import("../../src/mcp/server.ts");
 workerModules.deregister();
+
+test("D1 meters count executions through repeated binds and unwrap one layer per batch", async () => {
+  const sent: unknown[] = [];
+  const failure = new Error("upstream");
+  class Statement {
+    #values: unknown[];
+    constructor(values: unknown[]) { this.#values = values; }
+    bind(...values: unknown[]) { return new Statement(values); }
+    async first(...args: unknown[]) { sent.push(["first", this.#values, args]); return 42; }
+    async raw(...args: unknown[]) { sent.push(["raw", this.#values, args]); return [["n"], [42]]; }
+    async all() { sent.push(["all", this.#values]); return { results: [{ n: 42 }] }; }
+    async run() { sent.push(["run", this.#values]); throw failure; }
+  }
+  const native = {
+    prepare(sql: string) {
+      assert.equal(this, native);
+      return new Statement([sql]);
+    },
+    async batch(items: Statement[]) {
+      assert.equal(this, native);
+      sent.push("batch");
+      // Private fields fail if a statement proxy reaches the native binding.
+      return Promise.all(items.map(item => Statement.prototype.all.call(item)));
+    },
+  } as unknown as D1Database;
+  const workflow = countD1(native);
+  const page = new SearchBudget(workflow.binding, 5);
+  const independent = new SearchBudget(native);
+  const stmt = page.db.prepare("select ?").bind(1).bind(2).bind(42);
+  const { first, raw, all, run } = stmt;
+  const usage = () => [page.used.d1, workflow.queries(), independent.used.d1];
+  assert.deepEqual(usage(), [0, 0, 0]);
+  assert.equal(await first<number>("n"), 42);
+  assert.deepEqual(await raw({ columnNames: true }), [["n"], [42]]);
+  assert.deepEqual((await all()).results, [{ n: 42 }]);
+  const pending = run();
+  assert.deepEqual(usage(), [4, 4, 0]);
+  await assert.rejects(pending, error => error === failure);
+  assert.deepEqual(sent, [["first", [42], ["n"]], ["raw", [42], [{ columnNames: true }]], ["all", [42]], ["run", [42]]]);
+  const batch = [stmt, native.prepare("bare"), workflow.binding.prepare("outer").bind(5), stmt];
+  await page.db.batch(batch);
+  assert.deepEqual(sent.slice(4), ["batch", ["all", [42]], ["all", ["bare"]], ["all", [5]], ["all", [42]]]);
+  assert.deepEqual(usage(), [5, 5, 0]);
+  for (const rejected of [first(), all(), raw(), run(), page.db.batch(batch)]) {
+    assert.ok(rejected instanceof Promise);
+    await assert.rejects(rejected, SearchPageLimit);
+  }
+  assert.equal(sent.length, 9);
+  assert.deepEqual(usage(), [5, 5, 0]);
+  await independent.db.prepare("select ?").bind(7).all();
+  assert.deepEqual(usage(), [5, 5, 1]);
+});
+
+test("D1 search sessions share a quota while Workflow forwards sessions, exec and dump uncounted", async () => {
+  const calls: unknown[] = [];
+  const native = {
+    withSession(bookmark: string) {
+      assert.equal(this, native);
+      calls.push(bookmark);
+      let current = bookmark;
+      return {
+        getBookmark: () => current,
+        prepare: () => ({ first: async () => { current += "1"; return bookmark; } }),
+        batch: async () => { current += "2"; return [{ results: [{ bookmark }] }]; },
+      };
+    },
+    async exec(sql: string) { assert.equal(this, native); calls.push(sql); return { count: 1, duration: 2 }; },
+    async dump() { assert.equal(this, native); calls.push("dump"); return new ArrayBuffer(3); },
+  } as unknown as D1Database;
+  const workflow = countD1(native);
+  const page = new SearchBudget(workflow.binding, 4);
+  const a = page.db.withSession("a"), b = page.db.withSession("b");
+  assert.deepEqual([a.getBookmark(), b.getBookmark(), page.used.d1], ["a", "b", 0]);
+  assert.equal(await a.prepare("one").first(), "a");
+  assert.deepEqual(await b.batch([b.prepare("two")]), [{ results: [{ bookmark: "b" }] }]);
+  assert.deepEqual([a.getBookmark(), b.getBookmark()], ["a1", "b2"]);
+  assert.deepEqual(await page.db.exec("sql"), { count: 1, duration: 2 });
+  assert.equal((await page.db.dump()).byteLength, 3);
+  await assert.rejects(a.prepare("next").first(), SearchPageLimit);
+  await assert.rejects(b.batch([]), SearchPageLimit);
+  await assert.rejects(page.db.exec("denied"), SearchPageLimit);
+  await assert.rejects(page.db.dump(), SearchPageLimit);
+  assert.deepEqual(calls, ["a", "b", "sql", "dump"]);
+  assert.deepEqual(page.used, { d1: 4, external: 0 });
+  assert.equal(workflow.queries(), 0);
+});
+
+test("D1 mixed batches preserve native result order and roll back a failed batch counted once", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB", base.name) as unknown as D1Database;
+  const workflow = countD1(db);
+  const page = new SearchBudget(workflow.binding, 2);
+  await db.prepare("CREATE TABLE samples (n INTEGER PRIMARY KEY)").run();
+  const values = await page.db.batch<{ n: number }>([
+    db.prepare("SELECT 3 AS n"),
+    page.db.prepare("SELECT ? AS n").bind(2),
+    workflow.binding.prepare("SELECT ? AS n").bind(1),
+  ]);
+  assert.deepEqual(values.map(item => item.results[0].n), [3, 2, 1]);
+  const insert = page.db.prepare("INSERT INTO samples(n) VALUES (?)");
+  await assert.rejects(page.db.batch([insert.bind(7), insert.bind(7)]), /UNIQUE constraint failed/);
+  assert.deepEqual([page.used.d1, workflow.queries()], [2, 2]);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM samples").first("n"), 0);
+});
 
 async function testClient(mf: Miniflare, browserOrigin = adminSite) {
   const worker = await mf.getWorker(base.name) as unknown as { fetch: typeof fetch };
@@ -1693,7 +1800,7 @@ test("SMTP files new mail, replies and forwards in Sent once and keeps delivery 
   const before = smtpDrafts.length;
   const saved: { path: string; raw: Buffer; flags: string[] }[] = [];
   const queries: unknown[] = [];
-  let outcome: "append" | "exists" | "denied" | "missing" | "lost" = "append";
+  let outcome: "append" | "exists" | "denied" | "refused" | "missing" | "lost" = "append";
   const client = {
     capabilities: new Set(),
     list: async () => outcome === "missing" ? [] : [
@@ -1704,6 +1811,7 @@ test("SMTP files new mail, replies and forwards in Sent once and keeps delivery 
     search: async (query: unknown) => {
       queries.push(query);
       if (outcome === "denied") throw new Error("No SEARCH permission");
+      if (outcome === "refused") return false;
       return outcome === "exists" ? [3] : [];
     },
     append: async (path: string, raw: Buffer, flags: string[]) => {
@@ -1742,17 +1850,18 @@ test("SMTP files new mail, replies and forwards in Sent once and keeps delivery 
   const existing: MutationResult = await imap.write(create);
   assert.equal(existing.warnings, undefined);
   assert.equal(saved.length, 0);
-  outcome = "denied";
-  const appendOnly: MutationResult = await imap.write(create);
-  assert.equal(appendOnly.warnings, undefined);
-  assert.equal(saved.length, 1);
+  for (outcome of ["denied", "refused"] as const) {
+    const appendOnly: MutationResult = await imap.write(create);
+    assert.equal(appendOnly.warnings, undefined);
+    assert.equal(saved.splice(0).length, 1);
+  }
   for (outcome of ["missing", "lost"] as const) {
     const result: MutationResult = await imap.write(create);
     assert.equal(result.accepted, true);
     assert.equal(result.warnings?.[0].code, "SENT_COPY_UNCONFIRMED");
   }
-  assert.equal(saved.length, 2);
-  assert.equal(smtpDrafts.splice(before).length, 4);
+  assert.equal(saved.length, 1);
+  assert.equal(smtpDrafts.splice(before).length, 5);
 });
 
 test("approval pages distinguish each delivery mode, state change and read format", async () => {
@@ -1932,12 +2041,15 @@ test("approval pages identify labels, locations, files, selections and the actua
   const outlookPage = await render({ operation, preview: {} });
   assert.match(outlookPage, /Personal\/Work.*Company\/Work/s);
   assert.doesNotMatch(outlookPage, /SPAM/);
+  let connections = 0;
   const imap = new Imap({ account: { ...account, provider: "imap", config: imapTagConfig }, refs },
-    { kind: "imap", auth_type: "password", imap: "fixture" });
+    { kind: "imap", auth_type: "password", imap: "fixture" }, () => { connections++; throw new SearchPageLimit(); });
+  imap.reviewMessages = async () => []; // Isolate directory rendering from message metadata.
   ctx.require = async () => ({ ...account, provider: "imap", config: imapTagConfig });
   ctx.mail = async (_account, load) => load(imap);
   const imapMove = writeRequest("message_move", { selector, destination: { folder_id: folder("Company/Work") } });
   assert.match(await render({ operation: imapMove.operation, preview: {} }), /Company\/Work/);
+  assert.equal(connections, 0);
 });
 
 test("mixed move approvals identify the destination mailbox and only the sources subject to permanent deletion", async () => {
@@ -2129,6 +2241,43 @@ test("approval identifies the mailbox for each message when accounts share a sen
     return String(await confirmationPage(view, model));
   };
   assert.notEqual(await render(accounts[0]), await render(accounts[1]));
+});
+
+test("approval folder paths reuse one native parent and isolate lookup failures by mailbox", async t => {
+  const ctx = mockReviewContext({ userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map() });
+  const ids = Array.from({ length: 5 }, () => crypto.randomUUID());
+  const [missing, failed, disabled, denied, resolved] = ids;
+  const folder = (id: string) => refs.id(id, "folder", "shared");
+  ctx.require = async (id, scopes) => {
+    if (id === denied && scopes.includes("folder.read")) throw new MailcpError("PERMISSION_DENIED", "No directory access");
+    return { id, status: id === disabled ? "disabled" : "active", address: id + "@example.test" } as AccountRecord;
+  };
+  const requests: string[] = [];
+  t.mock.method(ctx, "mail", async (account: AccountRecord, read: (directory: Pick<MailProvider, "folderPaths">) => Promise<unknown>) =>
+    read({ async folderPaths(folders) {
+      requests.push(account.id);
+      if (account.id === failed) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Directory unavailable");
+      return new Map(folders.filter(ref => ref.account === resolved).map(ref => [folder(ref.account), "Parent/Folder"]));
+    } }));
+  const parse = t.mock.method(ctx.refs, "parse");
+  const render = async (accounts: string[]) => {
+    const items = accounts.map((account_id, index) => ({ account_id, name: "Child " + index, parent_id: folder(account_id) }));
+    const { operation } = writeRequest("folder_create", { items });
+    const preview = await confirmationPreview(ctx, { operation, preview: {} });
+    if (new Set(accounts).size > 1) {
+      assert.deepEqual(preview.entries.map(entry => entry.fields.find(field => field.label === "account")?.values[0]),
+        accounts.map(id => id + "@example.test"));
+    }
+    return preview.entries.map(entry => entry.fields.find(field => field.label === "parentFolder")?.values[0]);
+  };
+  assert.deepEqual(await render(Array(5).fill(missing)), Array(5).fill("shared"));
+  assert.deepEqual(requests, [missing]);
+  const parses = parse.mock.calls.filter(call => call.arguments[0] === folder(missing)).length;
+  t.diagnostic("path check shared parent: " + parses + " parses, " + requests.length + " directory request");
+  assert.equal(parses, 1);
+  requests.length = 0;
+  assert.deepEqual(await render(ids), ["shared", "shared", "shared", "shared", "Parent/Folder"]);
+  assert.deepEqual(requests, [missing, failed, resolved]);
 });
 
 test("folder approvals pair each source with its parent and share Outlook path lookups per page", async () => {
@@ -3728,6 +3877,7 @@ test("role-based transfer preflight splits IMAP mailbox lookups before one write
   let lists = 0;
   let rejectLast = false;
   let restore = true;
+  let checkSources = false;
   t.mock.method(dns, "resolve4", async () => { requests++; return ["93.184.216.34"]; });
   t.mock.method(dns, "resolve6", async () => { requests++; return []; });
   syncBuiltinESMExports();
@@ -3739,6 +3889,7 @@ test("role-based transfer preflight splits IMAP mailbox lookups before one write
     const blocked = ++lists === ids.length && rejectLast;
     if (blocked) flags.add(restore ? "\\Trash" : "\\NonExistent");
     return [{ path: "Archive", name: "Archive", delimiter: "/", flags },
+      ...checkSources ? [{ path: "Deleted", name: "Deleted", delimiter: "/", flags: new Set(["\\Trash"]) }] : [],
       { path: "INBOX", name: blocked ? "Blocked" : "INBOX", delimiter: "/", flags: new Set() }];
   });
   for (const selector of [batch, { type: "selection" as const, selection_id: saved.id }]) {
@@ -3766,6 +3917,587 @@ test("role-based transfer preflight splits IMAP mailbox lookups before one write
       if (rejectLast) assert.equal(row.state, "failed");
       else await store.deny(row);
     }
+  }
+  // Continue from mailbox offsets first, then from the last completely authorized ordinal.
+  checkSources = true;
+  rejectLast = false;
+  let fetches = 0;
+  t.mock.method(ImapFlow.prototype, "mailboxOpen", async () => ({ path: "Deleted", uidValidity: 1n }));
+  t.mock.method(ImapFlow.prototype, "fetchAll", async () => { fetches++; return [{ uid: 1 }]; });
+  const restricted = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: ["move"] },
+    folders: { move: { mode: "only", folders: [], roles: ["trash"] } } } });
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify(restricted), JSON.stringify(ids)).run();
+  const selector = { type: "selection", selection_id: saved.id };
+  const calls: number[][] = [];
+  const measure = async <T>(fn: (env: ResourceEnv) => Promise<T>) => {
+    requests = 0;
+    const meter = new SearchBudget(db, 50);
+    const reply = await fn({ ...env, DB: meter.db, OAUTH_KV });
+    calls.push([meter.used.d1, requests]);
+    assert.ok(requests <= 50);
+    return reply;
+  };
+  const submitted = await measure(local => callWriteTool(new Context(local, auth), "message_move",
+    { selector, destination: { folder_role: "archive" }, options: { execution: "async" } }));
+  let row = await store.get(submitted.job_id);
+  const progress: [string, number][] = [];
+  while (!row.awaiting_approval) {
+    assert.ok(row.workflow_id && row.state !== "failed" && calls.length < 10, row.result_json ?? "");
+    const saved = await store.payload(row);
+    assert.ok(saved.kind === "build" && saved.moveProgress?.phase);
+    const { phase, after } = saved.moveProgress;
+    const previous = progress.at(-1);
+    if (previous?.[0] === phase) assert.ok(after > previous[1]);
+    progress.push([phase, after]);
+    assert.equal(row.approval_review, null);
+    await measure(local => advance(local, row.id, row.workflow_id!));
+    row = await store.get(row.id);
+  }
+  assert.deepEqual(progress.slice(0, 3), [["mailboxes", 14], ["mailboxes", 18], ["members", -1]]);
+  assert.ok(progress.length > 3);
+  assert.equal(fetches, ids.length);
+  assert.equal(row.total, ids.length);
+  t.diagnostic("move scope IMAP [D1, DNS/socket] " + JSON.stringify({ calls, progress }));
+  await store.deny(row);
+});
+
+async function callWriteTool(ctx: InstanceType<typeof Context>,
+  name: "message_create" | "message_update" | "message_move" | "message_delete" | "selection_create" | "job_get" | "job_retry" | "job_cancel", args: object) {
+  const work: Promise<unknown>[] = [];
+  const response = await mcp(ctx, new Request(resource, { method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  }), { waitUntil(task: Promise<unknown>) { work.push(task); } } as ExecutionContext, false);
+  await Promise.all(work);
+  const raw = await response.text();
+  const { result } = JSON.parse(raw.startsWith("{") ? raw : raw.split("data: ")[1].split("\n")[0]);
+  assert.ok(result?.structuredContent, raw);
+  return result.structuredContent as { job_id: string; status?: string; state?: string; selected?: number; code?: string;
+    preview?: { sample?: string[]; destination?: object; source_removal?: string };
+    selection_id?: string; failed?: number; unknown?: number; result?: { preview?: { sample?: string[] } };
+    items?: { target_ref?: string; resulting_ref?: string; status: string; error_code?: string }[];
+    confirmation_required?: { url: string }; succeeded?: number; retryable?: number };
+}
+
+async function finishWriteJob(ctx: InstanceType<typeof Context>, id: string) {
+  const store = new JobStore(ctx);
+  const row = await store.get(id);
+  for (let step = 0; step < 5; step++) {
+    if ((await advance(ctx.env, id, row.workflow_id!)).done) return store.inspect(id);
+  }
+  assert.fail("Write fixture did not finish within five workflow steps");
+}
+
+async function flagFixture(mf: Miniflare) {
+  const { db, context, imap, outlook } = await draftDeliveryFixture(mf, ["mail.modify", "mail.read"]);
+  const { env, access } = await context();
+  const gmail = await new Accounts(env).bind(access.userId, "gmail", "gmail", "gmail@example.test",
+    { kind: "oauth", services: ["mail"], scopes: ["https://www.googleapis.com/auth/gmail.modify"] },
+    { kind: "oauth", access_token: "fixture", refresh_token: "fixture", expires_at: Date.now() + 3600_000 }, accountSettings(), null);
+  await db.batch(["account.read", "mail.modify", "mail.read"].map(scope =>
+    db.prepare("INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,?,1)")
+      .bind(access.grantId, gmail, access.userId, scope)));
+  return { db, context, gmail, imap, outlook, access };
+}
+
+test("flag plans bind MCP approvals to the same Gmail, Outlook and IMAP changes in single and batch dispatch", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, gmail, imap, outlook, access } = await flagFixture(mf);
+  const ctx = await context(), store = new JobStore(ctx);
+  const writes: string[] = [];
+  const labels = new Map<string, Set<string>>();
+  const change = (ids: string[], add: string[], remove: string[]) => {
+    for (const id of ids) {
+      writes.push(id);
+      const current = labels.get(id)!;
+      for (const key of add) current.add(key);
+      for (const key of remove) current.delete(key);
+    }
+    return true;
+  };
+  const patches = new Map<string, object>();
+  const patch = (path: string, value: object) => {
+    const id = path.split("/").at(-1)!;
+    writes.push(id);
+    patches.set(id, JSON.parse(JSON.stringify(value)));
+  };
+  let batches = 0, rejectSecond = false;
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) => {
+    const options = { account, refs };
+    let provider: MailProvider;
+    if (account.provider === "gmail") {
+      const modify = async ({ id, requestBody: body }: { id?: string; requestBody: { ids: string[]; addLabelIds: string[]; removeLabelIds: string[] } }) => {
+        if (!id) batches++;
+        change(id ? [id] : body.ids, body.addLabelIds, body.removeLabelIds);
+      };
+      provider = new Gmail(options, "fixture");
+      Object.defineProperty(provider, "api", { value: { messages: { modify, batchModify: modify,
+        get: async ({ id }: { id: string }) => ({ data: { id, labelIds: [...labels.get(id)!] } }) } } });
+    } else if (account.provider === "outlook") {
+      provider = new Outlook(options, {
+        data: async (_method: string, path: string, _query: unknown, body: object) => patch(path, body),
+        batchPatch: async (paths: string[], body: object) => {
+          batches++;
+          return paths.map((path, index) => index === 1 && rejectSecond
+            ? new MailcpError("UPSTREAM_UNAVAILABLE", "Not dispatched") : patch(path, body));
+        },
+      } as unknown as ConstructorParameters<typeof Outlook>[1]);
+    } else {
+      provider = new Imap(options, { kind: "imap", imap: "fixture", auth_type: "password" });
+      const item = (uid: number) => ({ uid: Number(uid), flags: new Set(labels.get(String(uid))) });
+      Object.defineProperty(provider, "use", { value: (run: (client: object) => unknown) => run({
+        mailboxOpen: async () => ({ path: "INBOX", uidValidity: 1n }),
+        fetchOne: async (uid: number) => item(uid), fetchAll: async (ids: number[]) => ids.map(item),
+        messageFlagsRemove: async (ids: number | number[], flags: string[]) => {
+          if (Array.isArray(ids) && ids.length > 1) batches++;
+          return change([ids].flat().map(String), [], flags);
+        },
+      }) });
+    }
+    Object.assign(provider, { message: async () => ({ subject: "Reviewed", folder_ids: [refs.id(account.id, "folder", "INBOX")] }) });
+    return call(provider);
+  });
+  for (const [account, set, actions] of [
+    [gmail, { is_read: false, is_starred: true, importance: "normal" }, ["markUnread", "star"]],
+    [outlook, { is_read: false, is_flagged: true, importance: "low" }, ["markUnread", "flag"]],
+    [imap, { is_read: false, is_starred: false }, ["markUnread", "unstar"]],
+  ] as const) {
+    const ids = ["1", "2"].map(id => refs.id(account, "message", ...account === imap ? ["INBOX", "1", id] : [id]));
+    for (const mode of ["sync", "auto", "async", "approve"] as const) {
+      writes.length = batches = 0;
+      patches.clear();
+      for (const id of ["1", "2"]) labels.set(id, new Set(account === imap ? ["\\Seen", "\\Flagged", "keep"] : ["IMPORTANT", "keep"]));
+      ctx.access.actionRules = new Map([[account, { confirm: mode === "approve" ? ["state"] : [] }]]);
+      const message_ids = mode === "sync" ? [ids[0]] : [ids[0], ids[1], ids[0]];
+      const args = { selector: { type: "ids", message_ids }, set,
+        options: { execution: mode === "approve" ? "auto" : mode, idempotency_key: crypto.randomUUID() } };
+      const count = mode === "sync" ? 1 : 2;
+      const dry = await callWriteTool(ctx, "message_update", { ...args, options: { dry_run: true } });
+      assert.equal(dry.selected, count);
+      assert.equal(writes.length, 0);
+      const result = await callWriteTool(ctx, "message_update", args);
+      if (mode === "approve") {
+        assert.ok(result.confirmation_required?.url);
+        const row = await store.get(result.job_id);
+        const payload = await store.payload(row);
+        assert.ok(payload.kind === "write" && payload.plan.operation.flagPlan);
+        assert.deepEqual(payload.plan.operation.flagPlan.scopes, ["mail.modify"]);
+        const preview = await confirmationPreview(ctx, await store.approvalReview(row));
+        assert.equal(preview.count, count);
+        assert.deepEqual(preview.fields.find(field => field.label === "action")?.values, actions.map(detail => ({ detail })));
+        if ("importance" in set) assert.deepEqual(preview.fields.find(field => field.label === "importance")?.values, [{ detail: set.importance }]);
+        assert.equal(writes.length, 0);
+        await store.approve(row);
+      }
+      const done = mode === "approve" || mode === "async" ? await finishWriteJob(ctx, result.job_id) : result;
+      assert.equal(done.succeeded, count, account + " " + mode);
+      assert.equal((await callWriteTool(ctx, "message_update", args)).job_id, result.job_id);
+      if (mode === "approve") {
+        const changed = { ...args, selector: { type: "ids", message_ids: ids } };
+        assert.equal((await callWriteTool(ctx, "message_update", changed)).code, "IDEMPOTENCY_CONFLICT");
+      }
+      assert.equal(batches, mode === "async" || mode === "approve" ? 1 : 0);
+      assert.deepEqual(writes.sort(), ["1", "2"].slice(0, count));
+      for (const id of writes) {
+        if (account === outlook) assert.deepEqual(patches.get(id), { isRead: false, flag: { flagStatus: "flagged" }, importance: "low" });
+        else assert.deepEqual([...labels.get(id)!].sort(), account === gmail ? ["STARRED", "UNREAD", "keep"] : ["keep"]);
+      }
+    }
+  }
+  ctx.access.actionRules = new Map();
+  writes.length = 0;
+  rejectSecond = true;
+  const message_ids = ["1", "2"].map(id => refs.id(outlook, "message", id));
+  const args = { selector: { type: "ids", message_ids }, set: { is_read: true }, options: { execution: "async" } };
+  const { job_id } = await callWriteTool(ctx, "message_update", args);
+  assert.equal((await finishWriteJob(ctx, job_id)).state, "partial_failed");
+  assert.deepEqual(writes, ["1"]);
+  rejectSecond = false;
+  await db.prepare("DELETE FROM grant_accounts WHERE grant_id=? AND account_id=? AND scope='mail.modify'")
+    .bind(access.grantId, outlook).run();
+  assert.equal((await callWriteTool(await context(), "job_retry", { job_id })).code, "PERMISSION_DENIED");
+  assert.deepEqual(writes, ["1"]);
+  await db.prepare("INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,'mail.modify',1)")
+    .bind(access.grantId, outlook, access.userId).run();
+  assert.equal((await callWriteTool(ctx, "job_retry", { job_id, options: { dry_run: true } })).retryable, 1);
+  assert.equal((await callWriteTool(ctx, "job_retry", { job_id })).status, "accepted");
+  assert.equal((await finishWriteJob(ctx, job_id)).succeeded, 2);
+  assert.deepEqual(writes, ["1", "2"]);
+});
+
+test("flag plans resume old approvals and enforce current folder, grant and cancellation checks", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, imap, context } = await draftDeliveryFixture(mf, ["mail.modify", "mail.read"]);
+  const ctx = await context(), store = new JobStore(ctx);
+  const inbox = refs.id(imap, "folder", "INBOX");
+  const ids = ["1", "2"].map(uid => refs.id(imap, "message", "INBOX", "1", uid));
+  const args = { selector: { type: "ids" as const, message_ids: [...ids, ids[0]] }, set: { is_read: false } };
+  const writes: string[] = [];
+  let restricted = false;
+  const metadata = (ref: Ref<"message">) => ({ subject: "Old approval", folder_ids: [
+    restricted && ref.parts.at(-1) === "2" ? refs.id(imap, "folder", "Other") : inbox,
+  ] });
+  t.mock.method(Context.prototype, "mail", async (_account: AccountRecord, call: (provider: MailProvider) => unknown) => call({
+    message: async (ref: Ref<"message">) => metadata(ref),
+    messageMemberships: async (messages: Ref<"message">[]) => messages.map(metadata),
+    write: async (mutation: MailMutation) => {
+      assert.ok(mutation.action === "message_update");
+      assert.deepEqual(mutation.flags, args.set);
+      writes.push(mutation.message.parts.at(-1)!);
+      return {};
+    },
+    setFlags: async () => assert.fail("restricted or revoked targets cannot use batch writes"),
+  } as unknown as MailProvider));
+  // Persist the pre-plan shape, including a duplicate ID. Loading the review
+  // must not reseal it, create new items, or invalidate an already opened page.
+  const { operation } = writeRequest("message_update", args);
+  assert.equal(operation.flagPlan, undefined);
+  const targets = await new Writer(ctx).targets(operation);
+  const plan = { operation, accountVersions: { [imap]: targets[0].authVersion }, permissionRevision: ctx.access.permissionRevision };
+  const { row } = await store.create({ action: "message_update", targets, payload: { kind: "write", plan }, review: { targets: 2 } });
+  const key = store.approvalKey(row);
+  const review = await store.approvalReview(row);
+  assert.ok(review.operation?.flagPlan);
+  assert.deepEqual(review.operation.flagPlan.scopes, ["mail.modify"]);
+  const preview = await confirmationPreview(ctx, review);
+  assert.equal(preview.count, 2);
+  assert.deepEqual(preview.fields.find(field => field.label === "action")?.values, [{ detail: "markUnread" }]);
+  const loaded = await store.get(row.id);
+  assert.equal(loaded.sealed, row.sealed);
+  assert.equal(store.approvalKey(loaded), key);
+  await store.approve(loaded);
+  const settings = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: [] },
+    folders: { state: { mode: "only", folders: [{ id: inbox, name: "INBOX" }] } } } });
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(settings), imap).run();
+  restricted = true;
+  const done = await finishWriteJob(ctx, row.id);
+  assert.equal(done.succeeded, 1);
+  assert.equal(done.items[1].error_code, "PERMISSION_DENIED");
+  assert.deepEqual(writes, ["1"]);
+  const dry = await callWriteTool(await context(), "message_update", { ...args, options: { dry_run: true } });
+  assert.equal(dry.code, "PERMISSION_DENIED");
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(accountSettings()), imap).run();
+  const current = await context();
+  const query = await callWriteTool(current, "message_update", {
+    selector: { type: "query", account_ids: [imap], filter: { folder_roles: ["inbox"] } }, set: args.set,
+  });
+  const build = await store.payload(await store.get(query.job_id));
+  assert.ok(build.kind === "build" && build.operation?.flagPlan);
+  assert.deepEqual(build.operation.flagPlan.scopes, ["mail.modify", "mail.read"]);
+  await callWriteTool(current, "job_cancel", { job_ids: [query.job_id] });
+  assert.equal((await finishWriteJob(ctx, query.job_id)).state, "cancelled");
+  current.access.actionRules = new Map([[imap, { confirm: ["state"] }]]);
+  const queued = await callWriteTool(current, "message_update", { ...args, options: { execution: "async" } });
+  assert.ok(queued.confirmation_required?.url);
+  await store.approve(await store.get(queued.job_id));
+  await db.prepare("DELETE FROM grant_accounts WHERE account_id=? AND scope='mail.modify'").bind(imap).run();
+  const denied = await finishWriteJob(ctx, queued.job_id);
+  assert.equal(denied.failed, 2);
+  assert.deepEqual(denied.items.map(item => item.error_code), ["PERMISSION_DENIED", "PERMISSION_DENIED"]);
+  assert.deepEqual(writes, ["1"]);
+});
+
+test("flag plans check the same folders before ID, saved selection and query approvals on all providers", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, gmail, imap, outlook } = await flagFixture(mf);
+  const writes: string[] = [];
+  const messages = new Map<string, { id: string; account_id: string; folder_ids: string[] }>();
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) => {
+    const lookup = (ref: Ref<"message">) => messages.get(refs.id(account.id, "message", ...ref.parts))!;
+    return call({
+      listMessages: async ({ folder }: MailQuery) => ({ items: [...messages.values()].filter(item =>
+        item.folder_ids.includes(refs.id(account.id, "folder", ...folder!.parts))) }),
+      messageMemberships: async (group: Ref<"message">[]) => group.map(lookup),
+      message: async (ref: Ref<"message">) => lookup(ref),
+      write: async (op: MailMutation) => {
+        assert.ok(op.action === "message_update" && op.flags?.is_read === false);
+        writes.push(lookup(op.message).id);
+        return {};
+      },
+      setFlags: async () => assert.fail("restricted flag changes require individual checks"),
+    } as unknown as MailProvider);
+  });
+  for (const id of [gmail, outlook, imap]) {
+    const folders = ["Sent", "INBOX"].map(name => ({ id: refs.id(id, "folder", name), name }));
+    const settings = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: ["state"] },
+      folders: { read: { mode: "only", folders }, state: { mode: "only", folders: [folders[0]] } } } });
+    await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(settings), id).run();
+    const ctx = await context(), store = new JobStore(ctx);
+    messages.clear();
+    const ids = folders.map((folder, index) => {
+      const uid = String(index + 1);
+      const ref = refs.id(id, "message", ...id === imap ? [folder.name, "1", uid] : [uid]);
+      messages.set(ref, { id: ref, account_id: id, folder_ids: [folder.id] });
+      return ref;
+    });
+    for (const indexes of [[1], [0, 1], [0]]) {
+      const explicit = { type: "ids" as const, message_ids: indexes.map(i => ids[i]) };
+      const saved = await new Jobs(ctx).selectionCreate({ selector: explicit });
+      assert.ok("selection_id" in saved);
+      const selected = { type: "selection", selection_id: saved.selection_id };
+      const query = { type: "query", account_ids: [id], filter: { folder_ids: indexes.map(i => folders[i].id) } };
+      for (const selector of [explicit, selected, query]) for (const dry_run of [true, false]) {
+        writes.length = 0;
+        const result = await callWriteTool(await context(), "message_update", {
+          selector, set: { is_read: false }, options: { dry_run, execution: "async" },
+        });
+        const denied = indexes.includes(1);
+        if (selector === query) {
+          assert.equal(result.status, "accepted", JSON.stringify(result));
+          await finishWriteJob(ctx, result.job_id);
+          const row = await store.get(result.job_id);
+          assert.equal(row.awaiting_approval, denied || dry_run ? 0 : 1);
+          if (denied) {
+            assert.equal(row.state, "failed");
+            assert.equal(JSON.parse(row.result_json!).error_code, "PERMISSION_DENIED");
+          } else if (dry_run) assert.equal(row.state, "completed");
+        } else if (denied) assert.equal(result.code, "PERMISSION_DENIED");
+        else assert.equal(result.status, dry_run ? "completed" : "confirmation_required");
+        assert.deepEqual(writes, []);
+        if (!denied && !dry_run) {
+          const row = await store.get(result.job_id);
+          assert.equal(row.total, 1);
+          await store.approve(row);
+          assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 1);
+          assert.deepEqual(writes, [ids[0]]);
+        }
+      }
+    }
+  }
+});
+
+async function remapFlagMember(db: D1Database, id: string, ref: string) {
+  await db.batch([
+    db.prepare("UPDATE selection_members SET current_ref=? WHERE selection_id=? AND ordinal=0").bind(ref, id),
+    db.prepare("UPDATE selections SET revision=revision+1 WHERE id=?").bind(id),
+  ]);
+}
+
+for (const [tool, description] of [
+  ["message_update", "flag plans"], ["message_delete", "local move previews"],
+] as const) test(description + " publish only the checked selection revision and current account permissions", async t => {
+  const permission = tool === "message_update" ? "state" : "move";
+  const scope = tool === "message_update" ? "mail.modify" : "mail.move";
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, outlook, imap } = await draftDeliveryFixture(mf, ["mail.read", scope]);
+  const folder = refs.id(outlook, "folder", "inbox");
+  const settings = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: [permission] },
+    folders: { [permission]: { mode: "only", folders: [{ id: folder, name: "Inbox" }] } } } });
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(settings), outlook).run();
+  const ids = ["1", "2"].map(uid => refs.id(outlook, "message", uid));
+  let change: () => Promise<unknown>;
+  let reads = 0;
+  t.mock.method(Context.prototype, "mail", async (_account: AccountRecord, call: (provider: MailProvider) => unknown) => call({
+    listMessages: async () => ({ items: ids.map(id => ({ id, account_id: outlook, folder_ids: [folder] })) }),
+    messageMemberships: async (group: Ref<"message">[]) => {
+      reads += group.length;
+      await change();
+      return group.map(() => ({ folder_ids: [folder] }));
+    },
+  } as unknown as MailProvider));
+  for (const type of ["ids", "selection", "query"]) for (const mode of ["stable", "remap", "unrelated", "grant", "revoke"]) for (const dry_run of [true, false]) {
+    if (type === "ids" && mode === "remap") continue;
+    const ctx = await context(), store = new JobStore(ctx);
+    const account = await ctx.require(outlook, ["mail.read"]);
+    const saved = type === "selection" ? await new Selections(ctx).create({ type: "ids", message_ids: ids }, [account]) : undefined;
+    const selector = saved ? { type, selection_id: saved.id } : type === "ids" ? { type, message_ids: ids }
+      : { type, account_ids: [outlook], filter: { folder_ids: [folder] } };
+    let selectionId = saved?.id;
+    change = async () => {
+      if (mode === "remap") return remapFlagMember(db, selectionId!, refs.id(outlook, "message", "moved"));
+      if (mode === "unrelated") return db.prepare("UPDATE accounts SET auth_version=auth_version+1 WHERE id=?").bind(imap).run();
+      if (mode === "grant") return db.prepare("UPDATE grants SET permission_revision=permission_revision+1 WHERE id=?").bind(ctx.access.grantId).run();
+      if (mode === "revoke") return ctx.accounts.update(account, account.display_name,
+        accountSettings({ policy: { ...settings.policy!, scopes: fixtureScopes.filter(value => value !== scope) } }));
+    };
+    const expected = mode === "remap" ? "CONFLICT" : mode === "revoke" || mode === "grant" ? "PERMISSION_DENIED" : undefined;
+    reads = 0;
+    const result = await callWriteTool(ctx, tool, { selector, ...tool === "message_update" ? { set: { is_read: true } } : {}, options: { dry_run } });
+    if (type === "query") {
+      const row = await store.get(result.job_id);
+      selectionId = row.selection_id!;
+      await finishWriteJob(ctx, row.id);
+      const done = await store.get(row.id);
+      if (expected) {
+        assert.equal(done.state, "failed");
+        assert.equal(JSON.parse(done.result_json!).error_code, expected);
+        assert.ok(!done.result_json!.includes("sample"));
+      } else if (dry_run) assert.equal(done.state, "completed");
+      assert.equal(done.awaiting_approval, expected || dry_run ? 0 : 1);
+    } else if (expected) assert.equal(result.code, expected, type + " " + mode);
+    else assert.equal(result.status, dry_run ? "completed" : "confirmation_required");
+    assert.equal(reads, 2);
+    if (!expected && !dry_run) await store.deny(await store.get(result.job_id));
+    if (mode === "revoke") {
+      const revoked = await ctx.accounts.account(ctx.access.userId, outlook);
+      await ctx.accounts.update(revoked, revoked.display_name, settings);
+    }
+  }
+});
+
+test("flag plans resume only restricted active members and reject a late denial before write approval", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, gmail, imap } = await flagFixture(mf);
+  const ctx = await context(), store = new JobStore(ctx);
+  const source = await selectionBuilder(ctx, [gmail, imap]);
+  const keys = Array.from({ length: 204 }, (_, i) => "m" + i);
+  const ids = keys.map(id => refs.id(gmail, "message", id));
+  ids.splice(99, 0, refs.id(imap, "message", "INBOX", "1", "1"));
+  for (let i = 0; i < ids.length; i += 100) await source.append(ids.slice(i, i + 100));
+  const selection = (await source.finish())!;
+  await advance(ctx.env, source.job.id, source.job.workflow_id!);
+  await db.prepare("UPDATE selection_members SET status='stale',current_ref=NULL WHERE selection_id=? AND ordinal=100")
+    .bind(selection.id).run();
+  keys.splice(99, 1);
+  const reads: string[] = [];
+  let denied = "", calls = 0, remapLast = false, revokeLast = false;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    assert.equal(new URL(request.url).pathname, "/batch");
+    calls++;
+    if (remapLast && reads.length === 200) await remapFlagMember(db, selection.id, refs.id(gmail, "message", "moved"));
+    if (revokeLast && reads.length === 200) {
+      const account = await ctx.accounts.account(ctx.access.userId, gmail);
+      await ctx.accounts.update(account, account.display_name, accountSettings({ policy: {
+        scopes: fixtureScopes, actions: { confirm: ["state"] },
+        folders: { state: { mode: "only", folders: [{ id: refs.id(gmail, "folder", "INBOX"), name: "Inbox" }] } },
+      } }));
+    }
+    return gmailMembershipResponse(request, id => {
+      reads.push(id);
+      return { id, labelIds: [id === denied ? "INBOX" : "SENT"] };
+    });
+  });
+  const args = { selector: { type: "selection", selection_id: selection.id }, set: { is_read: false } };
+  const fast = await callWriteTool(ctx, "message_update", { ...args, options: { dry_run: true } });
+  assert.equal(fast.status, "completed");
+  assert.deepEqual(reads, []);
+  const settings = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: ["state"] },
+    folders: { state: { mode: "only", folders: [{ id: refs.id(gmail, "folder", "SENT"), name: "Sent" }] } } } });
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(settings), gmail).run();
+  const { access } = await context();
+  const bounded = () => ({ ...ctx.env, DB: new SearchBudget(db, 50).db });
+  for (const mode of ["revision", "denied", "last-dry", "last-approve", "dry", "approve", "revoke"]) {
+    reads.length = calls = 0;
+    remapLast = mode.startsWith("last-");
+    revokeLast = mode === "revoke";
+    denied = mode === "denied" ? keys.at(-1)! : "";
+    const result = await callWriteTool(new Context(bounded(), access), "message_update",
+      { ...args, options: { dry_run: mode.endsWith("dry"), execution: "async" } });
+    assert.equal(result.status, "accepted", JSON.stringify(result));
+    let row = await store.get(result.job_id);
+    assert.equal(row.awaiting_approval, 0);
+    const first = await store.payload(row);
+    assert.ok(first.kind === "build");
+    assert.equal(first.moveProgress?.after, 101);
+    if (mode === "revision") await db.prepare("UPDATE selections SET revision=revision+1 WHERE id=?").bind(selection.id).run();
+    const counts = [calls];
+    for (let i = 0; i < 3; i++) {
+      assert.equal(row.awaiting_approval, 0);
+      calls = 0;
+      const step = await advance(bounded(), row.id, row.workflow_id!);
+      counts.push(calls);
+      row = await store.get(row.id);
+      if (step.done) break;
+    }
+    assert.deepEqual(counts, mode === "revision" ? [5, 0] : [5, 5, 1]);
+    assert.deepEqual(reads, mode === "revision" ? keys.slice(0, 100) : keys);
+    assert.equal(row.awaiting_approval, mode === "approve" ? 1 : 0);
+    if (mode === "denied" || mode === "revision" || remapLast || revokeLast) {
+      assert.equal(row.state, "failed");
+      assert.equal(JSON.parse(row.result_json!).error_code, mode === "denied" || revokeLast ? "PERMISSION_DENIED" : "CONFLICT");
+      if (remapLast) {
+        assert.ok(!row.result_json!.includes("sample"));
+        await remapFlagMember(db, selection.id, ids[0]);
+      }
+    } else if (mode === "dry") assert.equal(row.state, "completed");
+    else await store.deny(row);
+  }
+});
+
+for (const [tool, description] of [
+  ["message_update", "flag plans"], ["message_move", "local move previews"],
+] as const) test(description + " keep read access but ignore write-only changes on zero-match sources", async t => {
+  const permission = tool === "message_update" ? "state" : "move";
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, outlook, imap } = await draftDeliveryFixture(mf, ["mail.read", tool === "message_update" ? "mail.modify" : "mail.move"]);
+  const inbox = (id: string) => ({ mode: "only" as const, folders: [{ id: refs.id(id, "folder", "INBOX"), name: "Inbox" }] });
+  const settings = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: [permission] }, folders: { [permission]: inbox(outlook) } } });
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(settings), outlook).run();
+  const folder_ids = [refs.id(outlook, "folder", "INBOX")];
+  let last = "", changed = 0, alsoRead = false;
+  const { accounts: storage, access } = await context();
+  const update = async (next: AccountSettings) => {
+    const mailbox = await storage.account(access.userId, imap);
+    await storage.update(mailbox, mailbox.display_name, next);
+  };
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) => {
+    assert.equal(account.id, outlook);
+    return call({
+      messageMemberships: async (group: Ref<"message">[]) => {
+        if (group.at(-1)!.parts[0] === last) {
+          changed++;
+          await update(accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: [] },
+            folders: { [permission]: inbox(imap), ...(alsoRead ? { read: inbox(imap) } : {}) } } }));
+        }
+        return group.map(() => ({ folder_ids }));
+      },
+    } as unknown as MailProvider);
+  });
+  for (const query of [false, true]) for (const count of [2, 102]) for (const read of [false, true]) for (const dry_run of [true, false]) {
+    await update(accountSettings());
+    const ctx = await context(), store = new JobStore(ctx);
+    const selectors = new Selections(ctx);
+    const account_ids = [outlook, imap];
+    const ids = Array.from({ length: count }, (_, i) => refs.id(outlook, "message", String(i)));
+    last = String(count - 1);
+    changed = 0;
+    alsoRead = read;
+    const submit = (selector: object) => callWriteTool(ctx, tool, {
+      selector, ...tool === "message_update" ? { set: { is_read: false } } : { destination: { folder_role: "inbox" } },
+      options: { execution: "async", dry_run },
+    });
+    // Complete the query with matches from only one of the two readable mailboxes.
+    const request = query ? await submit({ type: "query", account_ids, filter: {} }) : undefined;
+    const source = request ? await store.get(request.job_id) : (await selectionBuilder(ctx, account_ids)).job;
+    await db.prepare("UPDATE jobs SET state='running' WHERE id=?").bind(source.id).run();
+    const selected = await selectors.get(source.selection_id!);
+    await selectors.append(selected, ids, await store.get(source.id), { done: true });
+    await selectors.markReady(selected.id, await store.get(source.id), true, false);
+    if (!query) await advance(ctx.env, source.id, source.workflow_id!);
+    const result = request ?? await submit({ type: "selection", selection_id: selected.id });
+    if (result.status === "accepted") await finishWriteJob(ctx, result.job_id);
+    assert.equal(changed, 1);
+    if (!query && count === 2) {
+      if (read) assert.equal(result.code, "PERMISSION_DENIED");
+      else assert.equal(result.status, dry_run ? "completed" : "confirmation_required");
+      if (read || dry_run) continue;
+    }
+    const current = new JobStore(await context());
+    const row = await current.get(result.job_id);
+    if (read) {
+      assert.equal(row.state, "failed");
+      assert.equal(row.awaiting_approval, 0);
+      assert.equal(JSON.parse(row.result_json!).error_code, "PERMISSION_DENIED");
+      continue;
+    }
+    assert.equal(row.awaiting_approval, dry_run ? 0 : 1);
+    if (dry_run) assert.equal(row.state, "completed");
+    else {
+      assert.equal((await current.inspect(row.id)).total, undefined);
+      await current.approve(row);
+    }
+    assert.equal((await current.inspect(row.id)).total, count);
+    // Later read changes must still hide previously authorized selection results.
+    await update(accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: [] }, folders: { read: inbox(imap) } } }));
+    assert.equal((await new JobStore(await context()).inspect(row.id)).total, undefined);
   }
 });
 
@@ -3846,6 +4578,502 @@ async function gmailMoveFixture(mf: Miniflare) {
   const auth = await new Accounts(env).access(access, undefined, ["mcp"]);
   return { id, db, bounded, auth, ctx: new Context({ ...env, OAUTH_KV }, auth) };
 }
+
+async function movePreviewFixture(mf: Miniflare) {
+  const fixture = await flagFixture(mf);
+  const { db, access, gmail, outlook, imap } = fixture;
+  await db.batch([gmail, outlook, imap].map(id => db.prepare(
+    "INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,'mail.move',1)",
+  ).bind(access.grantId, id, access.userId)));
+  return fixture;
+}
+
+test("local move previews gate all current members across IDs, selections and queries, but direct writes stay per item", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, gmail, outlook, imap } = await movePreviewFixture(mf);
+  const messages = new Map<string, { id: string; account_id: string; folder_ids: string[] }>();
+  const writes: string[] = [];
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) => {
+    const lookup = (ref: Ref<"message">) => messages.get(refs.id(account.id, "message", ...ref.parts))!;
+    return call({
+      folder: async (role: string) => ({ id: refs.id(account.id, "folder", role), name: role }),
+      listMessages: async ({ folder }: MailQuery) => ({ items: [...messages.values()].filter(item =>
+        !folder || item.folder_ids.includes(refs.id(account.id, "folder", ...folder.parts))) }),
+      messageMemberships: async (group: Ref<"message">[]) => group.map(lookup),
+      message: async (ref: Ref<"message">) => lookup(ref),
+      write: async (op: MailMutation) => {
+        assert.ok(op.action === "message_delete" || op.action === "message_move");
+        writes.push(lookup(op.message).id);
+        return {};
+      },
+    } as unknown as MailProvider);
+  });
+  for (const id of [gmail, outlook, imap]) {
+    const folder = (name: string) => refs.id(id, "folder", name);
+    const configure = (confirm: boolean) => db.prepare("UPDATE accounts SET settings_json=? WHERE id=?")
+      .bind(JSON.stringify(accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: confirm ? ["move"] : [] },
+        folders: { move: { mode: "only", folders: [{ name: "Work", id: folder("Work") }] } } } })), id).run();
+    for (const tool of ["message_delete", "message_move"] as const) {
+      await configure(true);
+      const gmailMove = tool === "message_move" && id === gmail;
+      const filter = id === imap ? { folder_ids: [folder("Work"), folder("INBOX")] } : {};
+      const destination = tool === "message_delete" ? {} : gmailMove
+        ? { destination: { folder_role: "archive" }, source_folder_ids: [folder("Work")] }
+        : { destination: { folder_id: folder("Archive") } };
+      const ctx = await context(), store = new JobStore(ctx);
+      const ids = ["Work", "INBOX"].map((path, index) => refs.id(id, "message", ...id === imap ? [path, "1", String(index + 1)] : [String(index + 1)]));
+      for (const indexes of [[1], [0, 1], [0]]) {
+        messages.clear();
+        for (const index of indexes) {
+          // Gmail must check implicit INBOX removal, but not an unrelated retained label.
+          const labels = gmailMove ? ["Work", index ? "INBOX" : "Retained"] : [index ? "INBOX" : "Work"];
+          messages.set(ids[index], { id: ids[index], account_id: id, folder_ids: labels.map(folder) });
+        }
+        const explicit = { type: "ids" as const, message_ids: [...messages.keys()] };
+        const saved = await callWriteTool(ctx, "selection_create", { selector: explicit });
+        const query = { type: "query", account_ids: [id], filter };
+        const selected = { type: "selection", selection_id: saved.selection_id };
+        const denied = indexes.includes(1);
+        for (const selector of [explicit, selected, query]) for (const dry_run of [true, false]) {
+          writes.length = 0;
+          const result = await callWriteTool(await context(), tool, { selector, ...destination, options: { dry_run, execution: "async" } });
+          if (selector === query) {
+            assert.equal(result.status, "accepted", JSON.stringify(result));
+            await finishWriteJob(ctx, result.job_id);
+            const row = await store.get(result.job_id);
+            assert.equal(row.awaiting_approval, denied || dry_run ? 0 : 1);
+            if (denied) {
+              assert.equal(JSON.parse(row.result_json!).error_code, "PERMISSION_DENIED");
+              assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM job_items WHERE job_id=?").bind(row.id).first("n"), 0);
+            } else if (dry_run) assert.equal(row.state, "completed");
+          } else if (denied) assert.equal(result.code, "PERMISSION_DENIED", JSON.stringify(result));
+          else assert.equal(result.status, dry_run ? "completed" : "confirmation_required", JSON.stringify(result));
+          assert.deepEqual(writes, []);
+          if (denied || dry_run) continue;
+          const row = await store.get(result.job_id);
+          assert.equal(row.total, 1);
+          await store.approve(row);
+          assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 1);
+          assert.deepEqual(writes, [ids[0]]);
+        }
+      }
+      await configure(false);
+      messages.set(ids[1], { id: ids[1], account_id: id, folder_ids: (gmailMove ? ["Work", "INBOX"] : ["INBOX"]).map(folder) });
+      writes.length = 0;
+      const direct = await callWriteTool(await context(), tool, {
+        selector: { type: "query", account_ids: [id], filter }, ...destination, options: { execution: "async" },
+      });
+      const result = await finishWriteJob(await context(), direct.job_id);
+      assert.deepEqual(result.items.map(item => item.status), ["succeeded", "failed"]);
+      assert.equal(result.items[1].error_code, "PERMISSION_DENIED");
+      assert.deepEqual(writes, [ids[0]]);
+    }
+  }
+});
+
+test("local move previews resume active ordinals and recheck old untyped progress before publication", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, gmail, outlook, imap } = await movePreviewFixture(mf);
+  const rule = { mode: "only" as const, folders: [{ id: refs.id(gmail, "folder", "SENT"), name: "Sent" }] };
+  const settings = accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: ["move"] }, folders: { move: rule } } });
+  await db.prepare("UPDATE accounts SET settings_json=? WHERE id=?").bind(JSON.stringify(settings), gmail).run();
+  const reads: string[] = [];
+  let denied = "", calls = 0, change: () => Promise<unknown>;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    calls++;
+    assert.equal(request.method, path === "/batch" ? "POST" : "GET");
+    const lookup = (id: string) => {
+      reads.push(id);
+      return { id, labelIds: [id === denied ? "INBOX" : "SENT"] };
+    };
+    if (path === "/batch") return gmailMembershipResponse(request, lookup);
+    await change();
+    return Response.json(lookup(path.split("/").at(-1)!));
+  });
+  const keys = Array.from({ length: 102 }, (_, i) => "m" + i);
+  const ids = keys.map(id => refs.id(gmail, "message", id));
+  ids.splice(99, 0, refs.id(outlook, "message", "unrestricted"));
+  keys.splice(99, 1); // stale member
+  for (const mode of ["denied", "dry", "approve", "legacy", "legacy-revision", "stale", "legacy-stale", "remap", "grant", "relax"]) {
+    const ctx = await context(), store = new JobStore(ctx);
+    const builder = await selectionBuilder(ctx, [gmail, outlook]);
+    await builder.append(ids);
+    const selection = (await builder.finish())!;
+    await advance(ctx.env, builder.job.id, builder.job.workflow_id!);
+    await db.batch([
+      db.prepare("UPDATE selection_members SET status='stale',current_ref=NULL WHERE selection_id=? AND ordinal=100").bind(selection.id),
+      db.prepare("UPDATE selection_members SET ordinal=ordinal+10 WHERE selection_id=? AND ordinal>=100").bind(selection.id),
+    ]);
+    const measures: number[][] = [];
+    const measure = async <T>(fn: (env: ResourceEnv) => Promise<T>) => {
+      calls = 0;
+      const meter = new SearchBudget(db, 50);
+      const result = await fn({ ...ctx.env, DB: meter.db });
+      measures.push([meter.used.d1, calls]);
+      return result;
+    };
+    change = async () => {
+      if (mode === "remap") return remapFlagMember(db, selection.id, refs.id(gmail, "message", "moved"));
+      if (mode === "grant") return db.prepare("UPDATE grants SET permission_revision=permission_revision+1 WHERE id=?").bind(ctx.access.grantId).run();
+      if (mode === "relax") {
+        const a = await ctx.accounts.account(ctx.access.userId, gmail);
+        return ctx.accounts.update(a, a.display_name, accountSettings());
+      }
+      if (mode === "approve") return db.prepare("UPDATE accounts SET auth_version=auth_version+1 WHERE id=?").bind(imap).run();
+    };
+    reads.length = 0;
+    denied = mode === "denied" ? keys.at(-1)! : "";
+    const dry_run = mode === "dry" || mode === "remap" || mode === "relax";
+    const move = mode === "legacy-stale";
+    const result = await measure(env => callWriteTool(new Context(env, ctx.access), move ? "message_move" : "message_delete", {
+      ...move ? { destination: { folder_role: "trash" } } : {},
+      selector: { type: "selection", selection_id: selection.id }, options: { execution: "async", dry_run },
+    }));
+    assert.equal(result.status, "accepted", JSON.stringify(result));
+    const row = await store.get(result.job_id);
+    const payload = await store.payload(row);
+    assert.ok(payload.kind === "build" && payload.moveProgress?.phase === "members");
+    assert.equal(payload.moveProgress.after, 111);
+    assert.deepEqual(reads, keys.slice(0, 100));
+    assert.equal(row.awaiting_approval, 0);
+    if (mode.startsWith("legacy")) {
+      await db.prepare("UPDATE jobs SET state='running' WHERE id=?").bind(row.id).run();
+      await store.saveMoveProgress(row, payload, { after: 111, revision: selection.revision });
+      denied = keys[0];
+      if (mode === "legacy-revision") await remapFlagMember(db, selection.id, ids[0]);
+    }
+    if (mode.endsWith("stale")) {
+      // Only the Outlook member, which needs no approval, is still active.
+      await db.batch([
+        db.prepare("UPDATE selection_members SET status='stale',current_ref=NULL WHERE selection_id=? AND account_id=?")
+          .bind(selection.id, gmail),
+        db.prepare("UPDATE selections SET revision=revision+1 WHERE id=?").bind(selection.id),
+      ]);
+    }
+    await measure(env => advance(env, row.id, row.workflow_id!));
+    const done = await store.get(row.id);
+    const changedBeforeResume = mode === "legacy-revision" || mode.endsWith("stale");
+    const conflict = changedBeforeResume || mode === "remap";
+    assert.deepEqual(measures.map(pair => pair[1]), [5, mode === "legacy" ? 5 : changedBeforeResume ? 0 : 1]);
+    assert.deepEqual(reads, mode === "legacy" ? [...keys.slice(0, 100), ...keys.slice(0, 100)]
+      : changedBeforeResume ? keys.slice(0, 100) : keys);
+    assert.equal(done.awaiting_approval, mode === "approve" ? 1 : 0);
+    if (mode === "approve") await store.deny(done);
+    else if (mode === "dry") assert.equal(done.state, "completed");
+    else {
+      assert.equal(done.state, "failed");
+      assert.equal(JSON.parse(done.result_json!).error_code, conflict ? "CONFLICT" : "PERMISSION_DENIED");
+      assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM job_items WHERE job_id=?").bind(row.id).first("n"), 0);
+    }
+    t.diagnostic("move scope Gmail " + mode + " [D1, HTTP] " + JSON.stringify(measures));
+  }
+});
+
+test("local move previews keep hidden sources redacted and recheck visibility at execution", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { db, context, outlook } = await movePreviewFixture(mf);
+  const folder = (name: string) => refs.id(outlook, "folder", name);
+  const id = refs.id(outlook, "message", "hidden");
+  const configure = (readReview: boolean) => db.prepare("UPDATE accounts SET settings_json=? WHERE id=?")
+    .bind(JSON.stringify(accountSettings({ policy: { scopes: fixtureScopes, actions: { confirm: readReview ? ["read", "move"] : ["move"] },
+      folders: { read: { mode: "only", folders: [{ id: folder("Visible"), name: "Visible" }] } } } })), outlook).run();
+  let current = "Visible", lists = 0, writes = 0;
+  const message = () => ({ id, account_id: outlook, folder_ids: [folder(current)] });
+  t.mock.method(Context.prototype, "mail", async (_: AccountRecord, call: (provider: MailProvider) => unknown) => call({
+    listMessages: async () => { lists++; return { items: [message()] }; },
+    message: async () => message(),
+    messageMemberships: async (group: Ref<"message">[]) => group.map(message),
+    folderIdForRole: async (role: string) => folder(role),
+    write: async () => { writes++; return {}; },
+  } as unknown as MailProvider));
+  await configure(false);
+  const ctx = await context(), store = new JobStore(ctx);
+  const saved = await callWriteTool(ctx, "selection_create", { selector: { type: "ids", message_ids: [id] } });
+  const selector = { type: "selection", selection_id: saved.selection_id };
+  const visible = { selector, destination: { folder_id: folder("Visible") } };
+  const hidden = { selector, destination: { folder_id: folder("Archive") } };
+  current = "Hidden";
+  for (const dry_run of [true, false]) {
+    const rejected = await callWriteTool(await context(), "message_move", { ...visible, options: { dry_run } });
+    assert.equal(rejected.code, "PERMISSION_DENIED", JSON.stringify(rejected));
+  }
+  const dry = await callWriteTool(await context(), "message_move", { ...hidden, options: { dry_run: true } });
+  assert.deepEqual(dry.preview?.sample, []);
+  const allowed = await callWriteTool(await context(), "message_delete", { selector });
+  assert.equal(allowed.status, "confirmation_required", JSON.stringify(allowed));
+  await store.approve(await store.get(allowed.job_id));
+  await finishWriteJob(ctx, allowed.job_id);
+  assert.equal(writes, 1);
+
+  // A separate query needs read approval before the first upstream listing.
+  await configure(true);
+  current = "Visible";
+  const query = await callWriteTool(await context(), "message_move", {
+    ...visible, selector: { type: "query", account_ids: [outlook], filter: {} },
+  });
+  assert.equal(query.status, "confirmation_required", JSON.stringify(query));
+  assert.equal(lists, 0);
+  const reader = await context(), approvals = new JobStore(reader);
+  await approvals.approve(await approvals.get(query.job_id));
+  await finishWriteJob(reader, query.job_id);
+  assert.equal(lists, 1);
+  const review = await approvals.get(query.job_id);
+  assert.equal(review.awaiting_approval, 1);
+  await approvals.approve(review);
+  current = "Hidden";
+  await finishWriteJob(reader, query.job_id);
+  assert.equal(await db.prepare("SELECT error_code FROM job_items WHERE job_id=?").bind(query.job_id).first("error_code"), "PERMISSION_DENIED");
+  assert.equal(writes, 1);
+});
+
+test("soft delete uses the same Trash approval and Gmail action for IDs, saved selections and queries", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { ctx: initial, id, db } = await gmailMoveFixture(mf);
+  const budget = new SearchBudget(db, 1000);
+  const ctx = new Context({ ...initial.env, DB: budget.db }, initial.access);
+  const store = new JobStore(ctx);
+  const message = (key: string) => refs.id(id, "message", key);
+  const folder = (name: string) => refs.id(id, "folder", name);
+  const order = ["second", "first"];
+  const ids = order.map(message);
+  const explicit = { type: "ids", message_ids: [...ids, ids[0]] };
+  const query = { type: "query", account_ids: [id], filter: { folder_ids: [folder("INBOX")] } };
+  const writes: string[] = [];
+  const labels = new Map<string, string[]>();
+  const metadata = (key: string) => ({ id: message(key), account_id: id, subject: key,
+    folder_ids: (labels.get(key) ?? ["INBOX"]).map(folder) });
+  let reads = 0;
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) => {
+    const gmail = new Gmail({ account, refs }, "fixture");
+    Object.defineProperty(gmail, "api", { value: { messages: {
+      get: async ({ id: key }: { id: string }) => {
+        reads++;
+        return { data: { id: key, labelIds: labels.get(key) ?? ["INBOX"] } };
+      },
+      trash: async ({ id: key }: { id: string }) => { writes.push(key); labels.set(key, ["TRASH"]); },
+      delete: async () => assert.fail("Soft deletion must not permanently delete a message"),
+    } } });
+    Object.assign(gmail, {
+      listMessages: async () => ({ items: order.map(metadata) }),
+      message: async (ref: Ref<"message">) => metadata(ref.parts[0]),
+      messageMemberships: async (entries: Ref<"message">[]) => entries.map(ref => metadata(ref.parts[0])),
+    });
+    return call(gmail);
+  });
+  const saved = await callWriteTool(ctx, "selection_create", { selector: explicit });
+  assert.ok(saved.selection_id);
+  const selected = { type: "selection", selection_id: saved.selection_id };
+  for (const selector of [explicit, selected, query]) {
+    const start = budget.used.d1;
+    writes.length = reads = 0;
+    labels.clear();
+    const dry = await callWriteTool(ctx, "message_delete", { selector, options: { dry_run: true } });
+    assert.equal(dry.status, selector === query ? "accepted" : "completed");
+    if (selector === query) await finishWriteJob(ctx, dry.job_id);
+    const preview = selector === query ? (await callWriteTool(ctx, "job_get", { job_id: dry.job_id })).result?.preview : dry.preview;
+    assert.deepEqual(preview?.sample, ids);
+    const request = { selector, options: { idempotency_key: crypto.randomUUID() } };
+    const submitted = await callWriteTool(ctx, "message_delete", request);
+    assert.equal(submitted.status, selector === query ? "accepted" : "confirmation_required");
+    if (selector === query) await finishWriteJob(ctx, submitted.job_id);
+    const row = await store.get(submitted.job_id);
+    assert.equal(row.awaiting_approval, 1);
+    const review = await store.approvalReview(row);
+    const view = await confirmationPreview(ctx, review, selector === explicit ? undefined : await store.reviewTargets(row, 1, 5));
+    assert.equal(view.action, "message_delete");
+    assert.equal(view.destructive, false);
+    assert.deepEqual(view.fields.find(field => field.label === "destination")?.values, [{ role: "trash" }]);
+    assert.deepEqual(view.entries.map(entry => entry.title), order);
+    assert.equal((await callWriteTool(ctx, "message_delete", request)).job_id, row.id);
+    assert.equal(writes.length, 0);
+    await store.approve(row);
+    assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 2);
+    const result = await callWriteTool(ctx, "job_get", { job_id: row.id });
+    assert.deepEqual(result.items?.map(item => [item.target_ref, item.resulting_ref]), ids.map(ref => [ref, ref]));
+    assert.equal((await callWriteTool(ctx, "message_delete", request)).job_id, row.id);
+    assert.deepEqual(writes, order);
+    assert.equal(reads, 2);
+    t.diagnostic(`Gmail ${selector.type} including preview, review, execution and replay: ${budget.used.d1 - start} D1, ${reads} dispatch reads, ${writes.length} trash`);
+  }
+  await db.prepare("DELETE FROM grant_accounts WHERE account_id=? AND scope='mail.read'").bind(id).run();
+  const restricted = await ctx.refresh();
+  for (const selector of [selected, query]) {
+    assert.equal((await callWriteTool(restricted, "message_delete", { selector })).code, "PERMISSION_DENIED");
+  }
+  const direct = await callWriteTool(restricted, "message_delete", { selector: explicit });
+  assert.equal(direct.status, "confirmation_required");
+  const row = await store.get(direct.job_id);
+  await store.approve(row);
+  labels.set("second", ["DRAFT"]);
+  labels.set("first", ["TRASH"]);
+  writes.length = 0;
+  await finishWriteJob(restricted, row.id);
+  const result = await callWriteTool(restricted, "job_get", { job_id: row.id });
+  assert.deepEqual(result.items?.map(item => [item.status, item.error_code, item.target_ref, item.resulting_ref]),
+    [["failed", "UNSUPPORTED_OPERATION", undefined, undefined], ["succeeded", undefined, undefined, undefined]]);
+  assert.equal(writes.length, 0);
+});
+
+test("soft delete retries only known Outlook failures and keeps cancelled and uncertain moves out of dispatch", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { context, outlook, db } = await draftDeliveryFixture(mf, ["mail.move", "mail.read"]);
+  const initial = await context();
+  const budget = new SearchBudget(db, 1000);
+  const ctx = new Context({ ...initial.env, DB: budget.db }, initial.access);
+  const message = (id: string) => refs.id(outlook, "message", id);
+  const selector = { type: "ids", message_ids: ["ok", "retry", "unknown"].map(message) };
+  let retry = false, reads = 0, folders = 0;
+  const writes: string[] = [];
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) =>
+    call(new Outlook({ account, refs }, { data: async (method: string, path: string, _query: unknown, body: object) => {
+      if (method === "get") {
+        if (path.endsWith("/deleteditems")) { folders++; return { id: "Deleted" }; }
+        reads++;
+        if (path.endsWith("/retry") && !retry) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Read unavailable");
+        return { parentFolderId: "Inbox" };
+      }
+      assert.equal(method, "post");
+      assert.ok(path.endsWith("/move"));
+      assert.deepEqual(body, { destinationId: "Deleted" });
+      const id = path.split("/").at(-2)!;
+      writes.push(id);
+      if (id === "unknown") throw new MailcpError("UNKNOWN_OUTCOME", "No receipt");
+      return { id: "new-" + id };
+    } } as never)));
+  const request = { selector, options: { execution: "sync", idempotency_key: crypto.randomUUID() } };
+  const submitted = await callWriteTool(ctx, "message_delete", request);
+  assert.equal(submitted.status, "partial");
+  const { job_id } = submitted;
+  assert.deepEqual(submitted.items?.map(item => item.status), ["succeeded", "failed", "unknown"]);
+  assert.equal(submitted.items?.[0].resulting_ref, message("new-ok"));
+  assert.equal((await callWriteTool(ctx, "message_delete", request)).job_id, job_id);
+  assert.equal((await callWriteTool(ctx, "message_delete", { ...request, selector: { ...selector, message_ids: [message("other")] } })).code,
+    "IDEMPOTENCY_CONFLICT");
+  retry = true;
+  assert.equal((await callWriteTool(ctx, "job_retry", { job_id })).retryable, 1);
+  assert.equal((await finishWriteJob(ctx, job_id)).succeeded, 2);
+  assert.equal((await callWriteTool(ctx, "job_retry", { job_id })).retryable, 0);
+  const pending = () => callWriteTool(ctx, "message_delete", { selector, options: { execution: "async" } });
+  const cancelled = await pending();
+  await callWriteTool(ctx, "job_cancel", { job_ids: [cancelled.job_id] });
+  assert.equal((await finishWriteJob(ctx, cancelled.job_id)).state, "cancelled");
+  const revoked = await pending();
+  await db.prepare("DELETE FROM grant_accounts WHERE account_id=? AND scope='mail.move'").bind(outlook).run();
+  assert.equal((await finishWriteJob(ctx, revoked.job_id)).failed, 3);
+  assert.deepEqual(writes, ["ok", "unknown", "retry"]);
+  assert.deepEqual([reads, folders], [4, 3]);
+  t.diagnostic(`Outlook including retry, cancellation and revocation: ${budget.used.d1} D1, ${reads} reads, ${folders} deleteditems, ${writes.length} move`);
+});
+
+test("explicit move plans review conditional Gmail label removals and apply only live labels", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { ctx, id } = await gmailMoveFixture(mf);
+  const store = new JobStore(ctx);
+  const message_ids = ["one", "two"].map(name => refs.id(id, "message", name));
+  const source_folder_ids = [refs.id(id, "folder", "Label_work")];
+  const args = { selector: { type: "ids" as const, message_ids }, source_folder_ids, destination: { folder_role: "archive" as const } };
+  let approved = false;
+  const metadata = (key: string) => ({ id: key, labelIds: ["Label_work", ...(approved && key === "one" ? ["INBOX"] : [])] });
+  const writes: object[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    const path = new URL(req.url).pathname;
+    if (path === "/batch") return gmailMembershipResponse(req, metadata);
+    if (path.endsWith("/labels")) return Response.json({ labels: [{ id: "Label_work", name: "Work", type: "user" }] });
+    if (path.endsWith("/modify")) {
+      writes.push(await req.json() as object);
+      return Response.json({ id: path.split("/").at(-2) });
+    }
+    assert.equal(req.method, "GET");
+    return Response.json(metadata(path.split("/").at(-1)!));
+  });
+  const dry = await callWriteTool(ctx, "message_move", { ...args, options: { dry_run: true } });
+  assert.deepEqual(dry.preview?.destination, args.destination);
+  assert.deepEqual(dry.preview?.sample, message_ids);
+  assert.equal(dry.preview?.source_removal, undefined);
+  const submitted = await callWriteTool(ctx, "message_move", args);
+  const row = await store.get(submitted.job_id);
+  const review = await store.approvalReview(row);
+  assert.ok(review.operation?.tool === "message_move" && review.operation.movePlan);
+  assert.deepEqual(review.operation.movePlan.gmail?.implicit, ["INBOX", "SPAM"]);
+  const view = await confirmationPreview(ctx, review);
+  assert.equal(view.destructive, false);
+  assert.deepEqual(view.fields.find(field => field.label === "implicitRemovals")?.values, ["INBOX", "SPAM"]);
+  assert.deepEqual(view.fields.find(field => field.label === "destination")?.values, [{ role: "archive" }]);
+  assert.equal(writes.length, 0);
+  await store.approve(row);
+  approved = true;
+  assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 2);
+  assert.deepEqual(writes, [
+    { addLabelIds: [], removeLabelIds: ["Label_work", "INBOX"] },
+    { addLabelIds: [], removeLabelIds: ["Label_work"] },
+  ]);
+});
+
+test("explicit move plans retry only failed Outlook items under current grants and preserve old approvals", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { context, outlook, db } = await draftDeliveryFixture(mf, ["mail.move", "mail.read"]);
+  const ctx = await context(), store = new JobStore(ctx);
+  const message_ids = ["first", "second"].map(name => refs.id(outlook, "message", name));
+  const destination = { folder_id: refs.id(outlook, "folder", "Projects") };
+  const args = { selector: { type: "ids" as const, message_ids }, destination };
+  const moved: string[] = [];
+  let unavailable = true;
+  t.mock.method(Context.prototype, "mail", async (account: AccountRecord, call: (provider: MailProvider) => unknown) => {
+    const provider = new Outlook({ account, refs }, {
+      data: async (method: string, path: string, _query: unknown, body: object) => {
+        if (method === "get") {
+          if (unavailable && path.endsWith("/second")) throw new MailcpError("UPSTREAM_UNAVAILABLE", "Read unavailable");
+          return { parentFolderId: "inbox" };
+        }
+        assert.equal(method, "post");
+        assert.deepEqual(body, { destinationId: "Projects" });
+        const key = path.split("/").at(-2)!;
+        moved.push(key);
+        return { id: "new-" + key };
+      },
+    } as never);
+    return call(provider);
+  });
+  const first = await callWriteTool(ctx, "message_move", { ...args, options: { execution: "sync" } });
+  assert.equal((await store.get(first.job_id)).state, "partial_failed");
+  assert.deepEqual(moved, ["first"]);
+  const job_id = first.job_id;
+  const { grantId, userId } = ctx.access;
+  await db.prepare("DELETE FROM grant_accounts WHERE grant_id=? AND account_id=? AND scope='mail.move'").bind(grantId, outlook).run();
+  assert.equal((await callWriteTool(await context(), "job_retry", { job_id })).code, "PERMISSION_DENIED");
+  await db.prepare("INSERT INTO grant_accounts(grant_id,account_id,user_id,scope,owner_added) VALUES (?,?,?,'mail.move',1)")
+    .bind(grantId, outlook, userId).run();
+  unavailable = false;
+  assert.equal((await callWriteTool(ctx, "job_retry", { job_id, options: { dry_run: true } })).retryable, 1);
+  assert.equal((await callWriteTool(ctx, "job_retry", { job_id })).status, "accepted");
+  assert.equal((await finishWriteJob(ctx, job_id)).succeeded, 2);
+  assert.deepEqual(moved, ["first", "second"]);
+
+  const { operation } = writeRequest("message_move", { ...args, selector: { type: "ids", message_ids: [message_ids[0], message_ids[0]] } });
+  const targets = await new Writer(ctx).targets(operation);
+  const plan = { operation, accountVersions: { [outlook]: targets[0].authVersion }, permissionRevision: ctx.access.permissionRevision };
+  const { row } = await store.create({ action: "message_move", targets, payload: { kind: "write", plan }, review: { targets: 1 } });
+  const key = store.approvalKey(row);
+  const review = await store.approvalReview(row);
+  assert.ok(review.operation?.tool === "message_move" && !review.operation.movePlan);
+  const view = await confirmationPreview(ctx, review);
+  assert.equal(view.entries.length, 1);
+  assert.deepEqual(view.entries[0].fields.find(field => field.label === "action")?.values, [{ detail: "moveWithinMailbox" }]);
+  assert.equal(store.approvalKey(await store.get(row.id)), key);
+  await store.approve(row);
+  assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 1);
+  assert.deepEqual(moved, ["first", "second", "first"]);
+});
 
 test("Gmail move preflight validates source labels before dry run and approval, then rechecks at execution", async t => {
   const mf = new Miniflare(convertV4MiniflareOptions(base));
@@ -4524,13 +5752,15 @@ async function imapTransferFixture(t: TestContext) {
     this.capabilities.set("UIDPLUS", true);
   });
   t.mock.method(ImapFlow.prototype, "close", () => {});
-  t.mock.method(ImapFlow.prototype, "list", async () => {
+  const list = t.mock.method(ImapFlow.prototype, "list", async () => {
     usage.lists++;
     if (usage.rejectList) throw new MailcpError("UPSTREAM_UNAVAILABLE", "LIST unavailable");
     return ["Source", "INBOX", "Archive"].map(path => ({ path, name: path, flags: new Set(path === "Archive" ? ["\\Archive"] : []) }));
   });
   t.mock.method(ImapFlow.prototype, "mailboxOpen", async (path: string) => ({ path, uidValidity: 1n }));
-  t.mock.method(ImapFlow.prototype, "fetchOne", async (uid: string) => ({
+  // Override these existing mocks in individual scenarios. Registering a
+  // second method mock can leave the first one installed after restoreAll().
+  const fetchOne = t.mock.method(ImapFlow.prototype, "fetchOne", async (uid: string) => ({
     uid: Number(uid), flags: new Set(), source: Buffer.from("Subject: test\r\n\r\nmail"),
   }));
   t.mock.method(ImapFlow.prototype, "fetchAll", async (uids: number[]) => uids.map(uid => ({ uid })));
@@ -4538,13 +5768,13 @@ async function imapTransferFixture(t: TestContext) {
     assert.equal(path, "INBOX");
     return { uidValidity: 1n, uidMap: new Map([[Number(uid), Number(uid) + 100]]) };
   };
-  t.mock.method(ImapFlow.prototype, "messageMove", async (uid: string, path: string) => { usage.moves++; return transfer(uid, path); });
+  const messageMove = t.mock.method(ImapFlow.prototype, "messageMove", async (uid: string, path: string) => { usage.moves++; return transfer(uid, path); });
   t.mock.method(ImapFlow.prototype, "messageCopy", async (uid: string, path: string) => { usage.copies++; return transfer(uid, path); });
   t.mock.method(ImapFlow.prototype, "append", async (path: string) => {
     assert.equal(path, "INBOX");
     return { uidValidity: 1n, uid: 100 + ++usage.copies };
   });
-  t.mock.method(ImapFlow.prototype, "messageDelete", async () => { usage.deletes++; return true; });
+  const messageDelete = t.mock.method(ImapFlow.prototype, "messageDelete", async () => { usage.deletes++; return true; });
   const submit = async (tool: "message_move" | "message_copy", count: number, destination: { folder_id: string } | { folder_role: "inbox" },
     execution: "sync" | "auto" | "async", dry_run = false) => {
     usage.calls = usage.lists = usage.copies = usage.deletes = usage.moves = 0;
@@ -4580,8 +5810,153 @@ async function imapTransferFixture(t: TestContext) {
     assert.equal(row.state, "completed");
     return calls;
   };
-  return { configure, ids, submit, usage, db, finish };
+  const context = async () => new Context({ ...env, OAUTH_KV }, await storage.access(access, undefined, ["mcp"]));
+  return { configure, ids, submit, usage, db, finish, context, fetchOne, messageMove, messageDelete, list };
 }
+
+test("soft delete preserves IMAP Trash receipts and hands off before exceeding the synchronous budget", async t => {
+  const { ids: [id], context, db, usage, messageMove, messageDelete, list } = await imapTransferFixture(t);
+  const ctx = await context();
+  list.mock.mockImplementation(async () => [
+    { path: "Source", name: "Source", flags: new Set<string>() },
+    { path: "Bin", name: "Bin", flags: new Set(["\\Trash"]) },
+  ]);
+  messageMove.mock.mockImplementation(async (uid: string, path: string) => {
+    assert.equal(path, "Bin");
+    return { uidValidity: 7n, uidMap: new Map([[Number(uid), Number(uid) + 100]]) };
+  });
+  for (const [execution, count, status] of [
+    ["sync", 5, "INVALID_ARGUMENT"], ["auto", 4, "accepted"], ["auto", 3, "completed"], ["sync", 4, "completed"],
+  ] as const) {
+    const budget = new SearchBudget(db, 50);
+    const current = new Context({ ...ctx.env, DB: budget.db }, ctx.access);
+    const selector = { type: "ids", message_ids: Array.from({ length: count }, (_, i) => refs.id(id, "message", "Source", "1", String(i + 1))) };
+    const before = messageMove.mock.callCount(), lists = list.mock.callCount();
+    usage.calls = 0;
+    const result = await callWriteTool(current, "message_delete", { selector, options: { execution } });
+    const moved = messageMove.mock.callCount() - before;
+    const directories = list.mock.callCount() - lists;
+    t.diagnostic(`IMAP ${execution} ${count}: ${budget.used.d1} D1, ${usage.calls} DNS/socket, ${directories} LIST, ${moved} MOVE`);
+    assert.equal(result.code ?? result.status, status);
+    assert.equal(moved, status === "completed" ? count : 0);
+    assert.equal(usage.calls, moved * 3);
+    assert.equal(directories, moved);
+    if (status === "INVALID_ARGUMENT") {
+      assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM jobs").first("n"), 0);
+      continue;
+    }
+    if (status === "accepted") await finishWriteJob(ctx, result.job_id);
+    const job = await callWriteTool(ctx, "job_get", { job_id: result.job_id });
+    assert.deepEqual(job.items?.map(item => item.resulting_ref),
+      selector.message_ids.map((_, i) => refs.id(id, "message", "Bin", "7", String(i + 101))));
+    assert.equal(messageMove.mock.callCount() - before, count);
+  }
+  assert.equal(messageDelete.mock.callCount(), 0);
+});
+
+test("explicit move plans keep mixed approvals, IMAP receipts and checkpoint retries on the original items", async t => {
+  const { ids: [source, target], context, configure, usage, db, messageDelete } = await imapTransferFixture(t);
+  await configure(source, {});
+  await configure(target, {}, ["write"]);
+  const ctx = await context(), store = new JobStore(ctx);
+  const message = (account: string, uid: string) => refs.id(account, "message", "Source", "1", uid);
+  const cross = message(source, "1"), local = message(target, "2");
+  const destination = { folder_id: refs.id(target, "folder", "INBOX") };
+  const args = { selector: { type: "ids", message_ids: [cross, local, cross] }, destination,
+    options: { execution: "auto", idempotency_key: crypto.randomUUID() } };
+  const dry = await callWriteTool(ctx, "message_move", { ...args, options: { dry_run: true } });
+  assert.deepEqual(dry.preview?.sample, [cross, local]);
+  assert.deepEqual(dry.preview?.destination, destination);
+  assert.equal(dry.preview?.source_removal, "permanent_delete");
+  const submitted = await callWriteTool(ctx, "message_move", args);
+  assert.equal(submitted.status, "confirmation_required");
+  const row = await store.get(submitted.job_id);
+  const review = await store.approvalReview(row);
+  assert.ok(review.operation?.tool === "message_move" && review.operation.movePlan);
+  assert.deepEqual(review.operation.movePlan.bySource, { [source]: "transfer", [target]: "imap" });
+  assert.deepEqual(review.operation.movePlan.destination, refs.parse(destination.folder_id, "folder"));
+  const preview = await confirmationPreview(ctx, review);
+  assert.equal(preview.destructive, true);
+  assert.deepEqual(preview.entries.map(entry => entry.fields.find(field => field.label === "action")?.values),
+    [[{ detail: "moveAcrossMailboxes" }], [{ detail: "moveWithinImap" }]]);
+  assert.equal(usage.copies + usage.moves + usage.deletes, 0);
+  assert.equal((await callWriteTool(ctx, "message_move", args)).job_id, row.id);
+  assert.equal((await callWriteTool(ctx, "message_move", { ...args, selector: { type: "ids", message_ids: [cross, local] } })).code,
+    "IDEMPOTENCY_CONFLICT");
+  messageDelete.mock.mockImplementationOnce(async () => {
+    throw new MailcpError("RATE_LIMITED", "Retry cleanup", 1);
+  });
+  await store.approve(row);
+  const running = await store.get(row.id);
+  const items = () => db.prepare("SELECT ordinal, status, target_ref, resulting_ref FROM job_items WHERE job_id=? ORDER BY ordinal")
+    .bind(row.id).all();
+  for (let step = 0; step < 2 && !messageDelete.mock.callCount(); step++) await advance(ctx.env, row.id, running.workflow_id!);
+  const copy = refs.id(target, "message", "INBOX", "1", "101");
+  assert.deepEqual((await items()).results[0], { ordinal: 0, status: "pending", target_ref: cross, resulting_ref: copy });
+  assert.equal(usage.copies, 1);
+  await db.prepare("UPDATE job_items SET next_retry_at=0 WHERE job_id=? AND ordinal=0").bind(row.id).run();
+  assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 2);
+  assert.deepEqual((await items()).results, [
+    { ordinal: 0, status: "succeeded", target_ref: cross, resulting_ref: copy },
+    { ordinal: 1, status: "succeeded", target_ref: local, resulting_ref: refs.id(target, "message", "INBOX", "1", "102") },
+  ]);
+  assert.equal((await callWriteTool(ctx, "message_move", args)).job_id, row.id);
+  assert.deepEqual([usage.copies, messageDelete.mock.callCount(), usage.deletes, usage.moves], [1, 2, 1, 1]);
+});
+
+test("explicit move plans recheck destination grants at publication and source folders before execution", async t => {
+  const { ids: [source, target], context, configure, usage, db, fetchOne } = await imapTransferFixture(t);
+  await configure(source, {}, ["purge"]);
+  const args = { selector: { type: "ids", message_ids: [refs.id(source, "message", "Source", "1", "1")] },
+    destination: { folder_id: refs.id(target, "folder", "INBOX") } };
+  for (const dry_run of [true, false]) {
+    fetchOne.mock.mockImplementationOnce(async (uid: string) => {
+      await db.prepare("UPDATE accounts SET auth_version=auth_version+1 WHERE id=?").bind(target).run();
+      return { uid: Number(uid), flags: new Set(), source: Buffer.alloc(0) };
+    });
+    const denied = await callWriteTool(await context(), "message_move", { ...args, options: { dry_run } });
+    assert.equal(denied.code, "PERMISSION_DENIED");
+  }
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM jobs").first("n"), 0);
+  const ctx = await context(), store = new JobStore(ctx);
+  const submitted = await callWriteTool(ctx, "message_move", args);
+  assert.equal(submitted.status, "confirmation_required");
+  await store.approve(await store.get(submitted.job_id));
+  await configure(source, { purge: { mode: "only", folders: [{ id: refs.id(source, "folder", "INBOX"), name: "INBOX" }] } });
+  assert.equal((await finishWriteJob(ctx, submitted.job_id)).state, "failed");
+  assert.equal(await db.prepare("SELECT error_code FROM job_items WHERE job_id=?").bind(submitted.job_id).first("error_code"),
+    "PERMISSION_DENIED");
+  assert.equal(usage.copies + usage.moves + usage.deletes, 0);
+});
+
+test("explicit move plans retain only confirmed IMAP destination references", async t => {
+  const { ids: [source], context, configure, db, messageMove } = await imapTransferFixture(t);
+  await configure(source, {}, ["move"]);
+  const ctx = await context(), store = new JobStore(ctx);
+  const selector = { type: "ids" as const, message_ids: ["3", "4"].map(uid => refs.id(source, "message", "Source", "1", uid)) };
+  const saved = await new Selections(ctx).create(selector, [await ctx.require(source, ["mail.read"])]);
+  const args = { selector, destination: { folder_role: "inbox" } };
+  const calls: string[] = [];
+  messageMove.mock.mockImplementation(async (uid: string, path: string) => {
+    assert.equal(path, "INBOX");
+    calls.push(uid);
+    return { uidValidity: 2n, uidMap: uid === "3" ? new Map([[3, 33]]) : new Map<number, number>() };
+  });
+  const submitted = await callWriteTool(ctx, "message_move", args);
+  const row = await store.get(submitted.job_id);
+  const preview = await confirmationPreview(ctx, await store.approvalReview(row));
+  assert.equal(preview.destructive, false);
+  assert.deepEqual(preview.entries.map(entry => entry.fields.find(field => field.label === "action")?.values),
+    [[{ detail: "moveWithinImap" }], [{ detail: "moveWithinImap" }]]);
+  await store.approve(row);
+  assert.equal((await finishWriteJob(ctx, row.id)).succeeded, 2);
+  assert.deepEqual(calls, ["3", "4"]);
+  assert.deepEqual((await db.prepare("SELECT current_ref,status FROM selection_members WHERE selection_id=? ORDER BY ordinal")
+    .bind(saved.id).all()).results, [
+    { current_ref: refs.id(source, "message", "INBOX", "2", "33"), status: "active" },
+    { current_ref: null, status: "stale" },
+  ]);
+});
 
 test("cross-mailbox IMAP moves reserve both ends and result reads before APPEND", async t => {
   const { ids: [source, destination], configure, submit, usage, db, finish } = await imapTransferFixture(t);
@@ -7253,17 +8628,17 @@ test("message detail pagination counts failed items with long IMAP references", 
   assert.deepEqual(seen, [...listed.slice(0, -1), attachment]);
 });
 
-test("cross-mailbox approvals associate paths, labels and categories with the right mailbox", async () => {
+test("cross-mailbox approvals associate paths, labels and categories with the right mailbox", async t => {
   const ids: string[] = [crypto.randomUUID(), crypto.randomUUID()];
   const addresses = ["first@example.test", "second@example.test"];
   const ctx = mockReviewContext({
     userId: "owner", grantId: "client", version: 1, permissionRevision: 1, scopes: new Map(),
   });
   ctx.require = async id => ({ id, provider: "outlook", status: "active", address: addresses[ids.indexOf(id)] } as AccountRecord);
-  ctx.mail = async (account, run) => run({
-    folderPaths: async (folders: Ref<"folder">[]) => new Map(folders.map(ref =>
+  t.mock.method(ctx, "mail", async (account: AccountRecord, run: (directory: Pick<MailProvider, "folderPaths">) => Promise<unknown>) => run({
+    folderPaths: async folders => new Map(folders.map(ref =>
       [refs.id(account.id, "folder", ...ref.parts), "Root/" + ref.parts[0]])),
-  } as unknown as MailProvider);
+  }));
   const view = pageView("zh-CN", new URL("/confirm/test", adminSite), { csrf: "test", identity_display_name: null });
   const render = async (read: ReadRequest, mailAccounts = ids) => {
     const preview = await confirmationPreview(ctx, { read, preview: { mailAccounts, accounts: mailAccounts.map(id => addresses[ids.indexOf(id)]) } });
@@ -7748,7 +9123,7 @@ test("query write approvals show only participating accounts and identify the th
 test("insert approval pages batch credentials and resolve only visible Gmail destination paths", async t => {
   const mf = new Miniflare(convertV4MiniflareOptions(base));
   t.after(() => mf.dispose());
-  const { env, db, access } = await composePreviewFixture(mf, false);
+  const { env, db, access, OAUTH_KV } = await composePreviewFixture(mf, false);
   const { userId, grantId } = access;
   const storage = new Accounts(env);
   const addresses = Array.from({ length: 25 }, (_, i) => "insert-" + i + "@example.test");
@@ -7763,8 +9138,7 @@ test("insert approval pages batch credentials and resolve only visible Gmail des
   const items = ids.map((account_id, i) => ({ account_id, action: "insert" as const,
     subject: "Subject " + i, body: { type: "text" as const, content: "Body " + i },
     destination: { folder_id: refs.id(account_id, "folder", "Label_" + i) }, is_read: i % 2 === 1 }));
-  const { operation } = writeRequest("message_create", { items });
-  const ctx = new Context(env, current);
+  const ctx = new Context({ ...env, OAUTH_KV }, current);
   const store = new JobStore(ctx);
   let requests: number[] = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -7775,7 +9149,7 @@ test("insert approval pages batch credentials and resolve only visible Gmail des
     requests.push(i);
     return Response.json({ labels: [{ id: "Label_" + i, name: "Projects/Folder " + i, type: "user" }] });
   });
-  const result = await new Jobs(ctx).submit(operation, {});
+  const result = await callWriteTool(ctx, "message_create", { items });
   assert.ok(result.status === "confirmation_required" && "job_id" in result && typeof result.job_id === "string");
   const row = await store.get(result.job_id);
   const review = await store.approvalReview(row);
@@ -8576,26 +9950,46 @@ test("read approvals exclude finished mailboxes on all six continuation paths", 
     { tool: "selection_get", input: { selection_id: selection.id, limit: 1 } },
   ] satisfies ReadRequest[];
   type Page = { items: { id?: string; original_ref?: string }[]; next_cursor?: string; has_more: boolean };
+  const sources = t.mock.method(Reader.prototype, "mailSources");
+  const requestPage = async (ctx: InstanceType<typeof Context>, request: ReadRequest) => {
+    if (request.tool !== "message_list" && request.tool !== "message_search") return requestRead(ctx, request);
+    const parse = t.mock.method(ctx.refs, "parse");
+    const position = t.mock.method(ctx.refs, "position");
+    const before = sources.mock.callCount();
+    const result = await requestRead(ctx, request);
+    assert.equal(sources.mock.callCount() - before, 1, request.tool);
+    assert.equal(position.mock.callCount(), 1, request.tool);
+    assert.deepEqual(parse.mock.calls.filter(call => call.arguments[1] === "folder").map(call => call.arguments[0]),
+      filter.folder_ids, request.tool);
+    return result;
+  };
   for (const request of requests) {
     const ctx = context(first);
     const store = new JobStore(ctx);
-    const approval = await requestRead(ctx, request);
+    calls.length = 0;
+    const approval = await requestPage(ctx, request);
     assert.ok("job_id" in approval && typeof approval.job_id === "string", request.tool);
+    assert.equal(calls.length, 0, request.tool);
     const row = await store.get(approval.job_id);
     const payload = await store.payload(row);
     assert.ok(payload.kind === "read");
     assert.equal(await store.approve(row), true);
+    const before = sources.mock.callCount();
     await runConfirmedRead(ctx, await store.get(row.id), payload.submission);
+    if (request.tool === "message_list" || request.tool === "message_search") {
+      assert.equal(sources.mock.callCount() - before, 1, request.tool);
+      assert.deepEqual(calls, [first], request.tool);
+    }
     const page = await approvedReadResult(ctx, await store.get(row.id)) as Page;
     assert.ok(page.next_cursor, request.tool);
     const resume = { tool: request.tool, input: { ...request.input, cursor: page.next_cursor } } as ReadRequest;
     calls.length = 0;
-    const result = await requestRead(context(first), resume) as Page;
+    const result = await requestPage(context(first), resume) as Page;
     assert.equal(result.has_more, false, request.tool);
     const expected = request.tool.startsWith("attachment_") ? file(second).attachment_id : messageId(second);
     assert.deepEqual(result.items.map(item => item.id ?? item.original_ref), [expected], request.tool);
     assert.deepEqual(calls.splice(0), request.tool === "selection_get" ? [] : [second], request.tool);
-    const nextApproval = await requestRead(context(first, second), resume);
+    const nextApproval = await requestPage(context(first, second), resume);
     assert.ok("job_id" in nextApproval && typeof nextApproval.job_id === "string", request.tool);
     const review = await store.approvalReview(await store.get(nextApproval.job_id));
     assert.equal(calls.length, 0);
@@ -8819,6 +10213,422 @@ test("a selection at the hard cap distinguishes duplicate tails from extra membe
     assert.equal(selection.capped, 0);
     assert.equal(selection.member_count, 20_000);
     assert.equal(pages, previous === 16666 ? 1 : 2);
+  }
+});
+
+test("IMAP list, search and selection writes keep all flags and retry the rejected UID window", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, context, run } = await draftDeliveryFixture(mf, ["mail.read", "mail.modify"]);
+  const ctx = await context();
+  const jobs = new Jobs(ctx);
+  const store = new JobStore(ctx);
+  const selections = new Selections(ctx);
+  const folders = new Map([["Sent", [1, 2, 1003, 1004]], ["Trash", [3, 4]], ["Drafts", [5]]]);
+  const windows: string[] = [], changed: number[] = [];
+  let path = "", refuse = false;
+  const flags = (uid: number) => new Set([
+    ...(!changed.includes(uid) ? ["\\Seen"] : []), ...(path === "Drafts" ? ["\\Draft"] : []),
+    ...(uid === 2 ? ["\\Flagged"] : []), ...(uid === 1003 ? ["\\Answered"] : []),
+  ]);
+  const client = {
+    capabilities: new Set(),
+    list: async () => [...folders.keys()].map(name => ({ path: name, name, flags: new Set(["\\" + name]) })),
+    mailboxOpen: async (folder: string) => {
+      path = folder;
+      const ids = folders.get(path)!;
+      return { path, uidValidity: 1n, uidNext: ids.at(-1)! + 1, exists: ids.length };
+    },
+    search: async (query: { uid: string; seen?: boolean; draft?: boolean }) => {
+      windows.push(query.uid);
+      if (refuse) return false;
+      const [min, max] = query.uid.split(":").map(Number);
+      return folders.get(path)!.filter(id => id >= min && id <= max
+        && (!("seen" in query) || query.seen === flags(id).has("\\Seen"))
+        && (!("draft" in query) || query.draft === flags(id).has("\\Draft")));
+    },
+    fetchAll: async (ids: number[]) => ids.map(uid => ({ uid, flags: flags(uid), envelope: { subject: "receipt" } })),
+    messageFlagsRemove: async (ids: number[]) => { changed.push(...ids); return true; },
+  };
+  const proto = Imap.prototype as unknown as { use: (call: (value: typeof client) => unknown) => unknown };
+  t.mock.method(proto, "use", (call: (value: typeof client) => unknown) => call(client));
+  const read = async (role: "sent" | "trash" | "drafts", search: boolean, filter: MailQuery["filter"] = {}) => {
+    const ids: number[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const input = { filter: { account_ids: [imap], folder_roles: [role], ...filter }, limit: 1, cursor };
+      const page = await new Reader(await context()).mailPage(search
+        ? inputs.message_search.parse({ ...input, query: "receipt" }) : inputs.message_list.parse(input));
+      ids.push(...page.items.map(item => Number(refs.parse(item.id, "message").parts[2])));
+      cursor = page.next_cursor;
+      assert.ok(++pages <= 6);
+    } while (cursor);
+    return ids;
+  };
+  for (const search of [false, true]) {
+    assert.deepEqual(await read("sent", search), [1004, 1003, 2, 1]);
+    assert.deepEqual(await read("trash", search), [4, 3]);
+    assert.deepEqual(await read("drafts", search), [5]);
+    refuse = true;
+    await assert.rejects(read("sent", search), { code: "UPSTREAM_UNAVAILABLE" });
+    refuse = false;
+  }
+  assert.deepEqual(await read("sent", false, { is_read: true }), [1004, 1003, 2, 1]);
+  assert.deepEqual(await read("trash", false, { is_read: false }), []);
+  assert.deepEqual(await read("drafts", false, { is_draft: true }), [5]);
+  windows.length = 0;
+  const selector = inputs.selection_create.parse({ selector: { type: "query", account_ids: [imap], filter: { folder_roles: ["sent"] } } });
+  const build = await jobs.selectionCreate(selector);
+  assert.ok("job_id" in build);
+  const job = await store.get(build.job_id);
+  const step = () => advance(ctx.env, job.id, job.workflow_id!);
+  assert.equal((await step()).done, false);
+  const checkpoint = await store.get(job.id);
+  refuse = true;
+  const rejected = await step();
+  assert.equal(rejected.done, false);
+  assert.equal(rejected.waitLimit, 3);
+  assert.equal((await store.get(job.id)).result_json, checkpoint.result_json);
+  assert.equal((await selections.get(job.selection_id!)).status, "building");
+  const update = writeRequest("message_update", {
+    selector: { type: "selection", selection_id: job.selection_id! }, set: { is_read: false },
+  }).operation;
+  await assert.rejects(jobs.submit(update, { execution: "async" }), { code: "INVALID_ARGUMENT", message: "The selection is not ready." });
+  assert.deepEqual(changed, []);
+  refuse = false;
+  assert.equal((await step()).done, false); // empty middle window
+  assert.equal((await step()).done, false);
+  assert.equal((await step()).done, true);
+  assert.deepEqual(windows, ["505:1004", "5:504", "5:504", "1:4"]);
+  const ready = await selections.inspect(job.selection_id!);
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.member_count, 4);
+  const result = await jobs.submit(update, { execution: "async" });
+  assert.ok("job_id" in result && typeof result.job_id === "string");
+  assert.equal((await run(undefined, result.job_id)).succeeded, 4);
+  assert.deepEqual(changed.sort((a, b) => a - b), [1, 2, 1003, 1004]);
+  assert.equal(windows.length, 4);
+
+  // A query-backed write at the retry limit must fail before dispatch, even with a cap.
+  refuse = true;
+  changed.length = 0;
+  const direct = await jobs.submit(writeRequest("message_update", {
+    selector: { type: "query", account_ids: [imap], filter: { folder_roles: ["sent"] }, max_count: 1 }, set: { is_read: false },
+  }).operation, { execution: "async" });
+  assert.ok("job_id" in direct && typeof direct.job_id === "string");
+  const pending = await store.get(direct.job_id);
+  const workflow = Object.assign(Object.create(MailcpWorkflow.prototype), { env: ctx.env });
+  await workflow.run({ instanceId: pending.workflow_id, payload: { jobId: pending.id, consecutiveWaits: rejected.waitLimit } }, {
+    async do(_name: string, ...args: unknown[]) { return (args.at(-1) as () => Promise<unknown>)(); },
+  });
+  const failed = await store.get(pending.id);
+  assert.equal(failed.state, "failed");
+  assert.equal(JSON.parse(failed.result_json!).error_code, "UPSTREAM_UNAVAILABLE");
+  assert.equal((await selections.get(pending.selection_id!)).status, "failed");
+  assert.deepEqual(changed, []);
+});
+
+test("IMAP query upgrades reject old cursors and partial selections without mixing UID windows", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, context, db } = await draftDeliveryFixture(mf, ["mail.read", "mail.modify"]);
+  const ctx = await context();
+  const store = new JobStore(ctx), jobs = new Jobs(ctx), selections = new Selections(ctx);
+  const account = await ctx.require(imap, ["mail.read"]);
+  const ids = Array.from({ length: 30 }, (_, i) => 30 - i);
+  const ref = (uid: number) => refs.id(imap, "message", "INBOX", "1", String(uid));
+  const windows: string[] = [];
+  const client = {
+    capabilities: new Set(),
+    mailboxOpen: async () => ({ path: "INBOX", uidValidity: 1n, uidNext: 31, exists: 30 }),
+    search: async ({ uid }: { uid: string }) => {
+      windows.push(uid);
+      const [low, high] = uid.split(":").map(Number);
+      return ids.filter(id => id >= low && id <= high);
+    },
+    fetchAll: async (values: number[]) => values.map(uid => ({ uid, flags: new Set(uid > 18 ? ["\\Seen"] : []) })),
+  };
+  const proto = Imap.prototype as unknown as { use: (call: (value: typeof client) => unknown) => unknown };
+  t.mock.method(proto, "use", (call: (value: typeof client) => unknown) => call(client));
+  // The old default search skipped 30..19, returned 18..7 and would resume at 6.
+  const input = { filter: { account_ids: [imap], folder_roles: ["inbox" as const] }, limit: 12 };
+  const upstream = JSON.stringify({ version: "1", high: 6 });
+  const old = ctx.refs.cursor(ctx.binding("message_list", { query: input, sources: [[imap, "inbox"]] }, [account]),
+    { source: 0, upstream, page: 2 });
+  const search = { ...input, query: "receipt" };
+  const oldSearch = ctx.refs.cursor(ctx.binding("message_search", { query: search, accounts: [imap] }),
+    { source: 0, upstream, page: 2, anchor: { account: imap, version: account.auth_version } });
+  const expired = { code: "CURSOR_EXPIRED" };
+  const reader = new Reader(ctx);
+  await assert.rejects(reader.mailPage({ ...input, cursor: old }), expired);
+  await assert.rejects(reader.mailPage({ ...search, cursor: oldSearch }), expired);
+  assert.throws(() => reader.validateMailCursor({ ...input, cursor: old }, [account]), expired);
+  const provider = new Imap({ account, refs }, { kind: "imap", auth_type: "password", imap: "fixture" });
+  await assert.rejects(provider.listMessages({ filter: {}, cursor: upstream, limit: 12 }), expired);
+  const selector = { type: "query" as const, account_ids: [imap], filter: { folder_roles: ["inbox" as const] } };
+  const operation = writeRequest("message_update", { selector, set: { is_read: true } }).operation;
+  for (const done of [false, true]) {
+    const start = await jobs.submit(operation, { execution: "async" });
+    assert.ok("job_id" in start && typeof start.job_id === "string");
+    await db.prepare("UPDATE jobs SET state='running' WHERE id=?").bind(start.job_id).run();
+    const job = await store.get(start.job_id);
+    const selection = await selections.get(job.selection_id!);
+    await selections.append(selection, ids.slice(12, 24).map(ref), job,
+      { pages: 1, pageSize: 12, incomplete: false, cursor: done ? undefined : old, done });
+    assert.equal((await advance(ctx.env, job.id, job.workflow_id!)).done, true);
+    const failed = await store.get(job.id);
+    assert.equal(failed.state, "failed");
+    assert.equal(JSON.parse(failed.result_json!).error_code, "CURSOR_EXPIRED");
+    assert.equal((await selections.get(selection.id)).status, "failed");
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM job_items WHERE job_id=?").bind(job.id).first("n"), 0);
+  }
+  assert.deepEqual(windows, []);
+  const fresh = await jobs.selectionCreate({ selector });
+  assert.ok("job_id" in fresh);
+  const job = await store.get(fresh.job_id);
+  for (let i = 0; i < 4; i++) await advance(ctx.env, job.id, job.workflow_id!);
+  const ready = await selections.get(job.selection_id!, true);
+  assert.equal(ready.complete, 1);
+  assert.deepEqual((await selections.members(ready.id, -1, 30)).map(item => item.current_ref), ids.map(ref));
+  assert.deepEqual(windows, ["1:30", "1:18", "1:6"]);
+});
+
+async function oldSelectionFormat(db: D1Database, id: string) {
+  await db.batch([
+    db.prepare("UPDATE selections SET query_hash=replace(query_hash,':v2','') WHERE id=?").bind(id),
+    db.prepare("UPDATE jobs SET result_scope=json_remove(result_scope,'$.imapSearch') WHERE selection_id=?").bind(id),
+  ]);
+}
+
+test("legacy ready IMAP selections cannot start writes or replay previously dispatched items", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, outlook, context, db } = await draftDeliveryFixture(mf, ["mail.read", "mail.modify"]);
+  const ctx = await context();
+  const jobs = new Jobs(ctx), store = new JobStore(ctx), selections = new Selections(ctx);
+  const ids = [1, 2, 3].map(uid => refs.id(imap, "message", "INBOX", "1", String(uid)));
+  const explicit = await selections.create({ type: "ids", message_ids: ids }, [await ctx.require(imap, ["mail.read"])]);
+  assert.equal((await selections.get(explicit.id, true)).member_count, 3);
+  const oldReady = (id: string) => oldSelectionFormat(db, id);
+  const other = await selectionBuilder(ctx, [outlook]);
+  await other.finish();
+  await oldReady(other.selection.id);
+  assert.equal((await selections.get(other.selection.id, true)).member_count, 0);
+  const mixed = await selectionBuilder(ctx, [outlook, imap]);
+  await mixed.finish();
+  await oldReady(mixed.selection.id);
+  await assert.rejects(selections.get(mixed.selection.id), { code: "CURSOR_EXPIRED" });
+
+  const source = await selectionBuilder(ctx, [imap]);
+  await source.append(ids);
+  const ready = (await source.finish())!;
+  await advance(ctx.env, source.job.id, source.job.workflow_id!);
+  const op = writeRequest("message_update", { selector: { type: "selection", selection_id: ready.id }, set: { is_read: true } }).operation;
+  const submit = () => jobs.submit(op, { execution: "async" });
+  const queued = await submit();
+  assert.ok("job_id" in queued && typeof queued.job_id === "string");
+  const job = await store.get(queued.job_id);
+  await db.prepare("UPDATE job_items SET status='succeeded',attempts=1 WHERE job_id=? AND ordinal=0").bind(job.id).run();
+  await db.prepare("UPDATE job_items SET status='running',attempts=1 WHERE job_id=? AND ordinal=1").bind(job.id).run();
+  await oldReady(ready.id);
+  const expired = { code: "CURSOR_EXPIRED" };
+  await assert.rejects(jobs.selectionGet({ selection_id: ready.id }), expired);
+  await assert.rejects(submit(), expired);
+  const history = await store.inspect(source.job.id);
+  assert.equal(history.result, undefined);
+  assert.equal(history.warnings?.[0].code, "CURSOR_EXPIRED");
+  assert.equal((await advance(ctx.env, job.id, job.workflow_id!)).done, true);
+  const stopped = await store.inspect(job.id);
+  assert.equal(stopped.state, "failed");
+  assert.deepEqual(stopped.items.map(item => [item.status, item.attempts]), [["succeeded", 1], ["unknown", 1], ["skipped", 0]]);
+
+  for (const approval of [true, false]) {
+    const source = await selectionBuilder(ctx, [imap]);
+    await source.append(ids);
+    const target = (await source.finish())!;
+    await advance(ctx.env, source.job.id, source.job.workflow_id!);
+    const current = await context();
+    if (approval) current.access.actionRules = new Map([[imap, { confirm: ["state"] }]]);
+    const options = { execution: "async" as const, idempotency_key: crypto.randomUUID() };
+    const submitAgain = () => new Jobs(current).submit(writeRequest("message_update", {
+      selector: { type: "selection", selection_id: target.id }, set: { is_read: false },
+    }).operation, options);
+    const request = await submitAgain();
+    assert.ok("job_id" in request && typeof request.job_id === "string");
+    await oldReady(target.id);
+    if (approval) {
+      const awaiting = await store.get(request.job_id);
+      assert.equal(awaiting.awaiting_approval, 1);
+      await assert.rejects(submitAgain(), expired);
+      await assert.rejects(store.summary(awaiting), expired);
+      await assert.rejects(store.inspect(awaiting.id), expired);
+      await assert.rejects(store.approve(awaiting), expired);
+      // The browser loads the job through its own owner/grant join, including on a previously opened page.
+      const token = crypto.randomUUID(), csrf = crypto.randomUUID();
+      await db.prepare("INSERT INTO sessions VALUES(?,?,?,?)")
+        .bind(refs.hash("session", token), ctx.access.userId, csrf, Date.now() + 60_000).run();
+      const url = new URL("/confirm/" + awaiting.id, issuer).href;
+      const env = { ...ctx.env, ADMIN_ORIGIN: issuer, LOGIN_OWNER_SUBJECT: "draft-delivery" };
+      const headers = { cookie: "mailcp_session=" + token, origin: issuer, "accept-language": "zh-CN" };
+      const form = new URLSearchParams({ csrf, decision: "approve", review: store.approvalKey(awaiting) });
+      for (const options of [{ headers }, { method: "POST", headers, body: form }]) {
+        const response = await admin.request(url, options, env);
+        assert.equal(response.status, 400);
+        assert.match(await response.text(), /重新创建选择集/);
+      }
+      assert.equal((await store.get(awaiting.id)).awaiting_approval, 1);
+      assert.equal((await jobs.jobCancel({ job_ids: [awaiting.id] })).items[0].state, "cancelled");
+      assert.equal((await store.inspect(awaiting.id)).state, "cancelled");
+      const cancelled = await submitAgain();
+      assert.ok("job_id" in cancelled && cancelled.job_id === awaiting.id);
+    } else {
+      await db.prepare("UPDATE jobs SET state='failed',phase='finished' WHERE id=?").bind(request.job_id).run();
+      await db.prepare("UPDATE job_items SET status='failed',error_code='UPSTREAM_UNAVAILABLE' WHERE job_id=?").bind(request.job_id).run();
+      await assert.rejects(jobs.jobRetry({ job_id: request.job_id }), expired);
+      assert.equal((await store.get(request.job_id)).state, "failed");
+    }
+  }
+  // A direct query goes through selecting -> executing before write approval.
+  const current = await context();
+  current.access.actionRules = new Map([[imap, { confirm: ["state"] }]]);
+  const key = crypto.randomUUID();
+  const direct = () => new Jobs(current).submit(writeRequest("message_update", {
+    selector: { type: "query", account_ids: [imap], filter: { folder_roles: ["inbox"] } }, set: { is_read: true },
+  }).operation, { execution: "async", idempotency_key: key });
+  const started = await direct();
+  assert.ok("job_id" in started && typeof started.job_id === "string");
+  await db.prepare("UPDATE jobs SET state='running' WHERE id=?").bind(started.job_id).run();
+  const building = await store.get(started.job_id);
+  const payload = await store.payload(building);
+  assert.ok(payload.kind === "build");
+  const selection = await selections.get(building.selection_id!);
+  await selections.append(selection, ids, building, {});
+  const target = await selections.markReady(selection.id, await store.get(building.id), true, false);
+  await new Jobs(current).finishBuild(await store.get(building.id), payload, target!);
+  assert.equal((await direct()).status, "confirmation_required");
+  await oldReady(selection.id);
+  await assert.rejects(direct(), expired);
+  await assert.rejects(store.summary(await store.get(building.id)), expired);
+  await assert.rejects(store.inspect(building.id), expired);
+  assert.equal((await jobs.jobCancel({ job_ids: [building.id] })).items[0].state, "cancelled");
+  assert.equal((await store.inspect(building.id)).items.length, 0);
+});
+
+test("deleted and expired selections never revive legacy IMAP results or their approved pages", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions(base));
+  t.after(() => mf.dispose());
+  const { imap, outlook, context, db } = await draftDeliveryFixture(mf, ["mail.read", "mail.modify"]);
+  const ctx = await context(), store = new JobStore(ctx), selections = new Selections(ctx);
+  const reviewer = await context();
+  reviewer.access.actionRules = new Map([imap, outlook].map(id => [id, { confirm: ["read"] }]));
+  const reviewed = new JobStore(reviewer);
+  const readPage = async (id: string) => {
+    const request = await requestRead(reviewer, { tool: "selection_get", input: { selection_id: id, limit: 1 } });
+    assert.ok("job_id" in request && typeof request.job_id === "string");
+    const pending = await reviewed.get(request.job_id);
+    const payload = await reviewed.payload(pending);
+    assert.ok(payload.kind === "read");
+    await reviewed.approve(pending);
+    await runConfirmedRead(reviewer, await reviewed.get(pending.id), payload.submission);
+    return pending.id;
+  };
+  const changed: number[] = [];
+  const client = {
+    capabilities: new Set(),
+    mailboxOpen: async () => ({ path: "INBOX", uidValidity: 1n, uidNext: 31, exists: 30 }),
+    search: async ({ uid }: { uid: string }) => {
+      const [low, high] = uid.split(":").map(Number);
+      return Array.from({ length: 15 }, (_, i) => i + 1).filter(id => id >= low && id <= high);
+    },
+    fetchAll: async (ids: number[]) => ids.map(uid => ({ uid, flags: new Set(changed.includes(uid) ? ["\\Seen"] : []) })),
+    messageFlagsAdd: async (ids: number[]) => { changed.push(...ids); return true; },
+  };
+  const proto = Imap.prototype as unknown as { use: (call: (value: typeof client) => unknown) => unknown };
+  t.mock.method(proto, "use", (call: (value: typeof client) => unknown) => call(client));
+  const query = async (mode: string) => {
+    const jobs = new Jobs(ctx);
+    const selector = { type: "query" as const, account_ids: [imap], filter: { folder_roles: ["inbox" as const] } };
+    const start = mode === "build" ? await jobs.selectionCreate({ selector })
+      : await jobs.submit(writeRequest("message_update", { selector, set: { is_read: true } }).operation,
+        { execution: "async", dry_run: mode === "preview" });
+    assert.ok("job_id" in start && typeof start.job_id === "string");
+    const job = await store.get(start.job_id);
+    for (let i = 0; i < 8; i++) if ((await advance(ctx.env, job.id, job.workflow_id!)).done) break;
+    assert.equal((await store.get(job.id)).state, "completed", mode);
+    const selection = await selections.get(job.selection_id!, true);
+    assert.equal(selection.member_count, 15);
+    assert.equal(selection.complete, 1);
+    return { job, selection };
+  };
+  for (const mode of ["build", "write", "preview"]) for (const removal of ["delete", "expire"]) {
+    changed.length = 0;
+    const { job, selection } = await query(mode);
+    const pageId = await readPage(selection.id);
+    assert.ok((await approvedReadResult(reviewer, await reviewed.get(pageId)) as { next_cursor: string }).next_cursor);
+    await oldSelectionFormat(db, selection.id);
+    const checkPage = async () => {
+      const page = await reviewed.get(pageId);
+      assert.equal(await approvedReadResult(reviewer, page), undefined);
+      assert.equal((await reviewed.inspect(pageId)).warnings?.[0]?.code, "CURSOR_EXPIRED");
+    };
+    await checkPage();
+    if (removal === "expire") {
+      await db.prepare("UPDATE selections SET expires_at=? WHERE id=?").bind(Date.now() - 1, selection.id).run();
+      await maintain(ctx.env);
+    } else await selections.delete([selection.id]);
+    assert.equal((await reviewed.get(pageId)).selection_id, null);
+    await checkPage();
+    const history = await store.inspect(job.id);
+    assert.equal(history.warnings?.[0]?.code, "CURSOR_EXPIRED");
+    assert.equal(history.result?.preview, undefined);
+    if (mode === "build") {
+      assert.equal(history.result, undefined);
+      await db.prepare("UPDATE jobs SET updated_at=1 WHERE id=?").bind(job.id).run();
+      await maintain(ctx.env);
+      await assert.rejects(store.get(job.id), { code: "NOT_FOUND" });
+      await checkPage();
+    } else if (mode === "write") {
+      assert.equal(history.succeeded, 15);
+      assert.equal(history.items.filter(item => item.status === "succeeded").length, 15);
+      assert.equal((await new Jobs(ctx).jobRetry({ job_id: job.id })).retryable, 0);
+    }
+    assert.equal(changed.length, mode === "write" ? 15 : 0);
+  }
+  for (const mode of ["already-deleted", "current", "outlook", "ids"]) {
+    const account = mode === "outlook" ? outlook : imap;
+    const ids = ["1", "2"].map(uid => account === imap ? refs.id(imap, "message", "INBOX", "1", uid) : refs.id(outlook, "message", uid));
+    const source = mode === "ids" ? undefined : await selectionBuilder(ctx, [account]);
+    if (source) {
+      await source.append(ids);
+      await source.finish();
+      await advance(ctx.env, source.job.id, source.job.workflow_id!);
+    }
+    const selection = source?.selection ?? await selections.create({ type: "ids", message_ids: ids }, [await ctx.require(imap, ["mail.read"])]);
+    const pageId = await readPage(selection.id);
+    const page = async () => await approvedReadResult(reviewer, await reviewed.get(pageId)) as
+      { status: string; items: unknown[]; has_more: boolean; next_cursor?: string } | undefined;
+    assert.ok((await page())?.next_cursor);
+    if (mode !== "current") await oldSelectionFormat(db, selection.id);
+    const legacy = mode === "already-deleted";
+    if (legacy) await db.prepare("DELETE FROM selections WHERE id=?").bind(selection.id).run();
+    else await selections.delete([selection.id]);
+    assert.equal((await reviewed.get(pageId)).selection_id, null);
+    if (source) {
+      const result = await store.inspect(source.job.id);
+      assert.equal(result.state, "completed");
+      assert.equal(result.result?.status, legacy ? undefined : "ready");
+      assert.equal(result.warnings?.[0]?.code, legacy ? "CURSOR_EXPIRED" : undefined);
+    }
+    if (legacy) {
+      assert.equal(await page(), undefined);
+      assert.equal((await reviewed.inspect(pageId)).warnings?.[0]?.code, "CURSOR_EXPIRED");
+    } else {
+      const history = await page();
+      assert.equal(history?.items.length, 1);
+      assert.equal(history?.next_cursor, undefined);
+      assert.equal(history?.has_more, false);
+    }
   }
 });
 
@@ -11835,15 +13645,18 @@ test("attachment downloads batch D1 registration and resume approved pages in re
   try {
     const db = await initializeDatabase(mf) as unknown as D1Database;
     const bucket = await mf.getR2Bucket("TEMP", base.name) as unknown as R2Bucket;
-    const queries: string[] = [];
-    const measured = {
+    const preparedSql: string[] = [];
+    let calls = 0;
+    const measured = meteredStatements(send => {
+      assert.ok(++calls <= 50, "MailCP D1 request budget exceeded");
+      return send();
+    })({
       prepare(sql: string) {
-        queries.push(sql);
-        assert.ok(queries.length <= 50, "Free D1 query limit exceeded");
+        preparedSql.push(sql);
         return db.prepare(sql);
       },
       batch: db.batch.bind(db),
-    } as D1Database;
+    });
     const env = { ...base.bindings, DB: measured, TEMP: bucket } as ResourceEnv;
     const storage = new Accounts({ ...env, DB: db });
     const userId = await storage.identify(identityIssuer, "attachment-batch", null);
@@ -11854,7 +13667,7 @@ test("attachment downloads batch D1 registration and resume approved pages in re
     await db.prepare("INSERT INTO grants(id,user_id,client_id,created_at) VALUES (?,?,?,?)").bind(grantId, userId, "fixture", Date.now()).run();
     const scopes = new Map([[accountId, new Set<Scope>(["mail.read"])]]);
     const context = (limit = 100, confirmation = false) => {
-      queries.length = 0;
+      preparedSql.length = calls = 0;
       const ctx = new Context(env, { userId, grantId, version: 1, scopes, permissionRevision: 1, tokenScopes: ["mcp"],
         actionRules: confirmation ? new Map([[accountId, { confirm: ["read"] }]]) : undefined });
       let reads = 0;
@@ -11872,7 +13685,7 @@ test("attachment downloads batch D1 registration and resume approved pages in re
     assert.equal(full.has_more, false);
     assert.ok(full.items.every(item => "resource_id" in item));
     assert.equal((full.items[0] as Download).name, "a".repeat(249));
-    assert.equal(queries.filter(sql => /^(INSERT INTO|UPDATE) attachment_resources/.test(sql)).length, 2);
+    assert.equal(preparedSql.filter(sql => /^(INSERT INTO|UPDATE) attachment_resources/.test(sql)).length, 2);
 
     const first = await new Reader(context(13)).attachmentGet(input);
     assert.equal(first.items.length, 13);
@@ -11921,7 +13734,7 @@ test("attachment downloads batch D1 registration and resume approved pages in re
     const oversized = await rawPage([11, 1, 1]);
     assert.equal(oversized.has_more, false);
     assert.equal((oversized.items[0] as { error: { code: string } }).error.code, "PAYLOAD_TOO_LARGE");
-    assert.equal(queries.filter(sql => /^(INSERT INTO|UPDATE) attachment_resources/.test(sql)).length, 2);
+    assert.equal(preparedSql.filter(sql => /^(INSERT INTO|UPDATE) attachment_resources/.test(sql)).length, 2);
 
     const sizes = [2, 2, 2, 2, 2, 2];
     const raw = await rawPage(sizes);
@@ -12497,27 +14310,11 @@ test("job cancellation authorizes and updates 100 jobs within the D1 query budge
         .bind(ordinal, status, JSON.stringify(fixtures))),
     ]);
 
-    let queries = 0;
-    const originals = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
-    function track(statement: D1PreparedStatement) {
-      const tracked = new Proxy(statement, { get(target, prop) {
-        if (prop === "bind") return (...values: unknown[]) => track(target.bind(...values));
-        if (prop === "all" || prop === "first" || prop === "run" || prop === "raw") queries++;
-        const method = Reflect.get(target, prop);
-        return typeof method === "function" ? method.bind(target) : method;
-      } });
-      originals.set(tracked, statement);
-      return tracked;
-    }
-    const measured = { prepare: (sql: string) => track(db.prepare(sql)),
-      batch: (statements: D1PreparedStatement[]) => {
-        queries++;
-        return db.batch(statements.map(statement => originals.get(statement) ?? statement));
-      } } as D1Database;
+    const measured = countD1(db);
     const allowed = new Set(["mail.read"] as const);
     const scopes = new Map(accountIds.slice(0, -1).map(accountId => [accountId, allowed]));
     const stopped = new Set(Array.from({ length: 48 }, (_, index) => `fixture-${index + 2}`));
-    const env = { ...base.bindings, DB: measured, JOBS: {
+    const env = { ...base.bindings, DB: measured.binding, JOBS: {
       async get(id: string) {
         if (stopped.has(id)) throw new Error("instance.not_found");
         if (id === "fixture-99") throw new Error("status service unavailable");
@@ -12529,8 +14326,9 @@ test("job cancellation authorizes and updates 100 jobs within the D1 query budge
     assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE state IN ('cancel_requested','cancelled')").first("n"), 0);
 
     scopes.set(accountIds[99], allowed);
-    queries = 0;
+    const before = measured.queries();
     const cancelled = (await store.cancel(ids)).items;
+    const queries = measured.queries() - before;
     assert.ok(queries > 0 && queries <= 4, `100 jobs consumed ${queries} D1 queries`);
     assert.deepEqual(cancelled.map(job => job.id), ids);
     assert.deepEqual(cancelled.map(job => job.state), ids.map((_, index) => index < 50 ? "cancelled" : "cancel_requested"));
@@ -15229,6 +17027,63 @@ test("IMAP tag snapshots share sources, reuse unchanged content, and bound each 
   assert.deepEqual((await saved()).results, []);
 });
 
+test("IMAP UID SEARCH sends only explicit flags and distinguishes NO and BAD from zero matches", async t => {
+  const account = { id: "imap-search", provider: "imap", settings: accountSettings() } as AccountRecord;
+  const adapter = new Imap({ account, refs }, { kind: "imap", imap: "fixture", auth_type: "password" });
+  const searches: string[] = [];
+  let status = "OK";
+  // Exercise the installed ImapFlow compiler and response parser, including its false return value.
+  const client = new ImapFlow({
+    host: "imap.example.test", port: 993, secure: true, logger: false, disableAutoIdle: true, disableAutoEnable: true,
+    transport: { connect(_options, onConnect) {
+      const socket = new Duplex({ read() {}, write(chunk: Buffer, _encoding, callback) {
+        const [tag, command, ...args] = chunk.toString().trim().split(" ");
+        let reply = "", result = "OK";
+        switch (command) {
+          case "CAPABILITY": reply = "* CAPABILITY IMAP4rev1 NAMESPACE\r\n"; break;
+          case "NAMESPACE": reply = '* NAMESPACE (("" "/")) NIL NIL\r\n'; break;
+          case "LSUB": break;
+          case "LIST": reply = '* LIST () "/" "INBOX"\r\n'; break;
+          case "EXAMINE": reply = "* 4 EXISTS\r\n* OK [UIDVALIDITY 1] Valid\r\n* OK [UIDNEXT 8] Next\r\n"; break;
+          case "UID":
+            assert.equal(args[0], "SEARCH");
+            searches.push(args.slice(1).join(" "));
+            result = status;
+            if (status === "OK") reply = "* SEARCH\r\n";
+            break;
+          default: callback(new Error("Unexpected fixture command " + command)); return;
+        }
+        callback();
+        socket.push(reply + tag + " " + result + " Fixture\r\n");
+      } });
+      queueMicrotask(() => { onConnect(); socket.push("* PREAUTH Ready\r\n"); });
+      return Object.assign(socket, { setTimeout: () => socket });
+    } },
+  });
+  t.after(() => client.close());
+  await client.connect();
+  Object.defineProperty(adapter, "use", { value: (call: (client: ImapFlow) => unknown) => call(client) });
+  const check = async (filter: MailQuery["filter"], ...expected: string[]) => {
+    const page = await adapter.listMessages({ filter, limit: 4 });
+    assert.deepEqual(searches.splice(0), [[...expected, "UID 1:7"].join(" ")]);
+    assert.deepEqual(page.items, []);
+    assert.equal(page.cursor, undefined);
+  };
+  await check({});
+  for (const [field, key] of Object.entries({ is_read: "SEEN", is_flagged: "FLAGGED", is_starred: "FLAGGED",
+    is_draft: "DRAFT", is_answered: "ANSWERED" })) {
+    await check({ [field]: true }, key);
+    await check({ [field]: false }, "UN" + key);
+  }
+  await check({ is_read: true, is_flagged: false, is_starred: false, is_draft: true, is_answered: false },
+    "SEEN", "UNFLAGGED", "DRAFT", "UNANSWERED");
+  await assert.rejects(check({ is_flagged: false, is_starred: true }), { code: "INVALID_ARGUMENT" });
+  for (status of ["NO", "BAD"]) {
+    await assert.rejects(adapter.listMessages({ filter: {}, content: "receipt", limit: 4 }), { code: "UPSTREAM_UNAVAILABLE" });
+    assert.match(searches.shift()!, /^OR SUBJECT "?receipt"? BODY "?receipt"? UID 1:7$/);
+  }
+});
+
 test("IMAP reads and updates protocol flags regardless of casing", async () => {
   const account = { id: "imap-flags", provider: "imap", settings: accountSettings() } as AccountRecord;
   const adapter = new Imap({ account, refs }, { kind: "imap", imap: "fixture", auth_type: "password" });
@@ -17379,7 +19234,7 @@ test("workerd single Worker OAuth, MCP SDK, D1 permissions, selections and Workf
           if (request.headers.get("x-fixture-measure-d1") !== "1") return worker.fetch(request, bindings, execution);
           let queries = 0;
           const consume = () => {
-            if (++queries > 50) throw new Error("Fixture Free D1 query budget exhausted");
+            if (++queries > 50) throw new Error("Fixture MailCP D1 query budget exhausted");
           };
           const native = new WeakMap();
           const track = (statement) => {

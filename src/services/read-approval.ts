@@ -8,15 +8,15 @@ import { Selections, type Selection } from "../storage/selections.ts";
 import { approvedReadBytes, requireBudget } from "./budgets.ts";
 import { Context } from "./context.ts";
 import { Jobs } from "./jobs.ts";
-import { Reader, attachmentReadCursor, messageReadCursor, readVersionConflict, referenceAccounts } from "./read.ts";
+import { Reader, type MailSources, attachmentReadCursor, messageReadCursor, readVersionConflict, referenceAccounts } from "./read.ts";
 
 function isMailboxRead(tool: ReadRequest["tool"]) {
   return tool !== "selection_create" && tool !== "selection_get";
 }
 
-async function readSources(ctx: Context, request: ReadRequest): Promise<{
-  accounts: AccountRecord[]; selection?: Selection; excluded?: ReadonlyMap<string, MailcpError>;
-}> {
+type ReadSources = { accounts: AccountRecord[]; selection?: Selection; mail?: MailSources };
+
+async function readSources(ctx: Context, request: ReadRequest): Promise<ReadSources> {
   const saved = async (id: string, ready: boolean) => {
     const selections = new Selections(ctx);
     const selection = await selections.get(id, ready);
@@ -26,7 +26,10 @@ async function readSources(ctx: Context, request: ReadRequest): Promise<{
     referenceAccounts(ctx, ids.map(id => ctx.parse(id, "message")), "mail.read", allowSingleInactive);
   switch (request.tool) {
     case "message_list":
-    case "message_search": return new Reader(ctx).mailSources(request.input, "mail.read", true);
+    case "message_search": {
+      const mail = await new Reader(ctx).mailSources(request.input, "mail.read", true);
+      return { accounts: mail.accounts, mail };
+    }
     case "message_get": return { accounts: await fromMessages(request.input.message_ids) };
     case "attachment_list": return { accounts: await fromMessages(request.input.message_ids, new Set(request.input.message_ids).size > 1) };
     case "attachment_get": return { accounts: await fromMessages(request.input.items.map(item => item.message_id)) };
@@ -38,11 +41,12 @@ async function readSources(ctx: Context, request: ReadRequest): Promise<{
   }
 }
 
-function execute(ctx: Context, request: ReadRequest, jobId?: string, accounts?: readonly AccountRecord[]) {
+function execute(ctx: Context, request: ReadRequest, jobId?: string, sources?: ReadSources) {
   const reader = new Reader(ctx, jobId);
+  const accounts = sources?.accounts;
   switch (request.tool) {
     case "message_list":
-    case "message_search": return reader.mailPage(request.input, false, "mail.read", accounts);
+    case "message_search": return sources?.mail ? reader.prepareMailPage(sources.mail).read() : reader.mailPage(request.input);
     case "message_get": return reader.messageGet(request.input, accounts);
     case "attachment_list": return reader.attachmentList(request.input, accounts);
     case "attachment_get": return reader.attachmentGet(request.input, accounts);
@@ -113,7 +117,8 @@ async function readPageScope(ctx: Context, read: ReadRequest, accounts: readonly
 }
 
 async function verify(ctx: Context, submission: ReadSubmission) {
-  const { accounts, selection } = await readSources(ctx, submission.read);
+  const sources = await readSources(ctx, submission.read);
+  const { accounts } = sources;
   const isolateReconnect = isMailboxRead(submission.read.tool) && accounts.length > 1;
   if (ctx.access.permissionRevision !== submission.permissionRevision
     || accounts.some(account => {
@@ -122,34 +127,36 @@ async function verify(ctx: Context, submission: ReadSubmission) {
     })) {
     throw new MailcpError("CONFLICT", "The accounts or permissions changed. Request confirmation again.");
   }
-  return { accounts, selection, submission: { ...submission,
+  return { ...sources, submission: { ...submission,
     accountVersions: Object.fromEntries(accounts.map(account => [account.id, submission.accountVersions[account.id]])),
   } };
 }
 
 export async function requestRead(ctx: Context, read: ReadRequest): Promise<object> {
   if (![...ctx.access.scopes.keys()].some(id => ctx.needsConfirmation(id, "read"))) return execute(ctx, read);
-  const { accounts, selection, excluded } = await readSources(ctx, read);
+  const sources = await readSources(ctx, read);
+  const { accounts, selection, mail } = sources;
   const mailboxRead = isMailboxRead(read.tool);
   const needsApproval = (account: AccountRecord) => (!mailboxRead || account.status === "active") && ctx.needsConfirmation(account.id, "read");
-  if (!accounts.some(needsApproval)) return execute(ctx, read, undefined, accounts);
+  if (!accounts.some(needsApproval)) return execute(ctx, read, undefined, sources);
 
   // Keep the entire request bound to its cursor and authorization versions. Only
   // sources this page can still read participate in this approval.
   const requestedAt = Date.now();
-  const position = await readPageScope(ctx, read, accounts, readCursor(read), selection);
-  const remaining = (position?.remaining ?? accounts).filter(account => !excluded?.has(account.id));
+  const page = mail && new Reader(ctx).prepareMailPage(mail);
+  const position = page ? undefined : await readPageScope(ctx, read, accounts, readCursor(read), selection);
+  const remaining = (page?.remaining ?? position?.remaining ?? accounts).filter(account => !mail?.excluded.has(account.id));
   if (!remaining.some(needsApproval)) {
     // Reuse the exact members checked above, even if the selection is still growing.
     if (position?.selectionPage) return new Selections(ctx).inspectPage(position.selectionPage);
-    return execute(ctx, read, undefined, accounts);
+    return page ? page.read() : execute(ctx, read, undefined, sources);
   }
   const submission: ReadSubmission = { read, permissionRevision: ctx.access.permissionRevision, requestedAt,
     accountVersions: Object.fromEntries(accounts.map(account => [account.id, account.auth_version])),
     selectionPage: position?.selectionPage ? selectionReview(ctx, position.selectionPage) : undefined,
     attachmentOffset: position?.attachmentOffset };
   const preview = { operation: read.tool, accounts: remaining.map(account => account.address),
-    mailPage: position?.mailPage,
+    mailPage: page?.mailPage,
     mailAccounts: remaining.map(account => account.id),
     selectionSize: submission.selectionPage?.summary.member_count,
     selectionPositions: position?.selectionPage?.page.map(member => member.ordinal + 1),
@@ -182,7 +189,7 @@ export async function runConfirmedRead(ctx: Context, job: JobRow, submission: Re
       ? new Context(ctx.env, ctx.access, ctx.trace, ctx.workflow, { value, at: submission.requestedAt }) : ctx;
     const result = checked.selection
       ? await confirmedSelection(approved, submission, checked.selection, checked.accounts)
-      : await execute(approved, submission.read, job.id, checked.accounts);
+      : await execute(approved, submission.read, job.id, checked);
     requireBudget(result, approvedReadBytes);
     sealed = await ctx.accounts.vault.seal({ submission: checked.submission, result }, "approved-result", job.user_id, job.grant_id, job.id);
   } catch (error) {
@@ -197,7 +204,7 @@ export async function runConfirmedRead(ctx: Context, job: JobRow, submission: Re
 }
 
 export async function approvedReadResult(ctx: Context, row: JobRow) {
-  if (!row.approved_result || row.state !== "completed") return;
+  if (!row.approved_result || row.state !== "completed" || row.legacy_imap) return;
   const { submission, result } = await ctx.accounts.vault.open<{ submission: ReadSubmission; result: object }>(
     row.approved_result, "approved-result", row.user_id, row.grant_id, row.id,
   );
@@ -219,6 +226,11 @@ export async function approvedReadResult(ctx: Context, row: JobRow) {
   if (!originalItems) return sameScope ? result : undefined;
 
   const fromSelection = read.tool === "selection_get" || read.tool === "selection_create";
+  if (fromSelection && !row.selection_id && page.has_more) {
+    // Keep the authorized historical page, but a deleted set cannot serve another one.
+    page.has_more = false;
+    delete page.next_cursor;
+  }
   const references = originalItems.map((item, index) => {
     if (read.tool === "attachment_get") {
       // Repeated attachment IDs are disambiguated by the message in the original request.

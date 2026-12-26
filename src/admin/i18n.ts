@@ -203,6 +203,7 @@ const chineseErrors = new Map(Object.entries({
   "Microsoft OAuth is unavailable.": "尚未配置 Microsoft OAuth。",
   "The provider did not issue a renewable token.": "服务商未签发刷新令牌。",
   "The attachment link expired or is unavailable.": "附件链接已过期或不可用。",
+  "IMAP search has changed. Create a fresh selection before continuing.": "IMAP 查询规则已更新，请重新创建选择集后再继续。",
   "This confirmation has expired or was already used.": "确认请求已过期或已使用。",
 }));
 const chineseErrorCodes: Partial<Record<ErrorCode, string>> = {

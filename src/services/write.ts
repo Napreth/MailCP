@@ -1,26 +1,26 @@
 import { activeGrant } from "../auth/grants.ts";
-import { displayAddress, effectiveSenderName, senderAddress, type AccountRecord } from "../domain/account.ts";
+import { accountAllows, displayAddress, effectiveSenderName, senderAddress, type AccountRecord } from "../domain/account.ts";
 import { DispatchCancelled, DispatchCheckUnavailable, MailcpError, invalid, missing, searchPageLimit, unsupported } from "../domain/errors.ts";
 import type { BatchOptions, Input, Selector } from "../domain/input.ts";
 import type { FolderRole, Message } from "../domain/model.ts";
 import {
   type Binary, type FileIdentity, type CheckAppendFolder, type CheckAttachmentSources, type CheckReplacement, type ClassificationChange, type Destination, type DirectoryChange, type Draft,
-  type DraftMimeReview, type DraftSenderName, type DraftSnapshot, type MailMutation, type MailProvider, type MutationResult, type SendContent, native,
+  type DraftMimeReview, type DraftSenderName, type DraftSnapshot, type MailFlags, type MailMutation, type MailProvider, type MutationResult, type SendContent, native,
 } from "../domain/provider.ts";
 import type { Ref } from "../domain/references.ts";
 import { requireRecipients } from "../domain/recipient-policy.ts";
 import { freeWorkflowSubrequests } from "../env.ts";
-import { allowsFolders, clientPermissionGroups, clientPermissions, folderPermissions, type FolderRule, type Scope } from "../domain/scopes.ts";
+import { allowsFolders, clientPermissionGroups, clientPermissions, folderPermissions, folderRulesAuthority, type FolderRule, type Scope } from "../domain/scopes.ts";
 import { cut, shorten } from "../domain/text.ts";
 import { nativeCapability, requireMessageChanges, requireTagType, requireUpstreamScopes } from "../providers/capabilities.ts";
 import { imapFolderLookup, supportsQueryRole } from "../providers/folder-roles.ts";
-import { gmailFolderName, gmailInsertLabel, gmailMoveLabels, requireGmailCategories, requireGmailMoveSource, requireGmailRestore } from "../providers/gmail.ts";
+import { gmailFolderName, gmailImplicitRemovals, gmailInsertLabel, gmailMoveLabels, requireGmailCategories, requireGmailMoveSource, requireGmailRestore } from "../providers/gmail.ts";
 import { aiFrom, approvalHtml, attachMimeFiles, checkSize, cleanHtml, fileIdentity, fileMetadata, maxBinary, mime, presentBody, quoteMessage, recipientCheck, relatedDraft, requireReplyHeader, reviewBody } from "../providers/mime.ts";
 import { maxOutlookAttachments, maxOutlookForwardBody, requireCategoryUpdate, requireOutlookPhysicalFolder } from "../providers/outlook.ts";
 import { loadUpload, registeredUpload, uploadRegistrations, loadForwardMime, storeForwardMime, temporaryBucket, type ForwardResource } from "../storage/resources.ts";
 import { mimeInput, mimeReview, mimePreview, type UploadRows } from "./mime-input.ts";
 import type { Context } from "./context.ts";
-import { mailboxMoveSource, mailboxMoveSourceScopes, moveBetweenMailboxes, requireMailboxDestination,
+import { mailboxMoveSource, mailboxMoveDestinationScopes, mailboxMoveSourceScopes, moveBetweenMailboxes, requireMailboxDestination,
   requireMailboxMoveSource, requireMailboxMoveSourceSupport, requireMoveFolders, type MoveDestination } from "./mailbox-move.ts";
 
 export const mutating = [
@@ -30,7 +30,30 @@ export const mutating = [
 ] as const;
 export type WriteTool = typeof mutating[number];
 type WithoutOptions<T> = T extends unknown ? Omit<T, "options"> : never;
-export type Operation = { [K in WriteTool]: { tool: K; args: WithoutOptions<Input<K>> } }[WriteTool];
+type RequestOperation = { [K in WriteTool]: { tool: K; args: WithoutOptions<Input<K>> } }[WriteTool];
+export type FlagOperation = Extract<RequestOperation, { tool: "message_update" }> & {
+  args: { set: MailFlags };
+  flagPlan: { scopes: Scope[]; folder: "state"; effects: ReturnType<typeof flagEffects>; readOnly?: Record<string, string> };
+};
+const localMove = { scopes: ["mail.move"], source: "move", target: "write" } as const;
+// The saved action fully specifies a soft delete, including for in-flight
+// jobs. Only the physical Trash folder needs to be resolved at run time.
+const softDelete = { action: "message_delete", destination: { folder_role: "trash" }, ...localMove } as const;
+const moveEffects = {
+  local: { action: "moveWithinMailbox", scopes: localMove.scopes, transfer: false },
+  imap: { action: "moveWithinImap", scopes: localMove.scopes, transfer: false },
+  transfer: { action: "moveAcrossMailboxes", scopes: mailboxMoveSourceScopes, transfer: true },
+} as const;
+interface ExplicitMove {
+  destination: Destination;
+  sources?: Ref<"folder">[];
+  // All items from one mailbox have the same effect. The live memberships
+  // and the new UID (if any) are deliberately not part of the plan.
+  bySource: Record<string, keyof typeof moveEffects>;
+  gmail?: ReturnType<typeof gmailMoveLabels>;
+}
+type MoveOperation = Extract<RequestOperation, { tool: "message_move" }> & { movePlan?: ExplicitMove; flagPlan?: never };
+export type Operation = (Exclude<RequestOperation, { tool: "message_move" }> & { flagPlan?: never }) | FlagOperation | MoveOperation;
 export interface Target {
   accountId: string;
   authVersion: number;
@@ -50,6 +73,8 @@ export interface Plan {
   draftSenderNames?: Record<number, DraftSenderName>;
   smtpVersions?: Record<number, number>;
   selectionId?: string;
+  // Sources with no active targets still authorize the selection's read results.
+  readOnly?: Record<string, string>;
   snapshots?: Record<string, string>;
   directoryDependencies?: Record<number, number[]>;
   forwardFiles?: Record<number, ForwardResource>;
@@ -59,6 +84,12 @@ export interface Plan {
 export function requirePermissionRevision(plan: Plan, revision: number) {
   if (plan.permissionRevision !== revision) {
     throw new MailcpError("PERMISSION_DENIED", "The client permissions changed. Submit the operation again.");
+  }
+}
+
+export function requireAccountVersion(plan: Plan, account: AccountRecord, accountId: string) {
+  if (account.id !== accountId || account.auth_version !== plan.accountVersions[accountId]) {
+    throw new MailcpError("PERMISSION_DENIED", "The account authorization changed.");
   }
 }
 
@@ -147,6 +178,75 @@ export function operationSelector(operation: Operation): Selector | undefined {
   return "selector" in operation.args ? operation.args.selector as Selector : undefined;
 }
 
+export function hasItemPlan(operation: Operation) {
+  return Boolean(operation.flagPlan || operation.tool === "message_move" && operation.movePlan);
+}
+
+export function localMovePreview(plan: Plan) {
+  return !plan.moveDestination && (plan.operation.tool === softDelete.action || plan.operation.tool === "message_move");
+}
+
+export function needsMoveFolderCheck(ctx: Context, account: AccountRecord) {
+  return ctx.folderRules(account, localMove.source).length > 0 || ctx.folderRules(account, "read").length > 0;
+}
+
+// Before the query is sealed only the candidate mailboxes are known. An
+// explicit destination rules out local moves from every other mailbox.
+export function mayPreviewMoveSources(ctx: Context, op: Operation, accounts: AccountRecord[], dryRun?: boolean) {
+  if (op.tool !== softDelete.action && op.tool !== "message_move") return false;
+  const destination = moveFolder(ctx, op)?.account;
+  return (dryRun || accounts.some(account => ctx.needsConfirmation(account.id, localMove.source)))
+    && accounts.some(account => (!destination || account.id === destination) && needsMoveFolderCheck(ctx, account));
+}
+
+export function explicitMessageIds(operation: Operation) {
+  const selector = operationSelector(operation);
+  if (selector?.type === "ids") return hasItemPlan(operation) ? selector.message_ids : [...new Set(selector.message_ids)];
+}
+
+type FlagAction = "markRead" | "markUnread" | "star" | "unstar" | "flag" | "unflag";
+
+function flagEffects(flags: MailFlags) {
+  const actions: FlagAction[] = [];
+  if (flags.is_read !== undefined) actions.push(flags.is_read ? "markRead" : "markUnread");
+  if (flags.is_starred !== undefined) actions.push(flags.is_starred ? "star" : "unstar");
+  if (flags.is_flagged !== undefined) actions.push(flags.is_flagged ? "flag" : "unflag");
+  return { actions, importance: flags.importance };
+}
+
+// Keep the flag values in args.set exactly once so existing workers can read
+// these jobs. The selector and values are fixed before creating any job items.
+export function prepareFlags(operation: Operation): Operation {
+  if (operation.tool !== "message_update" || operation.flagPlan) return operation;
+  const { set, selector, labels, categories, content } = operation.args;
+  if (!set || labels || categories || content || operation.args.replace_received) return operation;
+  // False is an explicit change. Keep star and flag distinct until capability
+  // validation: only IMAP aliases the two, and it rejects conflicting values.
+  const flags: MailFlags = Object.fromEntries(Object.entries(set).filter(([, value]) => value !== undefined));
+  const targets = selector.type === "ids" ? { ...selector, message_ids: [...new Set(selector.message_ids)] } : selector;
+  return { tool: "message_update", args: { selector: targets, set: flags },
+    flagPlan: { scopes: requiredScopes(operation, 0), folder: "state", effects: flagEffects(flags) } };
+}
+
+export function reviewedFlags(operation: Extract<Operation, { tool: "message_update" }>) {
+  // A combined label/category change still follows the ordinary update path.
+  return operation.flagPlan?.effects ?? (operation.args.set && flagEffects(operation.args.set));
+}
+
+export function needsFlagFolderCheck(ctx: Context, account: AccountRecord, operation: FlagOperation) {
+  return ctx.folderRules(account, operation.flagPlan.folder).length > 0;
+}
+
+// Only after selection is complete can a source be known to have no targets.
+// Its read policy still matters. Client rules are bound by permissionRevision.
+export function selectionReadDependency(ctx: Context, account: AccountRecord) {
+  const { settings, config } = account;
+  const source = config.kind === "imap" ? config.imap : config;
+  return ctx.refs.hash("flag-selection-read", [account.id, account.provider, account.external_key, account.address, source,
+    accountAllows(settings, "mail.read"), folderRulesAuthority(settings.policy?.folders).read ?? null,
+    settings.policy?.actions.confirm.includes("read") === true]);
+}
+
 export function editImageBody(operation: Operation) {
   const edit = operation.tool === "message_update" ? operation.args.content : undefined;
   return edit?.body?.type === "html" && edit.attachments === undefined && /<img(?=[\s/>])/i.test(edit.body.content)
@@ -221,8 +321,8 @@ export function appScopes(op: Operation, index: number): Scope[] {
     case "message_send": return ["mail.send"];
     case "message_reply":
     case "message_forward": return [op.args.items[index].action === "send" ? "mail.send" : "mail.create", "mail.read"];
-    case "message_move":
-    case "message_delete": return ["mail.move"];
+    case "message_move": return [...localMove.scopes];
+    case softDelete.action: return [...softDelete.scopes];
     case "message_copy": return ["mail.copy", "mail.read"];
     case "folder_copy": return ["folder.manage", "mail.copy", "mail.read"];
     case "folder_create":
@@ -239,8 +339,52 @@ export function appScopes(op: Operation, index: number): Scope[] {
 }
 
 function moveFolder(ctx: Context, operation: Operation) {
-  return operation.tool === "message_move" && "folder_id" in operation.args.destination
-    ? ctx.parse(operation.args.destination.folder_id, "folder") : undefined;
+  if (operation.tool !== "message_move") return;
+  if (operation.movePlan) return typeof operation.movePlan.destination === "object" ? operation.movePlan.destination : undefined;
+  if ("folder_id" in operation.args.destination) return ctx.parse(operation.args.destination.folder_id, "folder");
+}
+
+function moveRoute(source: string, destination?: string) {
+  return destination !== undefined && destination !== source ? "transfer" : "local";
+}
+
+function moveEffect(operation: MoveOperation, source: string, destination?: string) {
+  // Selections and jobs sealed before explicit move planning still use the
+  // saved destination. Never recreate a missing transfer checkpoint.
+  if (!operation.movePlan) return moveEffects[moveRoute(source, destination)];
+  const route = operation.movePlan.bySource[source];
+  if (!route) throw new MailcpError("CONFLICT", "The move target is not in the submitted plan.");
+  return moveEffects[route];
+}
+
+export function transfersMailbox(plan: Plan, source: string) {
+  return plan.operation.tool === "message_move" && moveEffect(plan.operation, source, plan.moveDestination?.accountId).transfer;
+}
+
+export async function reviewedMove(ctx: Context, operation: MoveOperation) {
+  const folder = moveFolder(ctx, operation);
+  const sources = operation.args.source_folder_ids ?? [];
+  let implicit = operation.movePlan?.gmail?.implicit ?? [];
+  // Deferred selectors and old reviews have no recorded provider effects.
+  if (!operation.movePlan && sources.length) {
+    const source = ctx.parse(sources[0], "folder").account;
+    const target = "folder_role" in operation.args.destination ? operation.args.destination.folder_role : folder;
+    if (target && !moveEffect(operation, source, folder?.account).transfer) {
+      const account = await ctx.require(source, ["account.read"], false).catch(() => undefined);
+      if (account?.provider === "gmail") implicit = gmailImplicitRemovals(target)
+        .filter(label => !sources.includes(ctx.refs.id(source, "folder", label)));
+    }
+  }
+  return { folder, sources, implicit, action: (source: string) => operation.movePlan || folder
+    ? moveEffect(operation, source, folder?.account).action : undefined };
+}
+
+function targetRequirement(operation: Operation, accountId: string, index: number, destination?: string) {
+  if (operation.tool === "message_move") {
+    const effect = moveEffect(operation, accountId, destination);
+    if (effect.transfer || operation.movePlan) return effect;
+  }
+  return { scopes: requiredScopes(operation, index), transfer: false };
 }
 
 export function isDirectoryChange(operation: Operation) {
@@ -249,14 +393,15 @@ export function isDirectoryChange(operation: Operation) {
 }
 
 export function messagePreviewPermission(operation: Operation) {
+  if (operation.flagPlan) return operation.flagPlan.folder;
   if (operationSelector(operation)?.type !== "ids") return;
   switch (operation.tool) {
     case "message_update": return operation.args.content ? "modify" : "state";
     case "message_copy": return "read";
     case "trash_purge": return "purge";
+    case softDelete.action:
     case "message_move":
-    case "message_delete":
-    case "trash_restore": return "move";
+    case "trash_restore": return transferFolders(operation.tool).source;
   }
 }
 
@@ -267,6 +412,7 @@ interface FolderPreview {
   names?: ReadonlyMap<string, string>;
   // A single explicit message operation has one destination per mailbox.
   destinations?: Map<string, Destination>;
+  destinationChecked?: boolean;
 }
 
 // Explicit IDs and INBOX can be addressed directly. Other roles need a live LIST.
@@ -276,11 +422,23 @@ export function imapAppendRole(item: { action: string; destination?: Destination
     && item.destination.folder_role !== "inbox") return item.destination.folder_role;
 }
 
+export function transferDestination(operation: Operation) {
+  if (operation.tool === softDelete.action) return softDelete.destination;
+  if ("destination" in operation.args) return operation.args.destination;
+}
+
 export function transferRole(operation: Operation) {
-  if (operation.tool === "message_delete") return "trash";
-  if (operation.tool !== "message_move" && operation.tool !== "message_copy" && operation.tool !== "trash_restore") return;
-  const dest = operation.args.destination;
+  if (operation.tool === "message_move" && operation.movePlan) {
+    const target = operation.movePlan.destination;
+    return typeof target === "string" ? target : undefined;
+  }
+  const dest = transferDestination(operation);
   if (dest && "folder_role" in dest) return dest.folder_role;
+}
+
+export function transferFolders(action: "message_move" | "message_copy" | "trash_restore" | typeof softDelete.action) {
+  if (action === "message_copy") return { source: undefined, target: localMove.target };
+  return action === softDelete.action ? softDelete : localMove;
 }
 
 function imapTransferRole(operation: Operation) {
@@ -291,6 +449,11 @@ function imapTransferRole(operation: Operation) {
 
 function requireImapRole(role: FolderRole) {
   if (!supportsQueryRole("imap", role)) unsupported("IMAP cannot resolve this folder role. Use a folder ID instead.");
+}
+
+function requireTransferFolder(account: AccountRecord, destination: Destination) {
+  if (account.provider === "imap" && typeof destination === "string") requireImapRole(destination);
+  if (account.provider === "outlook") requireOutlookPhysicalFolder(destination);
 }
 
 function requireRestoreDestination(account: AccountRecord, destination?: Destination) {
@@ -307,6 +470,7 @@ export function folderCopyChecksNewFolders(rules: readonly FolderRule[]) {
 }
 
 function requiredScopes(op: Operation, index: number) {
+  if (op.flagPlan) return op.flagPlan.scopes;
   const required = appScopes(op, index);
   const selector = operationSelector(op);
   if (selector && selector.type !== "ids"
@@ -324,9 +488,9 @@ function requireDraftAccess(account: AccountRecord, operation: Operation) {
 }
 
 export async function requireOperation(ctx: Context, id: string, operation: Operation, index: number) {
-  const folder = moveFolder(ctx, operation);
-  if (folder && folder.account !== id) return requireMailboxMoveSource(ctx, id);
-  const account = await ctx.require(id, requiredScopes(operation, index));
+  const requirement = targetRequirement(operation, id, index, moveFolder(ctx, operation)?.account);
+  if (requirement.transfer) return requireMailboxMoveSource(ctx, id);
+  const account = await ctx.require(id, requirement.scopes);
   requireDraftAccess(account, operation);
   return account;
 }
@@ -337,6 +501,31 @@ export class Writer {
   private readonly submissionChecks = new WeakMap<Operation, Map<string, AccountRecord>>();
   constructor(context: Context) { this.context = context; }
 
+  async prepareMove(operation: MoveOperation): Promise<MoveOperation> {
+    if (operation.movePlan || operation.args.selector.type !== "ids") return operation;
+    const { selector, destination, source_folder_ids } = operation.args;
+    const message_ids = explicitMessageIds(operation)!;
+    const accounts = [...new Set(message_ids.map(id => this.context.parse(id, "message").account))];
+    const folder = this.destination(destination)!;
+    const destinationAccount = typeof folder === "object" ? folder.account : undefined;
+    const plan: ExplicitMove = {
+      destination: folder, sources: source_folder_ids?.map(id => this.context.parse(id, "folder")),
+      bySource: Object.fromEntries(accounts.map(id => [id, moveRoute(id, destinationAccount)])),
+    };
+    const prepared: MoveOperation = { tool: "message_move", args: { ...operation.args, selector: { ...selector, message_ids } }, movePlan: plan };
+    // Reuse the ordinary batched grant check. targets() and preview() will
+    // hit this Writer's cache, including for interleaved local/transfer items.
+    const sources = await this.submissionAccounts(prepared, accounts.map(accountId => ({ accountId, index: 0 })));
+    for (const account of sources) {
+      if (plan.sources?.some(source => source.account !== account.id)) invalid("References must belong to the same account.");
+      if (moveEffect(prepared, account.id).transfer) continue;
+      if (account.provider === "gmail") plan.gmail ??= gmailMoveLabels(folder, plan.sources);
+      requireTransferFolder(account, folder);
+      if (account.provider === "imap") plan.bySource[account.id] = "imap";
+    }
+    return prepared;
+  }
+
   async submissionAccounts(operation: Operation, targets: readonly Pick<Target, "accountId" | "index">[]) {
     const ctx = this.context;
     let accounts = this.submissionChecks.get(operation);
@@ -346,8 +535,7 @@ export class Writer {
     }
     const folder = moveFolder(ctx, operation);
     const checks = targets.map(({ accountId, index }) => {
-      const crossMailbox = folder !== undefined && folder.account !== accountId;
-      const scopes = crossMailbox ? mailboxMoveSourceScopes : requiredScopes(operation, index);
+      const { transfer: crossMailbox, scopes } = targetRequirement(operation, accountId, index, folder?.account);
       return { accountId, scopes, crossMailbox, key: JSON.stringify([accountId, [...scopes].sort()]) };
     });
     const pending = new Map(checks.filter(check => !accounts.has(check.key)).map(check => [check.key, check]));
@@ -357,12 +545,12 @@ export class Writer {
       const account = validated[index];
       if (crossMailbox) {
         requireMailboxMoveSourceSupport(account);
-        if (operation.tool === "message_move") {
+        if (operation.tool === "message_move" && !operation.movePlan) {
           for (const id of operation.args.source_folder_ids ?? []) ctx.parse(id, "folder", account.id);
         }
       } else requireUpstreamScopes(account, scopes);
       requireDraftAccess(account, operation);
-      if (!crossMailbox) this.validateLocalOperation(operation, account, account.id);
+      if (!crossMailbox && !(operation.tool === "message_move" && operation.movePlan)) this.validateLocalOperation(operation, account, account.id);
       accounts.set(key, account);
     });
     return checks.map(({ key }) => accounts.get(key)!);
@@ -398,14 +586,13 @@ export class Writer {
       for (const id of operation.args.source_folder_ids ?? []) this.context.parse(id, "folder", accountId);
     }
     const destination = this.destination(operation.args.destination, accountId);
-    if (account.provider === "imap" && typeof destination === "string") requireImapRole(destination);
     if (operation.tool === "trash_restore") requireRestoreDestination(account, destination);
-    if (account.provider === "outlook" && destination) requireOutlookPhysicalFolder(destination);
+    if (destination) requireTransferFolder(account, destination);
   }
 
   // These references are shared by every message in a mailbox, including saved selections.
   needsRolePreview(operation: Operation, account: AccountRecord) {
-    return account.provider === "imap" && !!imapTransferRole(operation) || this.context.folderRules(account, "write").length > 0;
+    return account.provider === "imap" && !!imapTransferRole(operation) || this.context.folderRules(account, localMove.target).length > 0;
   }
 
   async checkMailboxPreview(operation: Operation, account: AccountRecord) {
@@ -423,9 +610,11 @@ export class Writer {
       const role = imapTransferRole(operation);
       if (role) return ctx.mail(account, provider => this.listedDestination(account, provider, role, { forAppend: true }));
     }
-    if ((operation.tool === "message_move" || operation.tool === "message_copy"
-      || operation.tool === "message_delete" || operation.tool === "trash_restore") && ctx.folderRules(account, "write").length) {
-      const folder = operation.tool === "message_delete" ? "trash" : this.destination(operation.args.destination, account.id);
+    if (operation.tool === "message_move" || operation.tool === "message_copy"
+      || operation.tool === softDelete.action || operation.tool === "trash_restore") {
+      if (!ctx.folderRules(account, transferFolders(operation.tool).target).length) return;
+      const folder = operation.tool === "message_move" && operation.movePlan ? operation.movePlan.destination
+        : this.destination(transferDestination(operation), account.id);
       return ctx.mail(account, provider => this.writeDestination(account, provider, folder, account.provider === "imap"));
     }
     if (operation.tool === "message_update" && account.provider === "gmail" && operation.args.labels) {
@@ -436,7 +625,7 @@ export class Writer {
   }
 
   private gmailMove(operation: Extract<Operation, { tool: "message_move" }>, accountId?: string) {
-    return gmailMoveLabels(this.destination(operation.args.destination, accountId)!,
+    return operation.movePlan?.gmail ?? gmailMoveLabels(this.destination(operation.args.destination, accountId)!,
       operation.args.source_folder_ids?.map(id => this.context.parse(id, "folder", accountId)));
   }
 
@@ -473,7 +662,7 @@ export class Writer {
   async moveDestination(operation: Operation, sourceIds: string[]) {
     const ctx = this.context;
     const folder = moveFolder(ctx, operation);
-    if (!folder || !sourceIds.some(id => id !== folder.account)) return;
+    if (operation.tool !== "message_move" || !folder || !sourceIds.some(id => moveEffect(operation, id, folder.account).transfer)) return;
     const account = await requireMailboxDestination(ctx, folder.account);
     const move: MoveDestination = { accountId: account.id, authVersion: account.auth_version, sourceRemoval: "purge" };
     return { account, folder, move };
@@ -481,14 +670,12 @@ export class Writer {
 
   requiresConfirmation(op: Operation, targets: readonly Pick<Target, "accountId" | "index">[], destination?: MoveDestination, readApproved = false) {
     const ctx = this.context;
-    if (destination && ctx.needsConfirmation(destination.accountId, "write")
-      && targets.some(({ accountId }) => accountId !== destination.accountId)) return true;
-    return targets.some(({ accountId, index }) => {
-      const crossesMailboxes = destination && destination.accountId !== accountId;
-      const required: Scope[] = crossesMailboxes ? ["mail.read", "trash.purge"] : requiredScopes(op, index);
-      return clientPermissions.some(group => !(readApproved && group === "read") && ctx.needsConfirmation(accountId, group)
-        && clientPermissionGroups[group].some(scope => required.includes(scope)));
-    });
+    const confirms = (id: string, required: readonly Scope[]) => clientPermissions.some(group =>
+      !(readApproved && group === "read") && ctx.needsConfirmation(id, group)
+      && clientPermissionGroups[group].some(scope => required.includes(scope)));
+    if (destination && confirms(destination.accountId, mailboxMoveDestinationScopes)
+      && targets.some(({ accountId, index }) => targetRequirement(op, accountId, index, destination.accountId).transfer)) return true;
+    return targets.some(({ accountId, index }) => confirms(accountId, targetRequirement(op, accountId, index, destination?.accountId).scopes));
   }
 
   validate(operation: Operation) {
@@ -506,7 +693,7 @@ export class Writer {
     // then check account ownership for each actual target when it is known.
     const deferred = selector && selector.type !== "ids";
     if (deferred && "destination" in operation.args) this.destination(operation.args.destination);
-    if (operation.tool === "message_move") {
+    if (operation.tool === "message_move" && deferred) {
       for (const id of operation.args.source_folder_ids ?? []) this.context.parse(id, "folder");
     }
     if (operation.tool === "message_update") {
@@ -573,8 +760,9 @@ export class Writer {
     const item = (id: string, kind: Ref["kind"]) => ({ accountId: ctx.parse(id, kind).account, ref: id });
     const selector = operationSelector(operation);
     if (selector) {
-      if (selector.type !== "ids") return [];
-      targets = from(selector.message_ids, "message");
+      const ids = explicitMessageIds(operation);
+      if (!ids) return [];
+      targets = ids.map((id, index) => ({ ...item(id, "message"), index }));
     } else {
       switch (operation.tool) {
         case "message_create":
@@ -593,7 +781,6 @@ export class Writer {
       }
     }
     const out: Target[] = [];
-    const folder = moveFolder(ctx, operation);
     const accounts = await this.submissionAccounts(operation, targets);
     await this.checkUploads(operation, targets);
     // Identical create requests can be rejected locally, including when no
@@ -610,6 +797,10 @@ export class Writer {
     for (const [index, value] of targets.entries()) {
       const account = accounts[index];
       const target: Target = { ...value, authVersion: account.auth_version, ordinal: out.length };
+      if (operation.flagPlan || operation.tool === "message_move") {
+        out.push(target);
+        continue;
+      }
       if (usesDefaultSenderName(operation, value.index, account.provider)) target.senderName = account.settings.senderName ?? null;
       if (account.config.kind === "imap" && appScopes(operation, value.index).includes("mail.send")) {
         target.smtpVersion = account.config.smtpVersion;
@@ -622,7 +813,7 @@ export class Writer {
         if (operation.tool === "message_create") this.createDestination(operation.args.items[target.index], account);
         if (operation.tool === "message_update" && account.provider === "outlook") unsupported("Graph cannot replace the entire MIME.");
         await this.draft({ attachments: item.attachments }, account, false);
-      } else if (!folder || folder.account === account.id) await this.translate(operation, account, target, false);
+      } else await this.translate(operation, account, target, false);
       out.push(target);
     }
     return out;
@@ -662,10 +853,11 @@ export class Writer {
 
   private needsPreviewSource(operation: Operation, permission: PreviewPermission, account: AccountRecord) {
     const ctx = this.context;
-    if (ctx.folderRules(account, permission).length) return true;
     if (operation.tool === "message_move" && operation.args.source_folder_ids) return true;
+    if (permission === localMove.source) return needsMoveFolderCheck(ctx, account);
+    if (ctx.folderRules(account, permission).length) return true;
     const labels = operation.tool === "message_update" && account.provider === "gmail" && operation.args.labels;
-    return Boolean(permission === "move" || labels) && ctx.folderRules(account, "read").length > 0;
+    return Boolean(labels) && ctx.folderRules(account, "read").length > 0;
   }
 
   private async previewSources(operation: Operation, permission: PreviewPermission, account: AccountRecord,
@@ -707,7 +899,7 @@ export class Writer {
       || operation.tool === "folder_update" && this.directoryRules(account).some(group => group.some(rule => rule.names?.length));
   }
 
-  private async previewDirectoryChanges(operation: Operation, account: AccountRecord, group: Target[]) {
+  private async previewDirectoryChanges(operation: Exclude<Operation, MoveOperation>, account: AccountRecord, group: Target[]) {
     const ctx = this.context;
     if (!this.needsDirectoryPreview(operation, account)) return;
     const folderRules = this.directoryRules(account);
@@ -735,6 +927,7 @@ export class Writer {
 
   async preview(operation: Operation, targets: Target[], count: number, moveDestination?: MoveDestination,
     review?: { deferFolderCopyChecks: boolean; reviewForward: boolean; forwardJob?: { id: string; files: Record<number, ForwardResource> };
+      checkedDestinations?: Map<string, Destination>;
       priorTargets?: readonly Target[]; draftFrom?: Plan["draftFrom"] }) {
     const ctx = this.context;
     const recipients: Effect[] = [];
@@ -742,19 +935,18 @@ export class Writer {
     let directoryDependencies: Plan["directoryDependencies"];
     const draftSenderNames: Record<number, string | null> = {};
     const accounts = new Set<string>();
-    const folder = moveFolder(ctx, operation);
     const authorized = await this.submissionAccounts(operation, targets);
     // Received replacements check the live source and Trash together on one provider connection.
     const replacing = operation.tool === "message_update" && operation.args.replace_received;
     const imageBody = editImageBody(operation);
-    const permission = count > 1 && !replacing ? messagePreviewPermission(operation) : undefined;
+    const permission = review?.checkedDestinations ? localMove.source : count > 1 && !replacing ? messagePreviewPermission(operation) : undefined;
     const directoryChange = isDirectoryChange(operation);
     const groups = permission || directoryChange || operation.tool === "folder_delete"
       ? Map.groupBy(targets, target => target.accountId) : undefined;
     const prior = directoryChange && review?.priorTargets ? Map.groupBy(review.priorTargets, target => target.accountId) : undefined;
     const outlookParents = new Map<string, Map<string, string | null>>();
     const sources = new Map<Target, PreviewSource>();
-    const destinations = new Map<string, Destination>();
+    const destinations = review?.checkedDestinations ?? new Map<string, Destination>();
     const checkFolders = permission && (moveDestination || authorized.some(account =>
       this.needsPreviewSource(operation, permission, account)
       || (permission === "move" || permission === "read") && ctx.folderRules(account, "write").length));
@@ -781,14 +973,15 @@ export class Writer {
           if (!review?.deferFolderCopyChecks || account.provider !== "outlook") await this.previewFolderCopy(operation, target, account);
           continue;
         }
-        if (operation.tool === "message_move" && folder && folder.account !== account.id) {
-          await mailboxMoveSource(ctx, account, ctx.parse(target.ref!, "message", account.id), operation.args.source_folder_ids);
+        const move = operation.tool === "message_move" ? this.moveItem(operation, account, target) : undefined;
+        if (move?.transfer) {
+          await mailboxMoveSource(ctx, account, move.message, move.sourceFolders);
           continue;
         }
         // Fetch a mailbox only on its first target. A partial segment always
         // resumes from an input ordinal, never from a reordered mailbox group.
         const group = groups?.get(account.id);
-        if (!group || group[0] === target) {
+        if (!review?.checkedDestinations && (!group || group[0] === target)) {
           const destination = await this.checkMailboxPreview(operation, account);
           if (destination) destinations.set(account.id, destination);
         }
@@ -814,13 +1007,22 @@ export class Writer {
           }
           continue;
         }
-        if (group && group.length > 1 && group[0] === target && permission) {
+        if (group && (group.length > 1 || review?.checkedDestinations) && group[0] === target && permission) {
           await this.previewSources(operation, permission, account, group, sources);
+        }
+        if (operation.flagPlan) {
+          await this.flagMutation(operation, account, target, sources.get(target));
+          continue;
+        }
+        const folders = { source: sources.get(target), destinations, destinationChecked: !!review?.checkedDestinations };
+        if (operation.tool === "message_move") {
+          await this.authorizeFolders(account, move!.mutation, folders);
+          continue;
         }
         const draftFrom = review?.draftFrom?.[account.id];
         const reviewed = files.get(target.index);
         const mutation = await this.authorizeFolders(account, await this.translate(operation, account, target, false, draftFrom, preview, reviewed),
-          { source: sources.get(target), destinations });
+          folders);
         if (reviewed && mutation.action === "message_update") {
           snapshots[target.ordinal] = fileSnapshot(ctx, reviewed);
           recipients.push({ account: account.address, attachments: fileLabels(reviewed) });
@@ -1159,7 +1361,7 @@ export class Writer {
     return value ? { add: refs(value.add), remove: refs(value.remove), replace: refs(value.replace) } : undefined;
   }
 
-  private async translate(operation: Operation, account: AccountRecord, entry: Target, execute: boolean, draftFrom?: AddressInput,
+  private async translate(operation: Exclude<Operation, MoveOperation>, account: AccountRecord, entry: Target, execute: boolean, draftFrom?: AddressInput,
     preview?: ReturnType<typeof mimePreview>, reviewed?: FileIdentity[]): Promise<MailMutation> {
     const ctx = this.context;
     const index = entry.index;
@@ -1221,10 +1423,8 @@ export class Writer {
         return { action: operation.tool, message: target("message"), mode: item.action, replyAll: "mode" in item && item.mode === "all",
           draft };
       }
-      case "message_move":
-      case "message_copy": return { action: operation.tool, message: target("message"), destination: dest(operation.args.destination)!,
-        sources: "source_folder_ids" in operation.args ? operation.args.source_folder_ids?.map(id => same(id, "folder")) : undefined };
-      case "message_delete": return { action: operation.tool, message: target("message") };
+      case "message_copy": return { action: operation.tool, message: target("message"), destination: dest(operation.args.destination)! };
+      case softDelete.action: return { action: softDelete.action, message: target("message") };
       case "trash_purge":
       case "trash_empty": return { action: "trash_purge", message: target("message") };
       case "trash_restore": {
@@ -1295,12 +1495,52 @@ export class Writer {
     requireSendingName(plan, entry.index, account.id, account.provider, current.sender, { draftSenderName });
   }
 
+  private flagMutation(operation: FlagOperation, account: AccountRecord, target: Target, source?: PreviewSource) {
+    const message = this.context.parse(target.ref!, "message", account.id);
+    return this.authorizeMessageChange(account, { action: "message_update", message, flags: operation.args.set },
+      operation.flagPlan.folder, source);
+  }
+
+  private moveItem(operation: MoveOperation, account: AccountRecord, item: Target) {
+    const { movePlan, args } = operation;
+    if (movePlan && (args.selector.type !== "ids" || args.selector.message_ids[item.index] !== item.ref)) {
+      throw new MailcpError("CONFLICT", "The message no longer matches the submitted move.");
+    }
+    const message = this.context.parse(item.ref!, "message", account.id);
+    const folder = moveFolder(this.context, operation);
+    if (moveEffect(operation, account.id, folder?.account).transfer) {
+      if (!folder || folder.account === account.id) invalid("The transfer destination is unavailable.");
+      return { transfer: true as const, message, folder, sourceFolders: args.source_folder_ids };
+    }
+    const mutation: MailMutation = { action: "message_move", message,
+      destination: movePlan?.destination ?? this.destination(args.destination, account.id)!,
+      sources: movePlan ? movePlan.sources : args.source_folder_ids?.map(id => this.context.parse(id, "folder", account.id)),
+      gmailLabels: account.provider === "gmail" ? movePlan?.gmail : undefined };
+    return { transfer: false as const, mutation };
+  }
+
   async apply(plan: Plan, entry: Target, jobId: string, account: AccountRecord, copy?: MutationResult,
     workflowId: string | null = null): Promise<MutationResult> {
     const { operation } = plan;
     const ctx = this.context;
-    const version = plan.accountVersions[entry.accountId];
-    if (account.auth_version !== version) throw new MailcpError("PERMISSION_DENIED", "The account authorization changed.");
+    requireAccountVersion(plan, account, entry.accountId);
+    if (operation.flagPlan) {
+      const mutation = await this.flagMutation(operation, account, entry);
+      return ctx.mail(account, provider => provider.write(mutation), true);
+    }
+    if (operation.tool === "message_move") {
+      const move = this.moveItem(operation, account, entry);
+      if (!move.transfer) {
+        const mutation = await this.authorizeFolders(account, move.mutation);
+        return ctx.mail(account, provider => provider.write(mutation), true);
+      }
+      if (plan.moveDestination?.sourceRemoval !== "purge" || plan.moveDestination.accountId !== move.folder.account) {
+        throw new MailcpError("PERMISSION_DENIED", "Submit a new cross-mailbox move for this destination.");
+      }
+      return moveBetweenMailboxes(ctx, { source: account, message: move.message,
+        sourceFolders: move.sourceFolders, destination: plan.moveDestination, folder: move.folder,
+        permissionRevision: plan.permissionRevision, jobId, ordinal: entry.ordinal }, copy);
+    }
     if (account.provider === "imap" && !plan.directoryDependencies?.[entry.ordinal]
       && (operation.tool === "folder_create" || operation.tool === "folder_update" || operation.tool === "folder_move")
       && operation.args.items.length > Object.keys(plan.accountVersions).length
@@ -1310,15 +1550,6 @@ export class Writer {
     }
     if (account.config.kind === "imap") requireSmtpVersion(plan, entry.index, entry.ordinal, account.config.smtpVersion);
     requireSendingName(plan, entry.index, entry.accountId, account.provider, account.settings.senderName);
-    const folder = moveFolder(ctx, operation);
-    if (operation.tool === "message_move" && folder && folder.account !== account.id) {
-      if (plan.moveDestination?.sourceRemoval !== "purge" || plan.moveDestination.accountId !== folder.account) {
-        throw new MailcpError("PERMISSION_DENIED", "Submit a new cross-mailbox move for this destination.");
-      }
-      return moveBetweenMailboxes(ctx, { source: account, message: ctx.parse(entry.ref!, "message", account.id),
-        sourceFolders: operation.args.source_folder_ids, destination: plan.moveDestination, folder,
-        permissionRevision: plan.permissionRevision, jobId, ordinal: entry.ordinal }, copy);
-    }
     const beforeSend = (draftSenderName?: string | null) => this.checkDelivery(plan, entry, jobId, workflowId, account, draftSenderName);
     const snapshot = plan.snapshots?.[entry.ordinal];
     if (plan.snapshots && !snapshot && account.provider !== "outlook" && editImageBody(operation)) {
@@ -1459,21 +1690,27 @@ export class Writer {
         return { ...op, expectedName };
       }
     }
-    if (op.action === "message_move" || op.action === "message_delete" || op.action === "trash_restore" || op.action === "message_copy") {
-      const restrictedSource = op.action !== "message_copy" && rule("move");
-      const target = op.action === "message_delete" ? "trash" : op.destination;
+    if (op.action === "message_move" || op.action === softDelete.action || op.action === "trash_restore" || op.action === "message_copy") {
+      const transfer = transferFolders(op.action);
+      const restrictedSource = transfer.source ? rule(transfer.source) : undefined;
+      const deleting = op.action === softDelete.action;
+      const target = deleting ? softDelete.destination.folder_role : op.destination;
       const sources = op.action === "message_move" ? op.sources?.map(ref => ctx.refs.id(account.id, "folder", ...ref.parts)) : undefined;
       // Gmail checks the current labels itself when executing a move. Previews
       // need their own check even without any directory restrictions.
       const checkSource = Boolean(restrictedSource || rule("read") || sources && (preview || account.provider !== "gmail"));
-      if (!checkSource && !rule("write")) return op;
+      if (!checkSource && !rule(transfer.target)) return op;
       return ctx.mail(account, async provider => {
-        let destination = preview?.destinations?.get(account.id)
-          ?? await this.writeDestination(account, provider, target, account.provider === "imap",
+        let destination = preview?.destinations?.get(account.id);
+        // Selection previews check the target once per mailbox. After a page
+        // boundary only a blind move needs the physical destination again.
+        if (!destination && !preview?.destinationChecked) {
+          destination = await this.writeDestination(account, provider, target, account.provider === "imap",
             account.provider === "imap" && [restrictedSource, rule("read")].some(rules => rules && rules.some(r => r.roles?.length)));
+        }
         if (destination) preview?.destinations?.set(account.id, destination);
-        const move = op.action === "message_move" && account.provider === "gmail" ? gmailMoveLabels(op.destination, op.sources) : undefined;
-        const trash = op.action === "message_delete" || !!move?.trash;
+        const move = op.action === "message_move" && account.provider === "gmail" ? op.gmailLabels ?? gmailMoveLabels(op.destination, op.sources) : undefined;
+        const trash = deleting || !!move?.trash;
         if (checkSource) {
           const source = preview?.source ?? await provider.message(op.message, { format: "metadata" });
           const readIds = ctx.folderIds(account, source, true);
@@ -1488,7 +1725,7 @@ export class Writer {
           // IMAP directory snapshot covers the move and read checks.
           const [read, moveCheck] = await ctx.resolveFolderChecks(account, provider, [
             { permission: "read", memberships: [readIds] },
-            ...restrictedSource ? [{ permission: "move" as const, ids: affected }] : [],
+            ...restrictedSource && transfer.source ? [{ permission: transfer.source, ids: affected }] : [],
           ]);
           if (moveCheck) ctx.requireFolders(moveCheck.rules, affected);
           const readRule = read.rules;
@@ -1501,12 +1738,12 @@ export class Writer {
           }
           if (account.provider === "gmail" || account.provider === "outlook") {
             const expectedFolderIds = source.folder_ids;
-            if (op.action === "message_delete") return { ...op, destination: typeof destination === "object" ? destination : undefined, expectedFolderIds };
+            if (deleting) return { ...op, destination: typeof destination === "object" ? destination : undefined, expectedFolderIds };
             if (op.action === "trash_restore") return { ...op, destination, expectedFolderIds };
             return { ...op, destination: destination ?? op.destination, expectedFolderIds };
           }
         }
-        if (op.action === "message_delete") return typeof destination === "object" ? { ...op, destination } : op;
+        if (deleting) return typeof destination === "object" ? { ...op, destination } : op;
         return destination ? { ...op, destination } : op;
       });
     }
@@ -1527,23 +1764,7 @@ export class Writer {
     }
     if (op.action === "message_update" || op.action === "trash_purge") {
       const permission = op.action === "trash_purge" ? "purge" : op.draft ? "modify" : "state";
-      const labels = op.action === "message_update" && account.provider === "gmail" ? op.labels : undefined;
-      if (rule(permission) || labels && rule("read")) return ctx.mail(account, async provider => {
-        const source = preview?.source ?? await provider.message(op.message, { format: "metadata" });
-        const folders = ctx.folderIds(account, source, rule(permission)?.some(item => item.mode === "except"));
-        ctx.requireFolders(await ctx.resolvedFolderRule(account, permission, provider, folders), folders);
-        if (labels && rule("read")) {
-          const before = ctx.folderIds(account, source, true);
-          const ids = (refs?: Ref<"tag">[]) => refs?.map(ref => ctx.refs.id(account.id, "folder", ...ref.parts)) ?? [];
-          const remove = labels.replace ? ids((source.label_ids ?? []).map(id => ctx.parse(id, "tag", account.id))
-            .filter(ref => !["INBOX", "DRAFT", "SENT", "TRASH", "SPAM", "STARRED", "UNREAD", "IMPORTANT", "CHAT"].includes(ref.parts[0])))
-            : ids(labels.remove);
-          const next = ctx.folderIds(account, { folder_ids: [...source.folder_ids.filter(id => !remove.includes(id)), ...ids(labels.replace ?? labels.add)] }, true);
-          const readRule = await ctx.messageReadRules(account, provider, [before, next]);
-          if (!allowsFolders(readRule, before) && allowsFolders(readRule, next)) ctx.folderDenied();
-        }
-        return account.provider === "imap" ? op : { ...op, expectedFolderIds: source.folder_ids };
-      });
+      return this.authorizeMessageChange(account, op, permission, preview?.source);
     }
     if ((op.action === "message_reply" || op.action === "message_forward") && rule("read")) {
       await ctx.mail(account, provider => ctx.checkMessage(account, provider, op.message, "read", {
@@ -1569,10 +1790,36 @@ export class Writer {
     return op;
   }
 
+  private async authorizeMessageChange(account: AccountRecord, op: Extract<MailMutation, { action: "message_update" | "trash_purge" }>,
+    permission: "state" | "modify" | "purge", preview?: PreviewSource): Promise<MailMutation> {
+    const ctx = this.context;
+    const rules = ctx.folderRules(account, permission);
+    const labels = op.action === "message_update" && account.provider === "gmail" ? op.labels : undefined;
+    const checkLabels = labels && ctx.folderRules(account, "read").length;
+    if (!rules.length && !checkLabels) return op;
+    return ctx.mail(account, async provider => {
+      const source = preview ?? await provider.message(op.message, { format: "metadata" });
+      const folders = ctx.folderIds(account, source, rules.some(item => item.mode === "except"));
+      ctx.requireFolders(await ctx.resolvedFolderRule(account, permission, provider, folders), folders);
+      if (labels && checkLabels) {
+        const before = ctx.folderIds(account, source, true);
+        const ids = (refs?: Ref<"tag">[]) => refs?.map(ref => ctx.refs.id(account.id, "folder", ...ref.parts)) ?? [];
+        const remove = labels.replace ? ids((source.label_ids ?? []).map(id => ctx.parse(id, "tag", account.id))
+          .filter(ref => !["INBOX", "DRAFT", "SENT", "TRASH", "SPAM", "STARRED", "UNREAD", "IMPORTANT", "CHAT"].includes(ref.parts[0])))
+          : ids(labels.remove);
+        const next = ctx.folderIds(account, { folder_ids: [...source.folder_ids.filter(id => !remove.includes(id)), ...ids(labels.replace ?? labels.add)] }, true);
+        const readRule = await ctx.messageReadRules(account, provider, [before, next]);
+        if (!allowsFolders(readRule, before) && allowsFolders(readRule, next)) ctx.folderDenied();
+      }
+      return account.provider === "imap" ? op : { ...op, expectedFolderIds: source.folder_ids };
+    });
+  }
+
   private async checkBlindMove(account: AccountRecord, provider: MailProvider, source: PreviewSource, target: Destination, sources: string[]) {
     const ctx = this.context;
     let destination: Ref<"folder">;
     if (typeof target !== "string") destination = target;
+    else if (account.provider === "imap" && target === "inbox") destination = { kind: "folder", account: account.id, parts: ["INBOX"] };
     else {
       if (provider.folderIdForRole) destination = ctx.parse(await provider.folderIdForRole(target), "folder", account.id);
       else {

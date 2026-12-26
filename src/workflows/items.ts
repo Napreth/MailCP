@@ -1,13 +1,13 @@
 import { DispatchCancelled, DispatchCheckUnavailable, MailcpError, SyncWriteDeferred, publicError } from "../domain/errors.ts";
 import { CredentialRefreshDeferred } from "../credentials/credentials.ts";
-import { PartialMutation, type MailFlags, type MutationResult } from "../domain/provider.ts";
+import { PartialMutation, type MutationResult } from "../domain/provider.ts";
 import { Accounts, MailboxRateLimit } from "../storage/accounts.ts";
 import { copyRecorded, itemCounters, recountItems, retryableItemErrors, terminal, type JobItem, type JobRow } from "../storage/jobs.ts";
 import { OutlookCooldown, outlookCooldownTable } from "../storage/outlook.ts";
 import { forwardMimeLifetime } from "../storage/resources.ts";
 import type { Context } from "../services/context.ts";
 import { MailboxMovePartial } from "../services/mailbox-move.ts";
-import { isDirectoryChange, requireOperation, requirePermissionRevision, Writer, type Plan, type Target } from "../services/write.ts";
+import { hasItemPlan, isDirectoryChange, needsFlagFolderCheck, requireAccountVersion, requireOperation, requirePermissionRevision, transfersMailbox, Writer, type FlagOperation, type Plan, type Target } from "../services/write.ts";
 
 interface ItemResult {
   status: Exclude<JobItem["status"], "running">;
@@ -83,19 +83,25 @@ function countItem(db: D1Database, id: string, status: typeof itemCounters[numbe
   return db.prepare(`UPDATE jobs SET ${status}=${status}+changes(),updated_at=? WHERE id=? AND changes()>0`).bind(Date.now(), id);
 }
 
+async function currentTarget(ctx: Context, plan: Plan, item: JobItem, crossesMailboxes = false) {
+  // Cross-mailbox dispatch checks the current grant and both account versions before either mutation.
+  const fresh = crossesMailboxes ? ctx : await ctx.refresh();
+  requirePermissionRevision(plan, fresh.access.permissionRevision);
+  const account = await requireOperation(fresh, item.account_id, plan.operation, item.input_index);
+  if (hasItemPlan(plan.operation)) requireAccountVersion(plan, account, item.account_id);
+  return { fresh, account };
+}
+
 async function applyItem(ctx: Context, row: JobRow, plan: Plan, item: JobItem, preview = false): Promise<ItemResult> {
   const entry: Target = {
     index: item.input_index, ordinal: item.ordinal, accountId: item.account_id,
     authVersion: plan.accountVersions[item.account_id], ref: item.target_ref ?? undefined,
   };
-  const crossesMailboxes = plan.moveDestination && plan.moveDestination.accountId !== item.account_id;
+  const crossesMailboxes = transfersMailbox(plan, item.account_id);
   let copy: MutationResult | undefined;
   try {
     if (crossesMailboxes && item.result_json) copy = JSON.parse(item.result_json) as MutationResult;
-    // Cross-mailbox dispatch checks the current grant and both account versions before either mutation.
-    const fresh = crossesMailboxes ? ctx : await ctx.refresh();
-    requirePermissionRevision(plan, fresh.access.permissionRevision);
-    const account = await requireOperation(fresh, item.account_id, plan.operation, entry.index);
+    const { fresh, account } = await currentTarget(ctx, plan, item, crossesMailboxes);
     if (!await activeTarget(ctx, plan, item)) {
       if (copy) throw new MailboxMovePartial(copy);
       return { status: "skipped", code: "STALE_REFERENCE" };
@@ -157,7 +163,7 @@ async function claim(ctx: Context, row: JobRow, ordinals: number[], required?: n
   return results;
 }
 
-async function flagBatch(ctx: Context, row: JobRow, plan: Plan, accountId: string, items: JobItem[], flags: MailFlags) {
+async function flagBatch(ctx: Context, row: JobRow, plan: Plan, items: JobItem[], operation: FlagOperation) {
   let retryAt: number | undefined;
   const record = (item: JobItem, change: ItemResult) => {
     if (change.retryAt !== undefined) retryAt = Math.max(retryAt ?? 0, change.retryAt);
@@ -171,11 +177,8 @@ async function flagBatch(ctx: Context, row: JobRow, plan: Plan, accountId: strin
   if (!pending.length) return;
   let results: (MutationResult | MailcpError)[];
   try {
-    const fresh = await ctx.refresh();
-    requirePermissionRevision(plan, fresh.access.permissionRevision);
-    const account = await requireOperation(fresh, accountId, plan.operation, pending[0].input_index);
-    if (account.auth_version !== plan.accountVersions[accountId]) throw new MailcpError("PERMISSION_DENIED", "The account authorization changed.");
-    if (fresh.folderRules(account, "state").length) {
+    const { fresh, account } = await currentTarget(ctx, plan, pending[0]);
+    if (needsFlagFolderCheck(fresh, account, operation)) {
       for (const item of pending) await record(item, await applyItem(ctx, row, plan, item));
       return retryAt;
     }
@@ -184,8 +187,8 @@ async function flagBatch(ctx: Context, row: JobRow, plan: Plan, accountId: strin
       for (const item of pending) await saveItem(ctx, row, plan, item, { status: "skipped" });
       return;
     }
-    const refs = pending.map(item => fresh.parse(item.target_ref!, "message", accountId));
-    results = await fresh.mail(account, adapter => adapter.setFlags(refs, flags), true);
+    const refs = pending.map(item => fresh.parse(item.target_ref!, "message", account.id));
+    results = await fresh.mail(account, adapter => adapter.setFlags(refs, operation.args.set), true);
   } catch (error) {
     for (const item of pending) await record(item, failedItem(ctx, item, error));
     return retryAt;
@@ -241,9 +244,7 @@ export async function runItems(ctx: Context, row: JobRow, plan: Plan, limit = 1,
   }
   if (current !== "running") return { done: true };
   const operation = plan.operation;
-  const flags = !preview && operation.tool === "message_update" && !operation.args.labels && !operation.args.categories && !operation.args.content
-    ? operation.args.set : undefined;
-  const batchFlags = ctx.workflow && flags;
+  const batchFlags = ctx.workflow && !preview && operation.flagPlan ? operation : undefined;
   const mailbox = ctx.workflow ? await nextMailbox(db, row, plan, preview) : null;
   const wait = (mailbox?.ready_at ?? 0) - Date.now();
   if (wait > 0) return { done: false, wait };
@@ -251,7 +252,7 @@ export async function runItems(ctx: Context, row: JobRow, plan: Plan, limit = 1,
   const readyItems = mailbox && batchFlags
     ? db.prepare(`SELECT ordinal,account_id FROM job_items WHERE job_id=? AND account_id=? AND status='pending'
         AND (next_retry_at IS NULL OR next_retry_at<=?) ORDER BY next_retry_at,ordinal LIMIT ?`)
-      .bind(row.id, mailbox.account_id, Date.now(), account && !ctx.folderRules(account, "state").length ? 8 : 1)
+      .bind(row.id, mailbox.account_id, Date.now(), account && !needsFlagFolderCheck(ctx, account, batchFlags) ? 8 : 1)
     : mailbox ? db.prepare(`SELECT MIN(ordinal) AS ordinal,?2 AS account_id FROM (
         SELECT MIN(ordinal) AS ordinal FROM job_items WHERE job_id=?1 AND account_id=?2 AND status='pending' AND next_retry_at IS NULL
         UNION ALL
@@ -273,7 +274,7 @@ export async function runItems(ctx: Context, row: JobRow, plan: Plan, limit = 1,
     const required = dependencies?.length ? dependencies : undefined;
     const claimed = await claim(ctx, row, ordinals, required);
     if (!claimed.length) break;
-    if (flags && claimed.length > 1) deferredUntil = await flagBatch(ctx, row, plan, claimed[0].account_id, claimed, flags);
+    if (batchFlags && claimed.length > 1) deferredUntil = await flagBatch(ctx, row, plan, claimed, batchFlags);
     else {
       const item = claimed[0];
       const change: ItemResult = required && item.completed_dependencies !== required.length

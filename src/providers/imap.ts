@@ -13,7 +13,7 @@ import {
   type Destination, type Draft, type DraftAttachmentSource, type DraftSenderName, type DirectoryChange, type FolderDirectory, type FolderQuery, type FolderRelocation,
   type MailFlags, type MailImport, type MailMutation, type MailProvider, type MailQuery, type MailRead, type ProviderContext,
   type ImapTagCatalog, type ImapTagFolder, type ImapTagPage, type ImapTagSources, type MutationResult,
-  type TagQuery, PartialMutation, UnselectableFolderError, catalogPage, native, readConversationSource, relatedSource,
+  type TagQuery, PartialMutation, UnselectableFolderError, catalogPage, imapSearchVersion, native, readConversationSource, relatedSource,
 } from "../domain/provider.ts";
 import { MailcpError, invalid, missing, preparationFailure, unsupported, unsupportedFilter, upstreamError } from "../domain/errors.ts";
 import { mailServer, publicDestination } from "../security/hosts.ts";
@@ -32,6 +32,13 @@ const summary = { uid: true, envelope: true, internalDate: true, flags: true, si
 const validKeyword = /^[A-Za-z0-9_$.-]{1,64}$/;
 type ImapCredential = Credential & { kind: "imap" };
 type ImapFolder = ListResponse & { role: FolderRole; roles: readonly FolderRole[]; unlistedChildren?: boolean };
+
+async function searchUids(client: ImapFlow, criteria: SearchObject) {
+  const found = await client.search(criteria, uid);
+  // A refused SEARCH returns false, a lost mailbox returns undefined. Only [] is a successful miss.
+  if (!Array.isArray(found)) throw new MailcpError("UPSTREAM_UNAVAILABLE", "The IMAP server did not complete SEARCH.");
+  return found;
+}
 
 function requireRestoreFolder(folder: ImapFolder | undefined) {
   if (folder && !exists(folder)) missing();
@@ -607,19 +614,23 @@ export class Imap implements MailProvider {
     requireMessageQuery("imap", query);
     const filter = query.filter;
     return this.use(async client => {
-      const search: SearchObject = {
-        from: filter.from?.length === 1 ? filter.from[0] : undefined,
-        to: filter.to?.length === 1 ? filter.to[0] : undefined, cc: filter.cc?.length === 1 ? filter.cc[0] : undefined,
-        subject: filter.subject, text: filter.query, seen: filter.is_read, flagged: filter.is_flagged ?? filter.is_starred,
-        draft: filter.is_draft, answered: filter.is_answered,
-        since: filter.after ? new Date(Date.parse(filter.after) - 86_400_000) : undefined,
-        before: filter.before ? new Date(Date.parse(filter.before) + 86_400_000) : undefined,
-      };
+      const search: SearchObject = {};
+      // ImapFlow compiles a present boolean key with value undefined as UN<flag>.
+      const flagged = filter.is_flagged ?? filter.is_starred;
+      if (filter.is_read !== undefined) search.seen = filter.is_read;
+      if (flagged !== undefined) search.flagged = flagged;
+      if (filter.is_draft !== undefined) search.draft = filter.is_draft;
+      if (filter.is_answered !== undefined) search.answered = filter.is_answered;
+      if (filter.subject !== undefined) search.subject = filter.subject;
+      if (filter.query !== undefined) search.text = filter.query;
+      if (filter.after) search.since = new Date(Date.parse(filter.after) - 86_400_000);
+      if (filter.before) search.before = new Date(Date.parse(filter.before) + 86_400_000);
       const and: SearchObject[] = [];
       if (query.content) and.push({ or: [{ subject: query.content }, { body: query.content }] });
       for (const field of ["from", "to", "cc"] as const) {
         const values = filter[field];
-        if (values && values.length > 1) and.push({ or: values.map(value => ({ [field]: value })) });
+        if (values?.length === 1) search[field] = values[0];
+        else if (values?.length) and.push({ or: values.map(value => ({ [field]: value })) });
       }
       for (const label of query.labels ?? []) {
         if (!validKeyword.test(native(label))) invalid("Invalid IMAP keyword.");
@@ -667,12 +678,14 @@ export class Imap implements MailProvider {
       }
       if (and.length === 1) Object.assign(search, and[0]);
       else if (and.length) search.not = { or: and.map(condition => ({ not: condition })) };
-      const boundary = query.cursor ? JSON.parse(query.cursor) as { version: string; high: number } : { version: String(box.uidValidity), high: box.uidNext - 1 };
+      const boundary = query.cursor ? JSON.parse(query.cursor) as { version: string; high: number; search: number }
+        : { version: String(box.uidValidity), high: box.uidNext - 1, search: imapSearchVersion };
+      if (boundary.search !== imapSearchVersion) throw new MailcpError("CURSOR_EXPIRED", "Start the IMAP query again.");
       if (boundary.version !== String(box.uidValidity)) throw new MailcpError("STALE_REFERENCE", "The mailbox UIDVALIDITY changed.");
       if (!box.exists || boundary.high < 1) return { items: [] };
       const low = Math.max(1, boundary.high - 499);
-      const found = await client.search({ ...search, uid: `${low}:${boundary.high}` }, uid);
-      const matching = (found || []).sort((a, b) => b - a);
+      const found = await searchUids(client, { ...search, uid: `${low}:${boundary.high}` });
+      const matching = found.sort((a, b) => b - a);
       const window = matching.slice(0, query.limit);
       const records = window.length ? await client.fetchAll(window, { ...summary, bodyStructure: filter.has_attachments !== undefined }, uid) : [];
       const output = records.sort((a, b) => b.uid - a.uid).map(item => this.mapMessage(box, item)).filter(item => {
@@ -682,7 +695,7 @@ export class Imap implements MailProvider {
           && (!replyId || item.in_reply_to?.split(/\s+/).includes(replyId));
       });
       const high = matching.length > window.length ? window[window.length - 1] - 1 : low - 1;
-      return { items: output, cursor: high > 0 ? JSON.stringify({ version: boundary.version, high }) : undefined,
+      return { items: output, cursor: high > 0 ? JSON.stringify({ ...boundary, high }) : undefined,
         warnings: [{ code: "NATIVE_ORDER", message: "IMAP results are ordered by descending mailbox UID." }] };
     });
   }
@@ -1066,8 +1079,8 @@ export class Imap implements MailProvider {
           // Some submission servers already file the message. EXAMINE/SEARCH
           // may be denied even when APPEND is permitted.
           await client.mailboxOpen(path, { readOnly: true });
-          const found = await client.search({ deleted: false, header: { "Message-ID": sent.messageId } }, uid);
-          if (found && found.length) return { saved: true, warnings };
+          const found = await searchUids(client, { deleted: false, header: { "Message-ID": sent.messageId } });
+          if (found.length) return { saved: true, warnings };
         } catch { /* Try APPEND on the same connection. */ }
       }
       // Stream transport keeps Bcc for the sender's copy. The SMTP transport omits it.

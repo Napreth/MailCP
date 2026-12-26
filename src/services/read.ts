@@ -5,7 +5,7 @@ import { defaultReadFormats, defaultReadLimits, type Input, type MessageFilter, 
 import { isAggregateView, type Attachment, type Folder, type FolderRole, type Message, type Page, type Warning } from "../domain/model.ts";
 import {
   ConversationSourceError, type Destination, type MailQuery, type ProviderPage, UnselectableFolderError,
-  catalogBoundary, catalogOffset, freshDirectory, native,
+  catalogBoundary, catalogOffset, freshDirectory, imapSearchVersion, native,
 } from "../domain/provider.ts";
 import { cursorIndex, expiredCursor, type Ref, type RefKind } from "../domain/references.ts";
 import { allowsFolders, type Scope } from "../domain/scopes.ts";
@@ -29,6 +29,8 @@ type SourcePage<T> = ProviderPage<T> & {
 type PageParams = { cursor?: string; limit?: number };
 type MailPageParams = PageParams & { filter?: MessageFilter; sort?: Input<"message_list">["sort"] };
 type MailSearchParams = Input<"message_search">;
+type MailInput = MailPageParams | MailSearchParams;
+export type MailSources = Awaited<ReturnType<Reader["mailSources"]>>;
 const nonempty = z.string().min(1);
 const digest = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const listedPosition = z.strictObject({ source: cursorIndex, upstream: nonempty.optional(), boundary: nonempty.optional() });
@@ -56,6 +58,11 @@ type Position = z.infer<typeof listedPosition> & Partial<z.infer<typeof mailPosi
 function pagePosition(tool: string) {
   if (tool === "attachment_list") return attachmentPosition;
   return tool === "message_search" || tool === "message_list" ? mailPosition : listedPosition;
+}
+
+function imapSearchBinding(tool: string, accounts: readonly AccountRecord[]) {
+  return (tool === "message_list" || tool === "message_search") && accounts.some(a => a.provider === "imap")
+    ? imapSearchVersion : undefined;
 }
 
 interface PageCursor {
@@ -184,7 +191,7 @@ export class Reader {
   private mailboxSources(tool: string, input: PageParams, accounts: readonly AccountRecord[]): MailboxSources {
     const ctx = this.context;
     const { cursor, ...query } = input;
-    const binding = ctx.binding(tool, { query, accounts: accounts.map(account => account.id) });
+    const binding = ctx.binding(tool, { query, accounts: accounts.map(account => account.id), imapSearch: imapSearchBinding(tool, accounts) });
     const position = ctx.refs.position(cursor, binding, pagePosition(tool).extend({ anchor: mailboxAnchor }));
     return { accounts, failures: new Map(), binding, position };
   }
@@ -192,7 +199,9 @@ export class Reader {
   private pageCursor(tool: string, input: MailPageParams, sources: Source<unknown>[]): PageCursor {
     const { cursor, ...query } = input;
     const ctx = this.context;
-    const binding = ctx.binding(tool, { query, sources: sources.map(source => [source.account.id, source.value]) }, sources.map(source => source.account));
+    const accounts = sources.map(source => source.account);
+    const binding = ctx.binding(tool, { query, sources: sources.map(source => [source.account.id, source.value]),
+      imapSearch: imapSearchBinding(tool, accounts) }, accounts);
     const position = ctx.refs.position<Position>(cursor, binding, pagePosition(tool));
     if (position) {
       const source = sources[position.source];
@@ -386,9 +395,22 @@ export class Reader {
     return { accountIds, folderRefs, folderRoles, labels, categories, thread, related, query };
   }
 
-  async mailSources(input: MailPageParams | MailSearchParams, scope: Scope, allowMailboxFailures: boolean,
-    checkedAccounts?: readonly AccountRecord[]) {
-    const filters = this.messageFilter(input.filter ?? {});
+  private mailQuery(input: MailInput, scope: Scope, interactive: boolean) {
+    const content = "query" in input ? input.query : undefined;
+    const search = content !== undefined;
+    return {
+      input, scope, content, sort: "sort" in input ? input.sort : undefined,
+      tool: search ? "message_search" : "message_list",
+      filters: this.messageFilter(input.filter ?? {}),
+      buildingSelection: !interactive,
+      wide: search || (!interactive && scope !== "trash.purge"),
+      allowMailboxFailures: interactive && (search || scope === "mail.read"),
+    } as const;
+  }
+
+  async mailSources(input: MailInput, scope: Scope, interactive: boolean, checkedAccounts?: readonly AccountRecord[]) {
+    const request = this.mailQuery(input, scope, interactive);
+    const { filters, allowMailboxFailures } = request;
     const { accountIds, folderRefs, folderRoles } = filters;
     const accounts = checkedAccounts
       ? checkedAccounts.filter(account => !accountIds || accountIds.includes(account.id))
@@ -402,7 +424,7 @@ export class Reader {
     const checkQuery = (account: AccountRecord, sort?: MailQuery["sort"]) =>
       requireMessageQuery(account.provider, { filter: query, thread, related, sort,
         labels: labels.filter(ref => ref.account === account.id), categories: categories.filter(ref => ref.account === account.id),
-        content: "query" in input ? input.query : undefined });
+        content: request.content });
     // Provider support must stay stable across approval and pagination, even
     // when a mailbox needs to reconnect. Check availability separately in mailPage.
     for (const account of accounts) {
@@ -420,15 +442,15 @@ export class Reader {
         excluded.set(account.id, error);
       }
     }
-    if ("sort" in input && input.sort) {
+    if (request.sort) {
       // Count the sources of the unsorted query. Sorting cannot itself remove a mailbox.
       const sources = uniqueMessageSources(accounts.filter(account => !excluded.has(account.id))
         .flatMap(account => fixedMessageSources(account, folderRefs, folderRoles, null, allowMailboxFailures)));
       if (sources.length > 1) invalid("Explicit sort is available on a single account and folder source.");
       const account = sources[0]?.account;
-      if (account) checkQuery(account, input.sort);
+      if (account) checkQuery(account, request.sort);
     }
-    return { accounts, filters, excluded };
+    return { accounts, request, excluded };
   }
 
   private messageMailboxes(tool: string, input: MailPageParams, accounts: readonly AccountRecord[], isolateFailures: boolean, discoverFolders: boolean) {
@@ -443,8 +465,8 @@ export class Reader {
     return mailboxes;
   }
 
-  private mailCursor(tool: string, input: MailPageParams, accounts: readonly AccountRecord[],
-    { folderRefs, folderRoles, thread, related }: ReturnType<Reader["messageFilter"]>, wide: boolean, isolateFailures: boolean) {
+  private mailCursor(request: ReturnType<Reader["mailQuery"]>, accounts: readonly AccountRecord[]) {
+    const { tool, input, wide, allowMailboxFailures: isolateFailures, filters: { folderRefs, folderRoles, thread, related } } = request;
     const discoverFolders = wide && !folderRefs.length && !folderRoles?.length;
     const mailboxes = this.messageMailboxes(tool, input, accounts, isolateFailures, discoverFolders);
     const sourcesFor = (account: AccountRecord, skipped?: Warning[]) =>
@@ -455,28 +477,33 @@ export class Reader {
     // identifies which accounts have already been exhausted.
     const anchor = mailboxes?.position?.anchor;
     const remaining = anchor ? accounts.slice(accounts.findIndex(account => account.id === anchor.account)) : accounts;
-    return { mailboxes, initial, sourcesFor, discoverFolders, remaining };
+    return { mailboxes, initial, sourcesFor, discoverFolders, remaining, mailPage: (mailboxes ?? initial)?.position?.page };
   }
 
-  validateMailCursor(input: MailPageParams | MailSearchParams, accounts: readonly AccountRecord[]) {
-    const search = "query" in input;
-    const { remaining, mailboxes, initial } = this.mailCursor(search ? "message_search" : "message_list", input, accounts,
-      this.messageFilter(input.filter ?? {}), search, true);
-    return { remaining, mailPage: (mailboxes ?? initial)?.position?.page };
+  // Historical results validate their own continuation against the current scope.
+  validateMailCursor(input: MailInput, accounts: readonly AccountRecord[]) {
+    const { remaining, mailPage } = this.mailCursor(this.mailQuery(input, "mail.read", true), accounts);
+    return { remaining, mailPage };
   }
 
-  async mailPage(input: MailPageParams | MailSearchParams, buildingSelection = false, scope: Scope = "mail.read", checkedAccounts?: readonly AccountRecord[]) {
+  async mailPage(input: MailInput, buildingSelection = false, scope: Scope = "mail.read", checkedAccounts?: readonly AccountRecord[]) {
+    const sources = await this.mailSources(input, scope, !buildingSelection, checkedAccounts);
+    return this.prepareMailPage(sources).read();
+  }
+
+  // Request-local only. Credentials and remote folder discovery start at read().
+  prepareMailPage(sources: MailSources) {
+    const cursor = this.mailCursor(sources.request, sources.accounts);
+    return { remaining: cursor.remaining, mailPage: cursor.mailPage, read: () => this.readMailPage(sources, cursor) };
+  }
+
+  private async readMailPage({ request, excluded }: MailSources, cursor: ReturnType<Reader["mailCursor"]>) {
     const ctx = this.context;
-    const content = "query" in input ? input.query : undefined;
-    const sort = "sort" in input ? input.sort : undefined;
-    const wide = buildingSelection && scope !== "trash.purge" || content !== undefined;
-    const allowMailboxFailures = content !== undefined || (!buildingSelection && scope === "mail.read");
-    const { accounts: relevant, filters, excluded } = await this.mailSources(input, scope, allowMailboxFailures, checkedAccounts);
+    const { tool, input, scope, content, sort, buildingSelection, allowMailboxFailures, filters } = request;
     const { labels, categories, thread, related, query } = filters;
     const sources: Source<Destination | null>[] = [];
     const initialWarnings: Warning[] = [];
-    const tool = content === undefined ? "message_list" : "message_search";
-    const { mailboxes, initial, sourcesFor, discoverFolders, remaining } = this.mailCursor(tool, input, relevant, filters, wide, allowMailboxFailures);
+    const { mailboxes, initial, sourcesFor, discoverFolders, remaining } = cursor;
     const continuingSource = mailboxes?.position?.anchor?.key !== undefined;
     // Keep the full account list in the cursor. Only prepare credentials for
     // mailboxes that have a potential source after the local checks.

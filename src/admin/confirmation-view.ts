@@ -1,14 +1,14 @@
 import { defaultReadFormats, defaultReadLimits, defaultSelectionTtl, type Input, type MessageFilter } from "../domain/input.ts";
 import { displayAddress, type AccountRecord } from "../domain/account.ts";
 import type { FolderRole, Message } from "../domain/model.ts";
-import type { RefKind } from "../domain/references.ts";
+import type { MailProvider } from "../domain/provider.ts";
+import type { Ref, RefKind } from "../domain/references.ts";
 import { allowsFolders } from "../domain/scopes.ts";
 import { shorten } from "../domain/text.ts";
 import { fileDigest, loadUpload } from "../storage/resources.ts";
 import { mimeInput, mimeReview } from "../services/mime-input.ts";
 import type { Context } from "../services/context.ts";
-import type { Effect, Operation } from "../services/write.ts";
-import { gmailImplicitRemovals } from "../providers/gmail.ts";
+import { explicitMessageIds, reviewedFlags, reviewedMove, transferDestination, type Effect, type Operation } from "../services/write.ts";
 import type { ApprovalReview } from "../storage/jobs.ts";
 import { approvalHtml, cleanHtml, maxBinary, reviewBody } from "../providers/mime.ts";
 
@@ -16,7 +16,7 @@ export type ReviewDetail = "draft" | "send" | "insert" | "metadata" | "text" | "
   | "firstPage" | "continuation" | "defaultOrder" | "receivedAt" | "sentAt" | "asc" | "desc"
   | "headers" | "attachmentMetadata" | "noQuotes" | "markRead" | "markUnread" | "star" | "unstar" | "flag" | "unflag"
   | "low" | "normal" | "high" | "clearAttachments" | "replaceAttachments" | "clearLabels" | "clearCategories"
-  | "clear" | "clearBody" | "clearSubject" | "replaceBody" | "replaceReceived" | "root" | "moveWithinMailbox" | "moveAcrossMailboxes";
+  | "clear" | "clearBody" | "clearSubject" | "replaceBody" | "replaceReceived" | "root" | "moveWithinMailbox" | "moveWithinImap" | "moveAcrossMailboxes";
 export type ReviewValue = string | { role: FolderRole } | { checked: boolean } | { relation: NonNullable<MessageFilter["relation"]> }
   | { detail: ReviewDetail } | { file: string; name?: string };
 export type ReviewField = { label: "account" | "from" | "senderHeader" | "to" | "cc" | "bcc" | "replyTo" | "query" | "subject" | "folder" | "destination" | "before" | "after"
@@ -291,27 +291,47 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
     await ctx.prepareSearchCredentials(accounts.filter(account => selected.has(account.id)), 32, 40);
   }
 
+  // Grouping, ownership and display share the signed references for this view.
+  const folderRefs = new Map<string, Ref<"folder">>();
+  function folderRef(id: string) {
+    let ref = folderRefs.get(id);
+    if (!ref) {
+      ref = ctx.refs.parse(id, "folder");
+      folderRefs.set(id, ref);
+    }
+    return ref;
+  }
+
   async function folderPaths(ids: string[]) {
-    const folders = [...new Set(ids)].map(id => ctx.refs.parse(id, "folder"));
-    const groups = Map.groupBy(folders, ref => ref.account);
     const names = new Map<string, string>();
-    for (const [accountId, refs] of groups) {
+    const groups = Map.groupBy(new Set(ids), id => {
+      const ref = folderRef(id);
+      names.set(id, ref.parts.join(" / "));
+      return ref.account;
+    });
+    for (const [accountId, group] of groups) {
       accountIds.add(accountId);
       try {
         const account = directoryAccounts.get(accountId) ?? await ctx.require(accountId, ["folder.read"], false);
         addressesByAccount.set(accountId, account.address);
         if (account.status !== "active") continue;
-        const paths = await ctx.mail(account, provider => provider.folderPaths(refs));
-        for (const [id, name] of paths) names.set(id, name);
+        async function resolvePaths(directory: Pick<MailProvider, "folderPaths">) {
+          const paths = await directory.folderPaths(group.map(folderRef));
+          for (const id of group) {
+            const path = paths.get(id);
+            if (path) names.set(id, path);
+          }
+        }
+        await ctx.mail(account, resolvePaths);
       } catch { /* identifiers remain available if the provider cannot resolve names */ }
     }
-    return (id: string) => names.get(id) || refLabel(id, "folder");
+    return (id: string) => names.get(id);
   }
 
   async function showFolders(items: FolderItem[]) {
     const visible = visibleItems(items);
     const path = await folderPaths(visible.flatMap(item => [item.folder_id, item.parent_id].filter((id): id is string => !!id)));
-    const owner = (item: FolderItem) => item.account_id ?? ctx.refs.parse(item.folder_id, "folder").account;
+    const owner = (item: FolderItem) => item.account_id ?? folderRef(item.folder_id).account;
     const multiple = new Set(items.map(owner)).size > 1;
     for (const item of visible) {
       const id = owner(item);
@@ -335,7 +355,7 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       ["categories", "tag", filter.category_ids], ["excluded", "message", excluded],
     ] as const) {
       for (const id of ids ?? []) {
-        const { account } = ctx.refs.parse(id, kind);
+        const { account } = kind === "folder" ? folderRef(id) : ctx.refs.parse(id, kind);
         if (scope && !scope.has(account)) continue;
         const group = groups.get(account) ?? { folders: [], labels: [], categories: [], excluded: [] };
         group[key].push(id);
@@ -483,8 +503,7 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
   }
 
   let perItemActions: ("draft" | "send" | "insert")[] | undefined;
-  const moveTarget = operation?.tool === "message_move" && "folder_id" in operation.args.destination
-    ? ctx.refs.parse(operation.args.destination.folder_id, "folder") : undefined;
+  const move = operation?.tool === "message_move" ? await reviewedMove(ctx, operation) : undefined;
   if (operation) {
     const { args } = operation;
     if (operation.tool === "message_create" || operation.tool === "message_reply" || operation.tool === "message_forward") {
@@ -498,31 +517,21 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       await selectorView(args.selector);
     }
     if ("selector" in args && args.selector.type === "selection") add(fields, "selection", args.selector.selection_id);
-    if ("selector" in args && args.selector.type === "ids") targetRefs = visibleItems([...new Set(args.selector.message_ids)]);
-    const destination = "destination" in args ? args.destination : undefined;
-    const sources = operation.tool === "message_move" ? operation.args.source_folder_ids ?? [] : [];
+    const explicit = explicitMessageIds(operation);
+    if (explicit) targetRefs = visibleItems(explicit);
+    const destination = transferDestination(operation);
+    const sources = move?.sources ?? [];
     const path = await folderPaths(destination && "folder_id" in destination ? [...sources, destination.folder_id] : sources);
-    if (operation.tool === "message_move" && operation.args.source_folder_ids) {
-      const { source_folder_ids: sources, destination } = operation.args;
+    if (move) {
       add(fields, "sourceFolders", ...sources.map(path));
-      const target = "folder_role" in destination ? destination.folder_role : moveTarget;
-      const sourceId = ctx.refs.parse(sources[0], "folder").account;
-      if (typeof target === "string" || target?.account === sourceId) {
-        const account = await ctx.require(sourceId, ["account.read"], false).catch(() => undefined);
-        if (account?.provider === "gmail") {
-          const extra = gmailImplicitRemovals(target).filter(label => !sources.includes(ctx.refs.id(sourceId, "folder", label)));
-          add(fields, "implicitRemovals", ...extra);
-        }
-      }
+      add(fields, "implicitRemovals", ...move.implicit);
     }
     if (destination) {
-      if (moveTarget) add(fields, "destinationMailbox", await accountAddress(moveTarget.account));
+      if (move?.folder) add(fields, "destinationMailbox", await accountAddress(move.folder.account));
       add(fields, "destination", "folder_role" in destination ? { role: destination.folder_role } : path(destination.folder_id));
     } else if (operation.tool === "trash_empty") {
       const { account_ids, folder_ids } = operation.args;
       await filterView({ account_ids, folder_ids, folder_roles: folder_ids ? undefined : ["trash"] });
-    } else if (operation.tool === "message_delete") {
-      add(fields, "destination", { role: "trash" });
     }
     if (operation.tool === "folder_delete") preview.recursive = operation.args.recursive === true;
     if (operation.tool === "message_update") {
@@ -536,14 +545,11 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
         if (changes.replace?.length) add(fields, replace, ...await tagNames(changes.replace));
         if (changes.replace?.length === 0) add(fields, "action", { detail: clear });
       }
-    }
-    if (operation.tool === "message_update" && operation.args.set) {
-      const set = operation.args.set;
-      add(fields, "action",
-        set.is_read === undefined ? undefined : { detail: set.is_read ? "markRead" : "markUnread" },
-        set.is_starred === undefined ? undefined : { detail: set.is_starred ? "star" : "unstar" },
-        set.is_flagged === undefined ? undefined : { detail: set.is_flagged ? "flag" : "unflag" });
-      if (set.importance) add(fields, "importance", { detail: set.importance });
+      const effects = reviewedFlags(operation);
+      if (effects) {
+        add(fields, "action", ...effects.actions.map(detail => ({ detail })));
+        if (effects.importance) add(fields, "importance", { detail: effects.importance });
+      }
     }
     if (operation.tool === "message_update" && operation.args.content) {
       const content = operation.args.content;
@@ -614,7 +620,7 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
     });
     if (paged) {
       for (const item of created) includeStoredMailbox(item.account_id);
-      const selected = new Set(ids.map(id => ctx.refs.parse(id, "folder").account));
+      const selected = new Set(ids.map(id => folderRef(id).account));
       if (selected.size > 1) await prepareDirectories(selected);
     }
     const path = await folderPaths(ids);
@@ -676,8 +682,9 @@ export async function confirmationPreview(ctx: Context, review: ApprovalReview,
       add(detail, "messageKey", ctx.refs.hash("review-message", id).slice(0, 10));
       const message = messages.get(id);
       const source = ctx.refs.parse(id, "message").account;
-      add(detail, moveTarget ? "sourceMailbox" : "account", await accountAddress(source));
-      if (moveTarget) add(detail, "action", { detail: source === moveTarget.account ? "moveWithinMailbox" : "moveAcrossMailboxes" });
+      add(detail, move?.folder ? "sourceMailbox" : "account", await accountAddress(source));
+      const action = move?.action(source);
+      if (action) add(detail, "action", { detail: action });
       const edit = targetBodies?.[index];
       if (edit) bodyChange(detail, edit.body_preview);
       return { title: message && shorten(message.subject ?? "", 250), fields: detail, unavailable: !message,

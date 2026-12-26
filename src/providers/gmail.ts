@@ -129,7 +129,7 @@ export function gmailMoveLabels(destination: Destination, sources?: readonly Ref
   if (!trash && (!from.length || from.some(value => protectedDestinations.has(value) && value !== "@archive"))) {
     invalid("Specify writable source labels for a Gmail move.");
   }
-  return { target, trash, from, implicit: gmailImplicitRemovals(destination) };
+  return { target, trash, from, implicit: gmailImplicitRemovals(destination).filter(label => !from.includes(label)) };
 }
 
 export function requireGmailMoveSource(trash: boolean, from: readonly string[], hasLabel: (label: string) => boolean) {
@@ -931,7 +931,7 @@ export class Gmail implements MailProvider {
       case "message_copy": return unsupported("A Gmail label does not create an independent copy.");
       case "message_move": {
         const id = native(op.message);
-        const { target, trash, from, implicit } = gmailMoveLabels(op.destination, op.sources);
+        const { target, trash, from, implicit } = op.gmailLabels ?? gmailMoveLabels(op.destination, op.sources);
         const current = await this.get(id, "metadata");
         const labels = current.labelIds ?? [];
         this.requireSourceFolders(current, op.expectedFolderIds);

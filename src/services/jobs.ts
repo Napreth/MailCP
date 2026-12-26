@@ -8,17 +8,19 @@ import { gmailTrashLabel, imapFolderLookup, imapNeedsName } from "../providers/f
 import { gmailDraftPageLimit, metadataBatchSize } from "../providers/gmail.ts";
 import { graphBatchSize } from "../providers/graph.ts";
 import { maxBinary } from "../providers/mime.ts";
-import { JobStore, inspectInstance, isActive, jobScopes, requeueJobItems, retryCandidates, type BuildPayload, type ComposePreview, type JobRow, type Reservation } from "../storage/jobs.ts";
+import { JobStore, inspectInstance, isActive, jobScopes, requireCurrentSelection, requeueJobItems, retryCandidates, type BuildPayload, type ComposePreview, type JobRow, type Reservation } from "../storage/jobs.ts";
 import { discardUnregisteredForwardMime, forwardExecutionWindow, jobRetryLifetime, type ForwardResource } from "../storage/resources.ts";
 import { isWholeMailboxQuery, selectionNeedsPreview, Selections, type QuerySelector, type Selection } from "../storage/selections.ts";
 import { Context } from "./context.ts";
 import { Reader } from "./read.ts";
-import { appScopes, editImageBody, folderCopyChecksNewFolders, imapAppendRole, isDirectoryChange, isOutlookForwardSend, messagePreviewPermission, operationSelector, requirePermissionRevision, requireSendingName, requireSmtpVersion, transferRole, Writer, type Operation, type Plan, type Target } from "./write.ts";
+import type { Destination } from "../domain/provider.ts";
+import { appScopes, editImageBody, folderCopyChecksNewFolders, imapAppendRole, isDirectoryChange, isOutlookForwardSend, localMovePreview, messagePreviewPermission, needsFlagFolderCheck, needsMoveFolderCheck, operationSelector, prepareFlags, requireAccountVersion, requirePermissionRevision, requireSendingName, requireSmtpVersion, selectionReadDependency, transferFolders, transferRole, transfersMailbox, Writer, type Operation, type Plan, type Target } from "./write.ts";
 import { mailboxMoveFolder, requireMailboxDestination } from "./mailbox-move.ts";
 import { runItems } from "../workflows/items.ts";
 
 const autoSyncMaximum = 3;
-const freeD1Limit = 50;
+// MailCP's conservative preflight budget, independent of the platform's D1 limit.
+const syncD1Budget = 50;
 const jobRequestQueries = 22;
 const moveItemQueries = { sameMailbox: 8, gmail: 12, imap: 12, outlook: 20 } as const;
 // Claim, refresh grant, check account, reserve quota and persist outcome.
@@ -105,7 +107,7 @@ function changeRequests(ctx: Context, op: MailChange, accounts: AccountRecord[],
       : 1 + Number(needsNames(read)) + Number(account.provider === "outlook" && needsRoles(read));
     if (op.tool === "message_update" || op.tool === "trash_purge") {
       const purge = op.tool === "trash_purge";
-      const rules = ctx.folderRules(account, purge ? "purge" : "state");
+      const rules = ctx.folderRules(account, purge ? "purge" : op.flagPlan?.folder ?? "state");
       // IMAP checks flags and trash membership on the write connection.
       // Folder policy checks precede that connection for each individual item.
       if (account.provider === "imap") {
@@ -116,8 +118,9 @@ function changeRequests(ctx: Context, op: MailChange, accounts: AccountRecord[],
       }
       continue;
     }
-    const move = op.tool === "message_copy" ? [] : ctx.folderRules(account, "move");
-    const write = ctx.folderRules(account, "write");
+    const transfer = transferFolders(op.tool);
+    const move = transfer.source ? ctx.folderRules(account, transfer.source) : [];
+    const write = ctx.folderRules(account, transfer.target);
     const source = [...move, ...read];
     const checkSource = source.length > 0 || op.tool === "message_move" && !!op.args.source_folder_ids?.length;
     // A role-based transfer may include other providers in the same invocation.
@@ -308,49 +311,106 @@ export class Jobs {
       source_removal: moveDestination ? "permanent_delete" : undefined };
   }
 
-  private async checkSelectionPreview(plan: Plan, selection: Selection, accounts: AccountRecord[], after = -1) {
+  private async refreshSelectionSources(plan: Plan) {
+    const readOnly = plan.operation.flagPlan?.readOnly ?? plan.readOnly;
+    if (!readOnly) return;
+    const ids = Object.keys(readOnly);
+    const current = await this.ctx.accounts.byIds(this.ctx.access.userId, ids);
+    if (current.length !== ids.length || current.some(account => account.status !== "active"
+      || selectionReadDependency(this.ctx, account) !== readOnly[account.id])) {
+      throw new MailcpError("PERMISSION_DENIED", "A source account's read permissions changed during the preview.");
+    }
+    // The final conditional write still checks these versions atomically.
+    Object.assign(plan.accountVersions, versions(current));
+  }
+
+  private async checkSelectionPreview(plan: Plan, selection: Selection, accounts: AccountRecord[], dryRun?: boolean,
+    progress?: BuildPayload["moveProgress"], sources?: AccountRecord[]): Promise<BuildPayload["moveProgress"]> {
     const op = plan.operation;
-    if (accounts.length > 1 && transferRole(op)) {
-      // One role can resolve to a different physical destination in every mailbox.
-      // Stable ordering plus the selection revision makes the account offset resumable.
+    const local = localMovePreview(plan);
+    if (progress && progress.revision !== selection.revision) {
+      throw new MailcpError("CONFLICT", "The selection changed during preparation. Submit the operation again.");
+    }
+    // Pre-phase local checkpoints may denote either mailbox offsets or member
+    // ordinals. Recheck the destinations and sources of these unfinished previews.
+    const after = local && !progress?.phase ? -1 : progress?.after ?? -1;
+    const revision = selection.revision;
+    if (local) plan.readOnly = progress?.readOnly;
+    if (local || op.flagPlan) {
+      const dependencies = op.flagPlan ?? plan;
+      if (!dependencies.readOnly && accounts.length < Object.keys(plan.accountVersions).length) {
+        const targets = new Set(accounts.map(account => account.id));
+        const all = sources ?? await this.selections.accounts(selection, "mail.read");
+        dependencies.readOnly = Object.fromEntries(all.filter(account => !targets.has(account.id))
+          .map(account => [account.id, selectionReadDependency(this.ctx, account)]));
+      }
+    }
+    const restricted = accounts.filter(account => op.flagPlan ? needsFlagFolderCheck(this.ctx, account, op)
+      : local && needsMoveFolderCheck(this.ctx, account));
+    const destinations = new Map<string, Destination>();
+    const checkingMembers = local && progress?.phase === "members";
+    const samples = operationSelector(op)?.type === "selection" && accounts.some(account => this.ctx.folderRules(account, "read").length);
+    if (!checkingMembers && (local || accounts.length > 1 && transferRole(op))) {
+      // A role may resolve to a different physical destination in each mailbox.
       const pending = accounts.filter(account => this.writer.needsRolePreview(op, account))
         .sort((a, b) => a.id.localeCompare(b.id));
-      // Reserve three calls per IMAP connection and leave room for the five preview samples.
-      const samples = operationSelector(op)?.type === "selection" && accounts.some(account => this.ctx.folderRules(account, "read").length);
       const limit = this.ctx.workflow ? 4 : samples ? 5 : 15;
       const page = pending.slice(after + 1, after + 1 + limit);
-      if (page.length > 1) await this.ctx.prepareSearchCredentials(page);
+      const meter = page.length > 1 || page.length === 1 && restricted.length > 0;
+      if (meter) await this.ctx.prepareSearchCredentials(page, local ? freeWorkflowSubrequests - 18 : undefined);
       let last = after;
       try {
         for (const account of page) {
-          await this.writer.checkMailboxPreview(op, account);
+          const destination = await this.writer.checkMailboxPreview(op, account);
+          if (destination) destinations.set(account.id, destination);
           last++;
-          // OAuth refreshes and permission lookups can cost more than one directory request.
-          const sampleReserve = samples ? 5 * 6 : 0;
-          if (!this.ctx.hasSearchExternalRoom(sampleReserve + 3)) break;
+          if (!this.ctx.hasSearchExternalRoom((samples ? 5 * 6 : 0) + 3)) break;
         }
       } catch (error) {
         if (last === after || !searchPageLimit(error)) throw error;
       } finally {
-        if (page.length > 1) await this.ctx.finishSearch();
+        if (meter) await this.ctx.finishSearch();
       }
-      if (last + 1 < pending.length) return { after: last, revision: selection.revision };
+      if (last + 1 < pending.length) return local
+        ? { phase: "mailboxes", after: last, revision, readOnly: plan.readOnly } : { after: last, revision };
+      if (!local) return;
+      // After a segmented destination scan, start the sources with a fresh
+      // budget. Small requests can reuse the resolved directories in this step.
+      if (page.length && restricted.length && (after >= 0 || !this.ctx.hasSearchExternalRoom(6))) {
+        return { phase: "members", after: -1, revision, readOnly: plan.readOnly };
+      }
+    }
+    const ordinal = local && !checkingMembers ? -1 : after;
+    if (restricted.length) {
+      // Read only active members of restricted mailboxes. Advance through the
+      // contiguous checked prefix, never through the whole prefetched group.
+      const limit = 100;
+      const members = await this.selections.members(selection.id, ordinal, limit + 1, restricted.map(account => account.id));
+      if (!members.length) return;
+      const targets = members.slice(0, limit).map(({ ordinal, current_ref, account_id }) => ({
+        ordinal, index: 0, accountId: account_id, authVersion: plan.accountVersions[account_id], ref: current_ref!,
+      }));
+      const { checked } = await this.writer.preview(op, targets, selection.member_count, undefined,
+        { deferFolderCopyChecks: false, reviewForward: false, checkedDestinations: local ? destinations : undefined });
+      // A saved dry run may still need five separate read checks for its samples.
+      if (checked < members.length || dryRun && samples && (!this.ctx.hasSearchExternalRoom(5 * 6) || (this.ctx.searchUsage?.d1 ?? 0) > 12)) {
+        const end = targets[checked - 1].ordinal;
+        return local ? { phase: "members", after: end, revision, readOnly: plan.readOnly } : { after: end, revision };
+      }
       return;
     }
-    // Cross-mailbox targets were checked once by mailboxMoveFolder, never against source write rules.
-    if (!plan.moveDestination) for (const account of accounts) await this.writer.checkMailboxPreview(op, account);
+    if (op.flagPlan) return;
+    if (!local && !plan.moveDestination) for (const account of accounts) await this.writer.checkMailboxPreview(op, account);
     if (op.tool !== "message_move" || !op.args.source_folder_ids?.length || !accounts.length) return;
-    // submissionAccounts checked that each explicit source belongs to every
-    // matched mailbox, so there is exactly one possible source account.
-    const account = accounts[0];
-    // Bound local parsing and leave room to renew a token and replay a page.
-    // Inactive members must not shift the ordinal of the next page.
+    // Explicit source IDs already bind every match to one account. Keep the
+    // larger membership-only batches and IMAP's signed source path check.
     const limit = Math.min(graphBatchSize, metadataBatchSize) * 20;
-    const members = await this.selections.members(selection.id, after, limit + 1);
+    const members = await this.selections.members(selection.id, ordinal, limit + 1);
     const page = members.slice(0, limit);
     const ids = page.flatMap(item => item.status === "active" && item.current_ref ? [item.current_ref] : []);
-    if (ids.length) await this.writer.checkSelectedMoveSources(op, account, ids);
-    if (members.length > limit) return { after: page.at(-1)!.ordinal, revision: selection.revision };
+    if (ids.length) await this.writer.checkSelectedMoveSources(op, accounts[0], ids);
+    if (members.length > limit) return local ? { phase: "members", after: page.at(-1)!.ordinal, revision, readOnly: plan.readOnly }
+      : { after: page.at(-1)!.ordinal, revision };
   }
 
   private async prepareSyncMove(operation: Operation, targets: Target[], destination: AccountRecord, idempotent: boolean, forceSync: boolean) {
@@ -358,7 +418,7 @@ export class Jobs {
     const queries = sources.reduce((total, account) => total + moveItemQueries[
       account.id === destination.id ? "sameMailbox" : account.provider
     ], jobRequestQueries + (idempotent ? 2 : 0));
-    if (queries > freeD1Limit) return false;
+    if (queries > syncD1Budget) return false;
     const accounts = [...new Map([...sources, destination].map(account => [account.id, account])).values()];
     const meterMail = accounts.some(account => account.provider === "imap");
     if (meterMail && operation.tool === "message_move"
@@ -367,7 +427,7 @@ export class Jobs {
       return false;
     }
     // The estimate includes the individual credential loads that this batch replaces.
-    return this.ctx.prepareSyncCredentials(accounts, freeD1Limit - queries + accounts.length,
+    return this.ctx.prepareSyncCredentials(accounts, syncD1Budget - queries + accounts.length,
       meterMail ? { meterMail, graphRequests: freeWorkflowSubrequests } : undefined);
   }
 
@@ -375,7 +435,7 @@ export class Jobs {
     // A direct directory preview shares this invocation's limits with dispatch.
     const preview = isDirectoryChange(operation) ? this.ctx.searchUsage : undefined;
     let queries = jobRequestQueries + (idempotent ? 2 : 0) + writeItemQueries * targets.length + (preview?.d1 ?? 0);
-    if (queries >= freeD1Limit) return false;
+    if (queries >= syncD1Budget) return false;
     const accounts = await this.writer.submissionAccounts(operation, targets);
     const distinct = new Map(accounts.map(account => [account.id, account]));
     const hasImap = accounts.some(account => account.provider === "imap");
@@ -477,7 +537,7 @@ export class Jobs {
       if (forceSync) invalid("This draft operation exceeds the synchronous request budget. Use auto or async execution.");
       return false;
     }
-    const remaining = freeD1Limit - queries;
+    const remaining = syncD1Budget - queries;
     if (remaining <= graphQueries) return false;
     // One credential query plus at most one reseal per mailbox. Keep spare calls for Graph.
     const credentials = Math.min(1 + distinct.size, remaining - graphQueries);
@@ -560,6 +620,8 @@ export class Jobs {
     const key = options.dry_run ? undefined : this.reservation(options.idempotency_key, operation);
     const prior = await this.store.find(key);
     if (prior) return this.replay(await this.store.get(prior));
+    // Idempotency binds the original public request, including its ID order.
+    operation = operation.tool === "message_move" ? await this.writer.prepareMove(operation) : prepareFlags(operation);
     if (operation.tool === "trash_empty") {
       const { account_ids, folder_ids } = operation.args;
       const accounts = await ctx.allowed(account_ids, "trash.purge");
@@ -573,6 +635,7 @@ export class Jobs {
       return this.build(selector, accounts, undefined, operation, options, key);
     }
     let selection: Selection | undefined;
+    let selectionSources: AccountRecord[] | undefined;
     let selectedAccounts: AccountRecord[] | undefined;
     let targets: Target[] = [];
     const plan: Plan = { operation, accountVersions: {}, permissionRevision: ctx.access.permissionRevision };
@@ -580,6 +643,7 @@ export class Jobs {
       selection = await this.selections.get(selector.selection_id, true);
       this.completeSelection(selection);
       const accounts = await this.selections.accounts(selection, "mail.read");
+      selectionSources = accounts;
       const ids = await this.selections.targetAccounts(selection.id);
       selectedAccounts = await this.writer.submissionAccounts(operation, ids.map(accountId => ({ accountId, index: 0 })));
       if (options.dry_run && !this.selections.canReadContents(selection, accounts)) return { status: "completed", dry_run: true };
@@ -597,6 +661,10 @@ export class Jobs {
     const count = selection?.member_count ?? targets.length;
     const accountIds = selectedAccounts?.map(account => account.id) ?? Object.keys(plan.accountVersions);
     const destination = await this.writer.moveDestination(operation, accountIds);
+    if (destination && operation.tool === "message_move" && operation.movePlan && Object.hasOwn(plan.accountVersions, destination.account.id)) {
+      // A mixed batch depends on this account as both a local source and the import destination.
+      requireAccountVersion(plan, destination.account, destination.account.id);
+    }
     plan.moveDestination = destination?.move;
     if (!count && !options.dry_run) return { status: "completed", selected: 0, succeeded: 0, failed: 0 };
     const approvalTargets = selectedAccounts?.map(account => ({ accountId: account.id, index: 0 })) ?? targets;
@@ -616,7 +684,7 @@ export class Jobs {
         if (!queueMove) await mailboxMoveFolder(ctx, destination.account, destination.folder);
       }
       if (selection && selectedAccounts && (mustConfirm || options.dry_run)) {
-        moveProgress = await this.checkSelectionPreview(plan, selection, selectedAccounts);
+        moveProgress = await this.checkSelectionPreview(plan, selection, selectedAccounts, options.dry_run, undefined, selectionSources);
       }
     } catch (error) {
       if (!(error instanceof CredentialRefreshDeferred)) throw error;
@@ -624,7 +692,8 @@ export class Jobs {
       if (mustConfirm || options.dry_run) {
         // Restart both folder checks after renewal, even if only the destination was interrupted.
         if (!selection) return this.queueComposePreview(plan, targets, options, key);
-        moveProgress = { after: -1, revision: selection.revision };
+        moveProgress = { after: -1, revision: selection.revision,
+          phase: localMovePreview(plan) ? "mailboxes" : undefined, readOnly: plan.readOnly };
       } else {
         queueMove = true;
       }
@@ -669,6 +738,7 @@ export class Jobs {
               forwardJob: forward, draftFrom: plan.draftFrom });
         if (segment && segment.checked < count) return this.queueComposePreview(plan, targets, options, key, segment);
         const preview = selectionPreview ?? segment!.preview;
+        await this.refreshSelectionSources(plan);
         plan.snapshots = segment?.snapshots;
         plan.directoryDependencies = segment?.directoryDependencies;
         plan.draftSenderNames = segment?.draftSenderNames;
@@ -678,7 +748,11 @@ export class Jobs {
           await this.store.schedule(row);
           return this.reply(row);
         }
-        if (options.dry_run) return { status: "completed", selected: count, dry_run: true, preview: { ...preview, effects: undefined } };
+        if (options.dry_run) {
+          // An immediate result has no job UPDATE to guard its final sample.
+          await this.store.requirePlanPreview(plan, selection);
+          return { status: "completed", selected: count, dry_run: true, preview: { ...preview, effects: undefined } };
+        }
         plan.forwardFiles = forward?.files;
         const job = await this.store.create({ id: forward?.id, action: operation.tool, payload: { kind: "write", plan },
           targets, selection, reservation: key, review: preview });
@@ -725,7 +799,7 @@ export class Jobs {
     }
     // A synchronous attempt can be deferred or retried using this same sealed plan.
     if (operation.tool === "message_send") {
-      plan.draftSenderNames = await this.writer.collectDraftSenderNames(operation, targets, freeD1Limit - jobRequestQueries);
+      plan.draftSenderNames = await this.writer.collectDraftSenderNames(operation, targets, syncD1Budget - jobRequestQueries);
     }
     const result = await this.store.create({ action: operation.tool, payload: { kind: "write", plan },
       targets, selection, reservation: key, preview: selectionPreview, dispatch: asynchronous });
@@ -910,11 +984,11 @@ export class Jobs {
     }
   }
 
-  async finishBuild(row: JobRow, payload: BuildPayload, selection: Selection) {
+  async finishBuild(row: JobRow, payload: BuildPayload, selection: Selection, sources?: AccountRecord[]) {
     const operation = payload.operation;
     const ctx = this.ctx;
     if (!operation) {
-      await this.finalBuild(row, { ...this.selections.model(selection) });
+      await this.store.finalBuild(row, { ...this.selections.model(selection) });
       return;
     }
     this.completeSelection(selection);
@@ -928,30 +1002,25 @@ export class Jobs {
       selectionId: selection.id };
     const mustConfirm = this.writer.requiresConfirmation(operation, targets, plan.moveDestination, row.approval_review === "approved");
     const dryRun = payload.options?.dry_run;
-    if (mustConfirm || dryRun) {
-      if (payload.moveProgress && payload.moveProgress.revision !== selection.revision) {
-        throw new MailcpError("CONFLICT", "The selection changed during preparation. Submit the operation again.");
-      }
-      const progress = await this.checkSelectionPreview(plan, selection, accounts, payload.moveProgress?.after);
+    // The last mailbox requiring confirmation may have lost all its active
+    // members. A resumed preview must still validate its saved revision.
+    if (mustConfirm || dryRun || (payload.moveProgress && localMovePreview(plan))) {
+      const progress = await this.checkSelectionPreview(plan, selection, accounts, dryRun, payload.moveProgress, sources);
       if (progress) return this.store.saveMoveProgress(row, payload, progress);
     }
     const preview = mustConfirm || dryRun || payload.selector.type === "query" && isWholeMailboxQuery(payload.selector)
       ? await this.selectionPreview(operation, selection, plan.moveDestination, payload.selector.type === "selection" && dryRun) : undefined;
+    await this.refreshSelectionSources(plan);
     if (!count || dryRun) {
-      await this.finalBuild(row, { status: "completed", selected: count, selection_id: selection.id, dry_run: dryRun || undefined, preview });
+      await this.store.finalBuild(row, { status: "completed", selected: count, selection_id: selection.id, dry_run: dryRun || undefined, preview },
+        operation.flagPlan || localMovePreview(plan) ? { selection, plan } : undefined);
       return;
     }
     await this.store.promote(row, selection, plan, mustConfirm ? { review: preview } : { preview });
   }
 
-  private async finalBuild(row: JobRow, result: unknown) {
-    await this.ctx.env.DB.prepare(`UPDATE jobs SET state='completed',phase='finished',result_json=?,sealed=NULL,updated_at=?,
-      total=(SELECT member_count FROM selections WHERE id=jobs.selection_id)
-      WHERE id=? AND workflow_id IS ? AND state='running' AND phase='selecting'`)
-      .bind(JSON.stringify(result), Date.now(), row.id, row.workflow_id).run();
-  }
-
   private async replay(row: JobRow) {
+    if (isActive(row.state)) requireCurrentSelection(row);
     // Initial dispatch reserves an ID before calling Workflows. A successor is owned by its predecessor.
     if (!row.workflow_id || row.workflow_id.startsWith("next-") || row.awaiting_approval
       || row.state !== "queued" && row.state !== "running") return this.reply(row);
@@ -1008,12 +1077,12 @@ export class Jobs {
     const accounts = await writer.submissionAccounts(plan.operation, groups.map(group => ({ accountId: group.account_id, index: group.input_index })));
     for (const [index, group] of groups.entries()) {
       const account = accounts[index];
-      if (account.auth_version !== plan.accountVersions[account.id]) throw new MailcpError("PERMISSION_DENIED", "The account authorization changed.");
+      requireAccountVersion(plan, account, group.account_id);
       if (account.config.kind === "imap") requireSmtpVersion(plan, group.input_index, group.ordinal, account.config.smtpVersion);
       requireSendingName(plan, group.input_index, group.account_id, account.provider, account.settings.senderName);
     }
     const destination = plan.moveDestination;
-    if (destination && groups.some(group => group.account_id !== destination.accountId)) {
+    if (destination && groups.some(group => transfersMailbox(plan, group.account_id))) {
       const account = await requireMailboxDestination(execution, destination.accountId);
       if (destination.sourceRemoval !== "purge" || account.auth_version !== destination.authVersion) {
         throw new MailcpError("PERMISSION_DENIED", "The destination authorization changed.");

@@ -4,15 +4,15 @@ import { MailcpError, missing } from "../domain/errors.ts";
 import { confirmableReads, type BatchOptions, type Input, type ReadRequest, type Selector } from "../domain/input.ts";
 import type { Job, JobPhase, JobState, ProviderKind } from "../domain/model.ts";
 import type { Warning } from "../domain/model.ts";
-import type { MutationResult } from "../domain/provider.ts";
+import { imapSearchVersion, type MutationResult } from "../domain/provider.ts";
 import { cursorIndex } from "../domain/references.ts";
 import { connectScope, type GrantIdentity, type Scope } from "../domain/scopes.ts";
 import { adminOrigin, type ResourceEnv } from "../env.ts";
 import { responseMetadata, sizedPage } from "../services/budgets.ts";
 import type { Context } from "../services/context.ts";
-import { mutating, requirePermissionRevision, requireSendingName, requireSmtpVersion, type Effect, type Operation, type Plan, type Target } from "../services/write.ts";
+import { hasItemPlan, localMovePreview, mutating, prepareFlags, requirePermissionRevision, requireSendingName, requireSmtpVersion, type Effect, type Operation, type Plan, type Target } from "../services/write.ts";
 import { forwardExecutionWindow, jobRetryLifetime } from "./resources.ts";
-import type { QuerySelector, Selection } from "./selections.ts";
+import { legacyImapSelection, rebuildImapSelection, type QuerySelector, type Selection } from "./selections.ts";
 
 export const activeJob = ["queued", "running", "cancel_requested"] as const;
 export function isActive(state: JobState) { return (activeJob as readonly string[]).includes(state); }
@@ -69,8 +69,9 @@ export function supportedJob(action: string) { return (jobActions as readonly st
 export interface BuildPayload {
   kind: "build";
   selector: Exclude<Selector, { type: "ids" }>;
-  // Last checked source ordinal or mailbox offset for role checks. -1 starts at the first entry.
-  moveProgress?: { after: number; revision: number };
+  // Local moves distinguish a sorted mailbox offset from a selection ordinal.
+  // Older checkpoints lack the phase and cannot prove source authorization.
+  moveProgress?: { after: number; revision: number; phase?: "mailboxes" | "members"; readOnly?: Plan["readOnly"] };
   pendingTrashAccounts?: string[];
   scope: Scope;
   accountVersions: Record<string, number>;
@@ -88,7 +89,17 @@ export interface ComposePreview {
 export type JobPayload = BuildPayload | ComposePreview | { kind: "write"; plan: Plan } | { kind: "folder_copy_preview"; plan: Plan }
   | { kind: "read"; submission: ReadSubmission };
 
+// A queued write may already have expanded a ready selection into job_items.
+// Check its source in the existing lookup, including approval and retry reads.
+export const jobFields = `j.*, EXISTS(SELECT 1 FROM selections s WHERE s.id=j.selection_id
+  AND ${legacyImapSelection}) AS legacy_imap`;
+
+export function requireCurrentSelection(row: JobRow) {
+  if (row.legacy_imap) throw new MailcpError("CURSOR_EXPIRED", rebuildImapSelection);
+}
+
 export interface JobRow {
+  legacy_imap?: number;
   id: string;
   user_id: string;
   grant_id: string;
@@ -139,6 +150,7 @@ interface ResultScope {
   accountVersions: Record<string, number>;
   permissionRevision: number;
   selection: boolean;
+  imapSearch?: number;
   filteredByReadPolicy?: boolean;
   dry_run?: boolean;
 }
@@ -211,6 +223,17 @@ export async function inspectInstance(env: ResourceEnv, id: string): Promise<"li
 
 function storedResultScope(row: JobResultMetadata): ResultScope | undefined {
   return row.result_scope ? JSON.parse(row.result_scope) as ResultScope : undefined;
+}
+
+// Keep the read dependencies of every query source, including zero matches.
+// Only versions rechecked for this result may change. Never rebase the selection.
+function checkedResultScope(row: JobResultMetadata, plan?: Plan) {
+  if (!plan || !(plan.operation.flagPlan?.readOnly || plan.readOnly) || !row.result_scope) return null;
+  return JSON.stringify({ ...storedResultScope(row), accountVersions: plan.accountVersions });
+}
+
+function guardPreview(plan: Plan) {
+  return hasItemPlan(plan.operation) || localMovePreview(plan);
 }
 
 function terminalStatements(db: D1Database, row: JobOwner, outcome: "cancelled" | "failed", now: number, issue?: string) {
@@ -347,6 +370,10 @@ function visibleResultScope(row: JobSummary, scope: ResultScope | undefined, per
   return scope;
 }
 
+const selectingOwner = "id=? AND workflow_id IS ? AND state='running' AND phase='selecting'";
+const readyRevision = "status='ready' AND revision=?";
+const reviewedSelection = `selection_id=? AND EXISTS (SELECT 1 FROM selections WHERE id=jobs.selection_id AND ${readyRevision})`;
+
 export class JobStore {
   readonly ctx: Context;
   readonly db: D1Database;
@@ -356,9 +383,43 @@ export class JobStore {
     this.db = context.env.DB;
   }
 
+  // Reuse the grant revision and the exact mailbox dependencies of this plan.
+  // Match them inside the final INSERT/UPDATE, once per batch, not per message.
+  private grantCheck(plan?: Plan) {
+    const { grantId, userId, version, permissionRevision } = this.ctx.access;
+    const checked = plan && guardPreview(plan);
+    const destination = plan?.moveDestination;
+    const versions = checked && destination
+      ? { ...plan.accountVersions, [destination.accountId]: destination.authVersion } : plan?.accountVersions;
+    const accounts = checked ? ` AND NOT EXISTS (
+      SELECT 1 FROM json_each(?) expected LEFT JOIN accounts a
+        ON a.id=expected.key AND a.user_id=g.user_id AND a.status='active' AND a.auth_version=expected.value
+      WHERE a.id IS NULL)` : "";
+    return {
+      sql: `EXISTS (SELECT 1 FROM grants g WHERE g.id=? AND g.user_id=? AND g.version=? AND g.permission_revision=?
+        AND g.revoked_at IS NULL${accounts})`,
+      args: [grantId, userId, version, checked ? plan.permissionRevision : permissionRevision,
+        ...(checked ? [JSON.stringify(versions)] : [])],
+    };
+  }
+
+  private previewCheck(plan?: Plan) {
+    return plan && guardPreview(plan) ? this.grantCheck(plan) : { sql: "1", args: [] };
+  }
+
+  async requirePlanPreview(plan?: Plan, selection?: Selection) {
+    if (!plan || !guardPreview(plan)) return;
+    const check = this.grantCheck(plan);
+    const current = selection ? `EXISTS (SELECT 1 FROM selections WHERE id=? AND ${readyRevision})` : "1";
+    const result = await this.db.prepare(`SELECT ${check.sql} AS authorized, ${current} AS current`)
+      .bind(...check.args, ...(selection ? [selection.id, selection.revision] : [])).first<{ authorized: number; current: number }>();
+    if (!result?.authorized) throw new MailcpError("PERMISSION_DENIED", "Permissions changed during preview. Submit the operation again.");
+    if (!result.current) throw new MailcpError("CONFLICT", "The selection changed during preparation. Submit the operation again.");
+  }
+
   async get(id: string, checkAccounts = true) {
     const { userId, grantId, version } = this.ctx.access;
-    const lookup = this.db.prepare(`SELECT * FROM jobs j WHERE id=? AND user_id=? AND grant_id=? AND grant_version=?
+    const lookup = this.db.prepare(`SELECT ${jobFields} FROM jobs j WHERE id=? AND user_id=? AND grant_id=? AND grant_version=?
       AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.id=j.selection_id AND s.resource_type<>'message')`)
       .bind(id, userId, grantId, version);
     let row = await lookup.first<JobRow>();
@@ -376,12 +437,49 @@ export class JobStore {
         SELECT account_id FROM selection_accounts WHERE selection_id=?2`).bind(row.id, row.selection_id).all<{ account_id: string }>();
       if (ids.results.some(item => !this.ctx.access.scopes.has(item.account_id))) missing("The job is unavailable.");
     }
+    if (!row.selection_id && row.result_scope) {
+      const scope = storedResultScope(row)!;
+      if (scope.imapSearch === 1) row.legacy_imap = 1;
+      else if (!scope.imapSearch && row.state === "completed" && (row.action === "selection_create" || row.action === "selection_get")) {
+        row.legacy_imap = Number(await this.legacySelectionResult(row, scope));
+      }
+    }
     return row;
   }
 
+  // Deletion and TTL cleanup both null out jobs.selection_id. A query builder
+  // keeps its source accounts and final selection ID, unlike an explicit ID list.
+  private async legacySelectionResult(row: JobRow, scope: ResultScope) {
+    let match = "j.id=?", id = row.id;
+    if (!scope.selection) {
+      if (!row.approved_result) return false;
+      const { submission } = await this.ctx.accounts.vault.open<{ submission: ReadSubmission }>(
+        row.approved_result, "approved-result", row.user_id, row.grant_id, row.id);
+      const { read } = submission;
+      if (read.tool === "selection_get") id = read.input.selection_id;
+      else if (read.tool === "selection_create" && read.input.selector.type === "selection") id = read.input.selector.selection_id;
+      else return false;
+      // An old page doesn't record how the set was created. Match only its
+      // own completed query builder, never a different selection on the account.
+      match = "json_extract(j.result_json,'$.selection_id')=?";
+    }
+    return Boolean(await this.db.prepare(`SELECT 1 FROM jobs j WHERE j.grant_id=? AND j.user_id=? AND j.grant_version=?
+      AND j.action='selection_create' AND j.state='completed' AND j.selection_id IS NULL
+      AND json_extract(j.result_scope,'$.selection')=1 AND json_extract(j.result_scope,'$.imapSearch') IS NOT ?
+      AND json_extract(j.result_json,'$.status')='ready' AND ${match}
+      AND EXISTS (SELECT 1 FROM json_each(j.result_scope,'$.accountVersions') src
+        JOIN accounts a ON a.id=src.key WHERE a.user_id=j.user_id AND a.provider='imap') LIMIT 1`)
+      .bind(row.grant_id, row.user_id, row.grant_version, imapSearchVersion, id).first());
+  }
+
   async payload(row: JobRow) {
+    requireCurrentSelection(row);
     if (!row.sealed) missing("The job payload has expired.");
     const payload = await this.ctx.accounts.vault.open<JobPayload>(row.sealed, "job", row.user_id, row.grant_id, row.id);
+    // Upgrade unplanned flag updates at the sealed payload boundary only.
+    // Never replace persisted targets, review keys or item progress.
+    const source = payload.kind === "build" ? payload : "plan" in payload ? payload.plan : undefined;
+    if (source?.operation) source.operation = prepareFlags(source.operation);
     const dryRun = storedResultScope(row)?.dry_run;
     if (payload.kind === "build" && dryRun !== (payload.options?.dry_run === true)
       || payload.kind === "compose_preview" && dryRun !== payload.dryRun
@@ -480,6 +578,7 @@ export class JobStore {
   }
 
   async summary(row: JobRow) {
+    if (row.awaiting_approval) requireCurrentSelection(row);
     return { ...await this.model(row), confirmation_required: row.awaiting_approval ? this.approvalLink(row.id) : undefined };
   }
 
@@ -496,6 +595,11 @@ export class JobStore {
       .bind(id, offset, limit + 1).all<JobItem>();
     const saved = row.result_json && row.result_json !== "{}" && row.phase !== "selecting"
       ? JSON.parse(row.result_json) as Record<string, unknown> : undefined;
+    const warnings: Warning[] = [];
+    if (row.legacy_imap) {
+      warnings.push({ code: "CURSOR_EXPIRED", message: rebuildImapSelection });
+      if (saved) delete saved.preview;
+    }
     const preview = saved?.preview as { sample?: string[] } | undefined;
     const values = new Set(preview?.sample);
     const page = result.results.slice(0, limit).map(item => {
@@ -504,7 +608,6 @@ export class JobStore {
       for (const ref of refs) values.add(ref);
       return { item, mutation, refs };
     });
-    const warnings: Warning[] = [];
     const checked = await this.visibleReferences(values, warnings);
     if (preview?.sample) preview.sample = preview.sample.filter(ref => checked.get(ref));
     const items = [];
@@ -529,7 +632,7 @@ export class JobStore {
       });
     }
     if (page.length && !items.length) throw new MailcpError("SEARCH_INCOMPLETE", "Could not verify the next job item within the request budget.");
-    const fields = { ...model, selection_id: row.selection_id ?? undefined, result: saved,
+    const fields = { ...model, selection_id: row.selection_id ?? undefined, result: row.legacy_imap && saved?.status === "ready" ? undefined : saved,
       warnings: warnings.length ? warnings : undefined };
     return { ...fields, ...sizedPage({ ...fields, ...responseMetadata("job_get", ctx.trace) },
       items, result.results.length > items.length, last => ctx.refs.cursor(binding, last.ordinal)) };
@@ -573,24 +676,27 @@ export class JobStore {
       : input.payload.kind === "read" ? input.payload.submission.accountVersions : input.payload.accountVersions;
     const scope: ResultScope = { accountVersions,
       permissionRevision: this.ctx.access.permissionRevision, selection: Boolean(selection),
+      imapSearch: input.readSelection || input.payload.kind === "read" && input.action === "selection_create" ? imapSearchVersion : undefined,
       filteredByReadPolicy: selection?.read_filtered === 1, dry_run: build || folderCopyPreview || composing ? dryRun : undefined };
     const review = input.review ? await this.sealReview(job, input.review) : null;
     const workflow = !review && (build || input.dispatch) ? job : null;
     const forwardFiles = input.payload.kind === "write" ? Object.entries(input.payload.plan.forwardFiles ?? {}) : [];
     const deadline = review ? Math.min(now, ...forwardFiles.map(([, file]) => file.storedAt - forwardExecutionWindow)) + approvalLifetime : null;
     const reservation = input.reservation;
+    const reviewedPlan = input.review && input.payload.kind === "write" ? input.payload.plan : undefined;
+    const grant = this.grantCheck(reviewedPlan);
     const statements = [
       db.prepare(`INSERT INTO jobs (id,user_id,grant_id,grant_version,selection_id,action,sealed,state,phase,total,created_at,updated_at,
          awaiting_approval,approval_review,approval_expires_at,oauth_scopes,result_scope,result_json,workflow_id,succeeded)
          SELECT ?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?,?
-        WHERE EXISTS (SELECT 1 FROM grants WHERE id=? AND user_id=? AND version=? AND permission_revision=? AND revoked_at IS NULL)
+        WHERE ${grant.sql}
         AND (? IS NULL OR EXISTS (SELECT 1 FROM selections WHERE id=? AND revision=? AND expires_at>?))
         AND (? IS NULL OR ${selectionWriteAvailable})
         AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM idempotency WHERE user_id=? AND key=? AND expires_at>?))`)
         .bind(job, userId, grantId, version, dependency?.id ?? null, input.action, sealed, build || composing ? "selecting" : "executing", build ? null : selection?.member_count ?? input.targets?.length ?? 0, now, now,
            review ? 1 : 0, review, deadline, JSON.stringify(tokenScopes), JSON.stringify(scope),
           input.preview || folderCopyPreview ? JSON.stringify({ preview: input.preview, dry_run: dryRun || undefined }) : null, workflow, checked,
-          grantId, userId, version, this.ctx.access.permissionRevision, dependency?.id ?? null, dependency?.id ?? null, dependency?.revision ?? 0, now,
+          ...grant.args, dependency?.id ?? null, dependency?.id ?? null, dependency?.revision ?? 0, now,
           selection?.id ?? null, selection?.id ?? null,
           reservation?.key ?? null, userId, reservation?.key ?? null, now),
     ];
@@ -620,21 +726,25 @@ export class JobStore {
     if (result[0].meta.changes) return { row: await this.get(job), created: true };
     const same = await this.find(reservation);
     if (same) return { row: await this.get(same), created: false };
+    await this.requirePlanPreview(reviewedPlan);
     throw new MailcpError("CONFLICT", "The grant or selection changed while submitting the job.");
   }
 
   async saveComposePreview(row: JobRow, payload: ComposePreview, complete?: object) {
-    const owner = "id=? AND workflow_id=? AND state='running' AND phase='selecting' AND awaiting_approval=0";
+    const check = this.previewCheck(complete ? payload.plan : undefined);
+    const owner = `id=? AND workflow_id=? AND state='running' AND phase='selecting' AND awaiting_approval=0 AND ${check.sql}`;
+    const args = [row.id, row.workflow_id, ...check.args];
     const now = Date.now();
     const seal = (data: JobPayload) => this.ctx.accounts.vault.seal(data, "job", row.user_id, row.grant_id, row.id);
     if (payload.dryRun) {
-      await this.db.batch([
+      const [, updated] = await this.db.batch([
         this.db.prepare(`UPDATE job_items SET status='succeeded' WHERE job_id=? AND ordinal<? AND status='pending'
-          AND EXISTS (SELECT 1 FROM jobs WHERE ${owner})`).bind(row.id, payload.offset, row.id, row.workflow_id),
+          AND EXISTS (SELECT 1 FROM jobs WHERE ${owner})`).bind(row.id, payload.offset, ...args),
         this.db.prepare(`UPDATE jobs SET state=?,phase=?,sealed=?,updated_at=?,succeeded=?,result_json=? WHERE ${owner}`)
           .bind(complete ? "completed" : "running", complete ? "finished" : "selecting", complete ? null : await seal(payload),
-            now, payload.offset, complete ? JSON.stringify({ dry_run: true, preview: complete }) : null, row.id, row.workflow_id),
+            now, payload.offset, complete ? JSON.stringify({ dry_run: true, preview: complete }) : null, ...args),
       ]);
+      if (complete && !updated.meta.changes) await this.requirePlanPreview(payload.plan);
       return;
     }
     // Seal intermediate effects with the request. Only the complete review may be approved.
@@ -650,9 +760,10 @@ export class JobStore {
       return;
     }
     const review = await this.sealReview(row.id, complete);
-    await this.db.prepare(`UPDATE jobs SET state='queued',phase='executing',sealed=?,updated_at=?,workflow_id=NULL,
+    const updated = await this.db.prepare(`UPDATE jobs SET state='queued',phase='executing',sealed=?,updated_at=?,workflow_id=NULL,
       awaiting_approval=1,approval_review=?,approval_expires_at=? WHERE ${owner}`)
-      .bind(sealed, now, review, now + approvalLifetime, row.id, row.workflow_id).run();
+      .bind(sealed, now, review, now + approvalLifetime, ...args).run();
+    if (!updated.meta.changes) await this.requirePlanPreview(payload.plan);
   }
 
   async saveMoveProgress(row: JobRow, payload: BuildPayload, moveProgress: NonNullable<BuildPayload["moveProgress"]>) {
@@ -662,27 +773,45 @@ export class JobStore {
       .bind(sealed, Date.now(), row.id, row.workflow_id, row.sealed).run();
   }
 
+  private async checkSelectionConflict(row: JobRow, selection: Selection, plan?: Plan) {
+    if (await this.db.prepare(`SELECT 1 FROM jobs WHERE ${selectingOwner} AND selection_id=?`)
+      .bind(row.id, row.workflow_id, selection.id).first()) {
+      await this.requirePlanPreview(plan);
+      throw new MailcpError("CONFLICT", "The selection changed during preparation. Submit the operation again.");
+    }
+  }
+
+  async finalBuild(row: JobRow, result: unknown, checked?: { selection: Selection; plan: Plan }) {
+    // Publish a checked selection preview under the same guard as a write review.
+    const check = this.previewCheck(checked?.plan);
+    const selection = checked?.selection;
+    const update = await this.db.prepare(`UPDATE jobs SET state='completed',phase='finished',result_json=?,sealed=NULL,updated_at=?,
+      result_scope=CASE WHEN action='selection_create' THEN json_set(result_scope,'$.imapSearch',?) ELSE COALESCE(?,result_scope) END,
+      total=(SELECT member_count FROM selections WHERE id=jobs.selection_id)
+      WHERE ${selectingOwner} AND ${check.sql}${selection ? " AND " + reviewedSelection : ""}`)
+      .bind(JSON.stringify(result), Date.now(), imapSearchVersion, checkedResultScope(row, checked?.plan), row.id, row.workflow_id,
+        ...check.args, ...(selection ? [selection.id, selection.revision] : [])).run();
+    if (checked && !update.meta.changes) await this.checkSelectionConflict(row, checked.selection, checked.plan);
+  }
+
   async promote(row: JobRow, selection: Selection, plan: Plan, { review, preview }: { review?: object; preview?: object }) {
     const payload = await this.ctx.accounts.vault.seal({ kind: "write", plan }, "job", row.user_id, row.grant_id, row.id);
     const sealedReview = review ? await this.sealReview(row.id, review) : null;
     const result = preview ? JSON.stringify({ preview }) : null;
     const now = Date.now();
     const deadline = review ? now + approvalLifetime : null;
-    const owner = "id=? AND workflow_id IS ? AND state='running' AND phase='selecting' AND selection_id=?";
+    const check = this.previewCheck(review ? plan : undefined);
     const [promoted] = await this.db.batch([
-      this.db.prepare(`UPDATE jobs SET sealed=?,phase='executing',total=?,result_json=?,updated_at=?,
+      this.db.prepare(`UPDATE jobs SET sealed=?,phase='executing',total=?,result_json=?,updated_at=?,result_scope=COALESCE(?,result_scope),
          awaiting_approval=?,approval_review=COALESCE(?,approval_review),approval_expires_at=?,state=?,workflow_id=CASE WHEN ?=1 THEN NULL ELSE workflow_id END
-        WHERE ${owner} AND EXISTS (SELECT 1 FROM selections WHERE id=jobs.selection_id AND status='ready' AND revision=?)`)
-         .bind(payload, selection.member_count, result, now, review ? 1 : 0, sealedReview, deadline,
-          review || preview ? "queued" : "running", review ? 1 : 0, row.id, row.workflow_id, selection.id, selection.revision),
+        WHERE ${selectingOwner} AND ${reviewedSelection} AND ${check.sql}`)
+         .bind(payload, selection.member_count, result, now, checkedResultScope(row, plan), review ? 1 : 0, sealedReview, deadline,
+          review || preview ? "queued" : "running", review ? 1 : 0, row.id, row.workflow_id, selection.id, selection.revision, ...check.args),
       this.fromSelection(row.id, selection.id, true),
       this.db.prepare(`UPDATE selections SET expires_at=MAX(expires_at,?) WHERE id=? AND EXISTS
         (SELECT 1 FROM jobs WHERE id=? AND awaiting_approval=1)`).bind((deadline ?? now) + 3_600_000, selection.id, row.id),
     ]);
-    if (!promoted.meta.changes && await this.db.prepare(`SELECT 1 FROM jobs WHERE ${owner}`)
-      .bind(row.id, row.workflow_id, selection.id).first()) {
-      throw new MailcpError("CONFLICT", "The selection changed during preparation. Submit the operation again.");
-    }
+    if (!promoted.meta.changes) await this.checkSelectionConflict(row, selection, review ? plan : undefined);
   }
 
   private async sealReview(id: string, review: object) {

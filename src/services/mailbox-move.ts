@@ -28,6 +28,7 @@ export class MailboxMovePartial extends PartialMutation {
 }
 
 export const mailboxMoveSourceScopes = ["mail.read", "trash.purge"] as const;
+export const mailboxMoveDestinationScopes = ["mail.insert"] as const;
 
 export function requireMailboxMoveSourceSupport(account: AccountRecord) {
   if (nativeCapability(account, "mail.read") === "unsupported") unsupported("The source server does not support reading the original message.");
@@ -44,9 +45,9 @@ export async function requireMailboxMoveSource(ctx: Context, accountId: string) 
 }
 
 export async function requireMailboxDestination(ctx: Context, accountId: string) {
-  const account = await ctx.accounts.require(ctx.access, accountId, ["mail.insert"]);
+  const account = await ctx.accounts.require(ctx.access, accountId, mailboxMoveDestinationScopes);
   if (account.provider === "outlook") unsupported("This Outlook connection cannot import an original message into another mailbox.");
-  requireUpstreamScopes(account, ["mail.insert"]);
+  requireUpstreamScopes(account, mailboxMoveDestinationScopes);
   return account;
 }
 

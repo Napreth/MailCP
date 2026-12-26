@@ -76,6 +76,8 @@ Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、
 
 免费部署可以省略 `WORKFLOW_SUBREQUEST_BUDGET` 或设为 `50`。Workers Paid 可以在 `mailcp.config.json` 中设置更高的整数，例如 `500`，让单个 Workflow 实例在预算内处理更多查询页或写入步骤。超过 `10000` 时，部署脚本会同时设置 Wrangler 的子请求上限。该设置控制 MailCP 的分段预算，每日额度和邮件服务商的限流仍按各自规则执行。 [Cloudflare Workflows 子请求限制](https://developers.cloudflare.com/workflows/reference/limits/#increasing-workflow-subrequest-limits)
 
+同步写入预检另用 50 次 D1 调用作为保守阈值，调整 Workflow 预算不会改变它。[Cloudflare D1 查询限制](https://developers.cloudflare.com/d1/platform/limits/)
+
 1. 为新实例创建 D1 和 KV。需要文件上传、附件下载、原始邮件导出或审批后直接发送 Outlook 转发邮件时，创建私有 R2 存储桶。
 
    ```sh
@@ -104,7 +106,11 @@ Cloudflare Pages 提供静态管理页和 OAuth 同意页。Worker 提供 MCP、
 
 如果 `mailcp.config.json` 中还有 `SEND_CONFIRMATION` 或 `GOOGLE_ALLOW_PURGE`，请在升级前移除。新版按账号和客户端保存的权限控制发送确认和永久删除。升级时请在管理页核对这两项权限。
 
-发布前，用旧版完成待审批、排队或运行中的旧格式任务。也可以取消这些任务，再核对已执行的结果。切换时保留原幂等键，同一个请求重试会返回已有任务。同一键的旧记录若保存了不同请求，冲突检查会持续到两条记录的有效期都结束。
+从存在 IMAP 默认筛选问题的版本升级时，旧查询可能漏掉已读、星标、草稿或已回复的邮件。切换前请暂停这类查询的批量提交，取消仍在等待或执行的相关任务，核对已执行和结果未知的项目，确认旧 Worker 不再处理这些任务。新版会拒绝旧 IMAP 列表和搜索游标，以及含 IMAP 来源的旧查询选择集。遇到 `CURSOR_EXPIRED` 时从首页重新查询或新建选择集。对已有写入的任务，先核对剩余目标，避免重做已完成的操作。按显式邮件 ID 创建的选择集和仅涉及 Gmail、Outlook 的查询不受此次变更影响。
+
+失效的 IMAP 查询任务仍可用 `job_cancel` 取消。对仍在等待审批的此类任务，`job_get` 和按原幂等键重提会返回重建提示。若升级前已删除选择集且任务也已失去来源记录，请勿将旧审批页当作完整查询结果。详见[选择集升级说明](docs/ARCHITECTURE.md#72-selection固定集合)。
+
+其他旧格式任务可在发布前用旧版完成，也可以取消后核对已执行的结果。切换时保留原幂等键，同一个请求重试会返回已有任务。同一键的旧记录若保存了不同请求，冲突检查会持续到两条记录的有效期都结束。
 
 先执行 `npm run db:remote`，再发布同一版本的 Worker 和 Pages。已有 `mail_page_history` 表的实例也要执行此步骤，补齐长查询使用的 `mail_page_paths`、`mail_page_members` 和清理触发器。准备阶段允许两版 Worker 同时登记附件，并为新版登记的附件填写旧版下载所需的授权修订号。
 

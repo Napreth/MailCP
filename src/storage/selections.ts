@@ -1,6 +1,7 @@
 import type { AccountRecord } from "../domain/account.ts";
 import { MailcpError, invalid, missing } from "../domain/errors.ts";
 import { defaultSelectionTtl, type Selector } from "../domain/input.ts";
+import { imapSearchVersion } from "../domain/provider.ts";
 import { cursorIndex, expiredCursor } from "../domain/references.ts";
 import type { Scope } from "../domain/scopes.ts";
 import { approvedReadBytes, responseMetadata, sizedPage } from "../services/budgets.ts";
@@ -12,12 +13,31 @@ const activeBuilder = `id=? AND selection_id=? AND workflow_id IS ? AND result_j
   AND phase='selecting' AND state='running' AND awaiting_approval=0`;
 
 export type QuerySelector = Extract<Selector, { type: "query" }>;
+
+// Old ready selections retain only the query digest. An IMAP source can be
+// missing from the member list precisely because every message was skipped.
+const queryVersion = `:v${imapSearchVersion}`;
+export const legacyImapSelection = `s.status='ready' AND (s.query_hash GLOB 'filtered:*' OR s.query_hash GLOB 'whole-mailbox:*')
+  AND s.query_hash NOT GLOB '*${queryVersion}' AND EXISTS (
+    SELECT 1 FROM selection_accounts sa JOIN accounts a ON a.id=sa.account_id
+    WHERE sa.selection_id=s.id AND a.provider='imap')`;
+export const rebuildImapSelection = "IMAP search has changed. Create a fresh selection before continuing.";
+
+// The FK clears jobs.selection_id on deletion. Preserve the old search version
+// on the dependent results themselves, even if the builder is a write or expires first.
+export function rememberLegacyResults(targets: string) {
+  return `UPDATE jobs SET result_scope=json_set(result_scope,'$.imapSearch',1)
+    WHERE selection_id IN (SELECT s.id FROM selections s WHERE s.id IN (${targets}) AND ${legacyImapSelection})
+      AND result_scope IS NOT NULL`;
+}
+
 export function isWholeMailboxQuery(selector: QuerySelector) {
   return Object.values(selector.filter).every(value => value === undefined);
 }
 
 export interface Selection {
   id: string;
+  legacy_imap?: number;
   resource_type: "message";
   query_hash: string;
   status: "building" | "ready" | "failed";
@@ -42,6 +62,7 @@ export function selectionNeedsPreview(row: Selection) {
 
 function requireSelection(row: Selection | null | undefined, ready = false) {
   if (!row || !/^(ids|filtered|whole-mailbox):/.test(row.query_hash)) missing("The selection has expired or is unavailable.");
+  if (row.legacy_imap) throw new MailcpError("CURSOR_EXPIRED", rebuildImapSelection);
   if (ready && row.status !== "ready") invalid("The selection is not ready.");
   return row;
 }
@@ -74,7 +95,8 @@ export class Selections {
 
   private selectionQuery(id: string) {
     const ctx = this.ctx;
-    return ctx.env.DB.prepare(`SELECT id,resource_type,query_hash,status,complete,capped,member_count,revision,expires_at,read_filtered FROM selections
+    return ctx.env.DB.prepare(`SELECT id,resource_type,query_hash,status,complete,capped,member_count,revision,expires_at,read_filtered,
+      (${legacyImapSelection}) AS legacy_imap FROM selections s
       WHERE id=? AND user_id=? AND grant_id=? AND grant_version=? AND expires_at>? AND permission_revision=? AND resource_type='message'`)
       .bind(id, ctx.access.userId, ctx.access.grantId, ctx.access.version, Date.now(), ctx.access.permissionRevision);
   }
@@ -95,13 +117,16 @@ export class Selections {
     return accounts;
   }
 
-  private membersQuery(id: string, after: number, limit: number) {
+  private membersQuery(id: string, after: number, limit: number, activeAccounts?: string[]) {
+    const filter = activeAccounts
+      ? "AND status='active' AND current_ref IS NOT NULL AND account_id IN (SELECT value FROM json_each(?))" : "";
     return this.ctx.env.DB.prepare(`SELECT ordinal,account_id,original_ref,current_ref,status FROM selection_members
-      WHERE selection_id=? AND ordinal>? ORDER BY ordinal LIMIT ?`).bind(id, after, limit);
+      WHERE selection_id=? AND ordinal>? ${filter} ORDER BY ordinal LIMIT ?`)
+      .bind(id, after, ...(activeAccounts ? [JSON.stringify(activeAccounts)] : []), limit);
   }
 
-  async members(id: string, after: number, limit: number) {
-    return (await this.membersQuery(id, after, limit).all<SelectionMember>()).results;
+  async members(id: string, after: number, limit: number, activeAccounts?: string[]) {
+    return (await this.membersQuery(id, after, limit, activeAccounts).all<SelectionMember>()).results;
   }
 
   async targetAccounts(id: string) {
@@ -189,7 +214,8 @@ export class Selections {
   }
 
   async markReady(id: string, job: Builder, complete: boolean, capped: boolean) {
-    const result = await this.ctx.env.DB.prepare(`UPDATE selections SET status='ready',complete=?,capped=?
+    // Stamp completion, not creation. An older worker may have scanned the last page.
+    const result = await this.ctx.env.DB.prepare(`UPDATE selections SET status='ready',complete=?,capped=?,query_hash=query_hash || '${queryVersion}'
       WHERE id=? AND status='building' AND EXISTS (SELECT 1 FROM jobs WHERE ${activeBuilder})`)
       .bind(Number(complete), Number(capped), id, job.id, id, job.workflow_id, job.result_json).run();
     if (result.meta.changes) return this.get(id);
@@ -203,16 +229,19 @@ export class Selections {
       AND user_id=? AND grant_id=? AND grant_version=? AND permission_revision=? AND expires_at>?
       AND resource_type='message' AND (query_hash GLOB 'ids:*' OR query_hash GLOB 'filtered:*' OR query_hash GLOB 'whole-mailbox:*')`;
     // Materialize the entire authorized set before any cascading deletes. An active job blocks the whole batch.
-    const [found, removed] = await DB.batch([
-      DB.prepare(visible).bind(...parameters),
-      DB.prepare(`WITH targets AS MATERIALIZED (${visible})
-        DELETE FROM selections WHERE id IN (SELECT id FROM targets)
-          AND (SELECT COUNT(*) FROM targets)=?
-          AND NOT EXISTS (SELECT 1 FROM jobs WHERE selection_id IN (SELECT id FROM targets)
-            AND state IN ('queued','running','cancel_requested')) RETURNING id`).bind(...parameters, requested.length),
+    const releasable = `WITH targets AS MATERIALIZED (${visible})
+      SELECT id FROM targets WHERE (SELECT COUNT(*) FROM targets)=?
+      AND NOT EXISTS (SELECT 1 FROM jobs WHERE selection_id IN (SELECT id FROM targets)
+        AND state IN ('queued','running','cancel_requested'))`;
+    const [, removed] = await DB.batch([
+      DB.prepare(rememberLegacyResults(releasable)).bind(...parameters, requested.length),
+      DB.prepare(`DELETE FROM selections WHERE id IN (${releasable}) RETURNING id`).bind(...parameters, requested.length),
     ]);
-    if (found.results.length !== requested.length) missing("The selection has expired or is unavailable.");
-    if (removed.results.length !== requested.length) throw new MailcpError("CONFLICT", "An active job is using the selection.");
+    if (removed.results.length !== requested.length) {
+      const found = await DB.prepare(visible).bind(...parameters).all();
+      if (found.results.length !== requested.length) missing("The selection has expired or is unavailable.");
+      throw new MailcpError("CONFLICT", "An active job is using the selection.");
+    }
     return { deleted: requested };
   }
 }

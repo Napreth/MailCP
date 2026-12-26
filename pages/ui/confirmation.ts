@@ -77,6 +77,7 @@ const details: Record<ReviewDetail, readonly [string, string]> = {
   replaceBody: ["Replace body", "替换正文"], root: ["Mailbox root", "根目录"],
   replaceReceived: ["Save a new message, then move the original to Trash", "保存新版邮件，确认后将原件移到回收站"],
   moveWithinMailbox: ["Move within this mailbox", "同邮箱移动"],
+  moveWithinImap: ["Move within this IMAP mailbox. The message ID may change. If the server omits the new ID, look up the message again.", "IMAP 同邮箱移动。邮件 ID 可能改变。服务器未返回新 ID 时，请重新查询。"],
   moveAcrossMailboxes: ["Copy to the destination mailbox, then permanently delete the original", "跨邮箱复制，确认写入后永久删除原件"],
 };
 const relations = { thread: ["Thread", "同一会话"], reply: ["Reply", "回复"], forward: ["Forward", "转发"] } as const;

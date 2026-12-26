@@ -70,6 +70,9 @@ export async function readConversationSource<T>(load: () => Promise<T>) {
   }
 }
 
+// Earlier IMAP pages silently excluded messages with any unspecified flag set.
+export const imapSearchVersion = 2;
+
 export interface MailQuery extends PageRequest {
   filter: Omit<MessageFilter, "account_ids" | "folder_ids" | "label_ids" | "category_ids" | "thread_id" | "related_to">;
   content?: string;
@@ -218,6 +221,7 @@ export type MailMutation =
       expectUnnamedEnvelope?: boolean; expectedDraftRevision?: string; checkAppendFolder?: CheckAppendFolder }
   | RelatedMutation
   | { action: "message_move" | "message_copy"; message: Ref<"message">; destination: Destination; sources?: Ref<"folder">[];
+    gmailLabels?: { target: string; trash: boolean; from: string[]; implicit: string[] };
     expectedFolderIds?: readonly string[] }
   | { action: "message_delete"; message: Ref<"message">; destination?: Ref<"folder">; expectedFolderIds?: readonly string[] }
   | { action: "trash_purge"; message: Ref<"message">; expectedFolderIds?: readonly string[] }
